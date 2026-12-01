@@ -12,6 +12,7 @@
 //! interface returns a token-bounded, provenance-carrying, freshness-stamped
 //! slice — see [`router::ContextPack`].
 
+pub mod contacts;
 pub mod context;
 pub mod corrections;
 pub mod db;

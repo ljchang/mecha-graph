@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mecha-graph contacts <prefix>`: an address-book lookup for a recipient
+  field.** Nodes holding an email identifier whose name, alias or address
+  starts with what was typed (at the start of any word of a name), ranked with
+  those beginning with it first, then by `person_interaction`, so
+  correspondents come before the long tail; no-reply
+  addresses are left out. Names and addresses only — never a fact or an
+  episode. Read-only; `--json` for mecha's compose window.
 - **`mecha-graph redact --source <S> --source-id <ID>`, and redaction that
   reaches every table.** Redact by provenance as well as by uid — how mecha
   purges a deleted chat (`--source agent:mecha --source-id <session id>`); no

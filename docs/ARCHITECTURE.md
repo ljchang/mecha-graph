@@ -216,6 +216,20 @@ their own `kg_` prefix, so a consumer registers them unprefixed); mecha's own ev
 against mecha-graph itself. Settled 2026-08-12; the reasoning is worth keeping
 because it will be re-litigated.
 
+**The model's interface is MCP; the owner's pages also use the CLI.** mecha
+reaches the graph two ways, and the split is deliberate. Everything a *model*
+in a mecha run may read or write goes through the MCP tools above. mecha's
+web server also runs the `mecha-graph` binary directly for the owner's own
+pages — the curation lane (`merge`, `proposals …`, `rename`, `alias`,
+`new-person`) and the compose window's address book (`contacts`) — because
+those are things the owner does or sees in a page and a model should not: an
+address book on the model's surface is a bulk read of private contacts for any
+run that asks, and a merge there would let a run rearrange the owner's data. It is the same
+binary, the same database (`$MECHA_GRAPH_DB` or the default path) and the
+same key resolution the MCP server uses; `$MECHA_GRAPH_BIN` names it when it
+is not on `PATH`, and a mecha that cannot spawn it says the binary is missing
+(503) rather than answering empty.
+
 **Two opt-in runtime dependencies: the TUI's closures and extraction's
 holds** (the first ruled 2026-09-25, mecha's `APPRAISAL-WIRING-DESIGN.md`
 row 1c, option A3; the second added 2026-09-28, below). A task
