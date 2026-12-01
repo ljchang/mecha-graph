@@ -294,7 +294,8 @@ fn tool_definitions() -> Value {
                     "about_add": { "type": "array", "items": { "type": "string" }, "description": "Also file this task under these people/projects/topics. Permanent association that survives completion — see kg_task_create's `about`. Adds; it never replaces what is already there." },
                     "about_remove": { "type": "array", "items": { "type": "string" }, "description": "Stop filing this task under these entities. A valid-time close (the association ended), not a retraction of something that was never true." },
                     "session": { "type": "string", "description": "The agent conversation working this task. Set by the harness that starts one — do not invent a value; \"\" clears." },
-                    "captured_from": { "description": "What the task was captured from — same object kg_task_create takes; \"\" clears. Set it from what you actually read, never reconstructed from the task's wording." }
+                    "captured_from": { "description": "What the task was captured from — same object kg_task_create takes; \"\" clears. Set it from what you actually read, never reconstructed from the task's wording." },
+                    "position": { "description": "Read-only here: the owner's manual place in their list, which only they set. Send null or leave it out — sending back a row you read is fine — and a number is refused with nothing changed." }
                 },
                 "required": ["task"]
             }
@@ -2492,8 +2493,8 @@ mod tests {
 
         let updated = kg_task_update(&conn, &json!({ "task": id, "status": "next" })).unwrap();
         assert_eq!(updated["task"]["position"], 2.5);
-        // `position` is not something the model's update can set: the field
-        // is unknown to kg_task_update and changes nothing.
+        // `position` is not something the model's update can set: a number is
+        // refused before anything in the call is written.
         let refused = kg_task_update(
             &conn,
             &json!({ "task": id, "position": 9, "status": "waiting" }),
