@@ -1269,6 +1269,11 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         "unreadable_when": t.unreadable_when,
         "session": t.session, "completed_at": t.completed_at,
         "captured_from": t.captured_from,
+        // The "added" sort, and the owner's manual place (set only through
+        // the `task-position` CLI verb, never a field here). On the wire,
+        // not only on `TaskItem`: this object is the whole of what a
+        // consumer reads (found in review of #30 — they stopped at the struct).
+        "created_at": t.created_at, "position": t.position,
         "overdue": overdue
     })
 }
@@ -2446,6 +2451,42 @@ mod tests {
     /// every task surface carries it, equal to the parent node's id, and
     /// the create echo carries it at the moment the citing consumer has it
     /// to record.
+    #[test]
+    fn every_task_surface_carries_created_at_and_position_on_the_wire() {
+        let conn = open_memory().unwrap();
+        let created = kg_task_create(&conn, &json!({ "name": "Book the room" })).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        // Null, not missing, before a placement: a reader can tell "unplaced"
+        // from "older server".
+        assert!(created["task"].get("position").is_some_and(Value::is_null));
+        assert!(created["task"]["created_at"].is_string());
+
+        gtd::set_task_position(&conn, &id, Some(2.5)).unwrap();
+        let listed = kg_task_list(&conn, &json!({})).unwrap();
+        let row = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["position"], 2.5);
+        assert!(row["created_at"].is_string());
+
+        let updated = kg_task_update(&conn, &json!({ "task": id, "status": "next" })).unwrap();
+        assert_eq!(updated["task"]["position"], 2.5);
+        // `position` is not something the model's update can set: the field
+        // is unknown to kg_task_update and changes nothing.
+        let _ = kg_task_update(&conn, &json!({ "task": id, "position": 9 }));
+        let again = kg_task_list(&conn, &json!({})).unwrap();
+        let row = again["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["position"], 2.5);
+    }
+
     #[test]
     fn every_task_surface_carries_the_project_id_on_the_wire() {
         let conn = open_memory().unwrap();
