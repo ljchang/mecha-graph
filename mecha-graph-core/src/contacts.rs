@@ -44,30 +44,49 @@ fn like_escape(s: &str) -> String {
     out
 }
 
+/// The spellings of an address nobody writes to, as runs of local-part
+/// segments: `no-reply` is `["no", "reply"]`, `noreply` is one segment.
+const UNREPLYABLE: &[&[&str]] = &[
+    &["noreply"],
+    &["no", "reply"],
+    &["donotreply"],
+    &["do", "not", "reply"],
+    &["mailerdaemon"],
+    &["mailer", "daemon"],
+    &["bounce"],
+    &["bounces"],
+];
+
 /// An address nobody writes to. Filtered rather than ranked down: a
 /// composer never wants one, and there are a great many of them.
+///
+/// Matched on whole segments of the local part (split at anything not a
+/// letter or digit, trailing digits dropped per segment), never as a
+/// substring of the squashed part: squashing first matched across the
+/// boundaries it needed, and dropped `bruno.reply@` ("brunoreply" holds
+/// "noreply") and `ramirez.bouncer@` with no other way to reach them (found
+/// in review of #29).
 fn is_unreplyable(email: &str) -> bool {
-    let local = email.split('@').next().unwrap_or("");
-    let squashed: String = local
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+    let local = email.split('@').next().unwrap_or("").to_ascii_lowercase();
+    let segs: Vec<&str> = local
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|s| !s.is_empty())
         .collect();
-    ["noreply", "donotreply", "mailerdaemon", "bounce"]
+    UNREPLYABLE
         .iter()
-        .any(|w| squashed.contains(w))
+        .any(|term| segs.windows(term.len()).any(|w| w == *term))
 }
-
-/// The most addresses one contact contributes. A person with four on file
-/// is still one person, and must not crowd the second Kim out of a short list.
-pub const MAX_ADDRESSES_PER_CONTACT: usize = 3;
 
 /// Contacts whose name, alias or address starts with `query` — at the
 /// start of the field or at the start of any word of a name or alias (after
 /// a space or a hyphen, so `jane` finds Mary-Jane). An empty query matches
 /// nothing (an address book is not dumped by asking for nothing). `limit`
-/// counts **contacts**, clamped to `1..=MAX_LIMIT`; each contributes at most
-/// [`MAX_ADDRESSES_PER_CONTACT`] addresses.
+/// counts **contacts**, clamped to `1..=MAX_LIMIT`, and each contributes every
+/// address on file: the graph keeps no per-address recency, so any cap would
+/// choose by alphabet and could withhold the address the owner writes to
+/// (found in review of #29). Counting people is what keeps the second Kim
+/// on the list.
 ///
 /// Order: a contact whose address, name or alias *begins* with the query
 /// first, then by how much the owner corresponds with them, then by recency;
@@ -90,7 +109,11 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
     // No LIMIT here, deliberately: the unreplyable filter runs in Rust, and a
     // SQL limit would cut before it — a prefix matching two hundred no-reply
     // senders and one real person would return nothing (found in review of
-    // #29). SQLite steps rows lazily, so stopping early below is the limit.
+    // #29). The cost is honest, not hidden: the leading key is a correlated
+    // EXISTS, so the plan is `USE TEMP B-TREE FOR ORDER BY` — every match is
+    // sorted before the first row comes back, and the `break` below saves the
+    // copying, not the sort. Measured on the owner's store, release build:
+    // about 10 ms a call for a one-letter prefix.
     //
     // Every sort key but the last two is per node, so one contact's rows are
     // contiguous, which is what lets the loop count contacts.
@@ -132,24 +155,19 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
         })
     })?;
     let mut out: Vec<Contact> = Vec::new();
-    let (mut contacts, mut of_this) = (0usize, 0usize);
+    let mut contacts = 0usize;
     for row in rows {
         let c = row?;
         if is_unreplyable(&c.email) {
             continue;
         }
-        let same = out.last().is_some_and(|p| p.node_id == c.node_id);
-        if !same {
+        if out.last().is_none_or(|p| p.node_id != c.node_id) {
             if contacts == limit {
                 break;
             }
             contacts += 1;
-            of_this = 0;
         }
-        if of_this < MAX_ADDRESSES_PER_CONTACT {
-            out.push(c);
-            of_this += 1;
-        }
+        out.push(c);
     }
     Ok(out)
 }
@@ -273,6 +291,19 @@ mod tests {
         let got = lookup(&conn, "shop", 2).unwrap();
         assert_eq!(emails(&got), ["shopkeeper@example.org"]);
         assert!(is_unreplyable("do_not_reply@x.example"));
+        assert!(is_unreplyable("no-reply@x.example"));
+        assert!(is_unreplyable("noreply7@x.example"));
+        assert!(is_unreplyable("bounces+abc@x.example"));
+        // Real people whose addresses merely contain a term are kept.
+        for kept in [
+            "bruno.reply@x.example",
+            "arno.reply@x.example",
+            "bob.ounce@x.example",
+            "ramirez.bouncer@x.example",
+            "mail.erdaemon@x.example",
+        ] {
+            assert!(!is_unreplyable(kept), "{kept}");
+        }
         assert!(is_unreplyable("MAILER-DAEMON@x.example"));
         assert!(!is_unreplyable("replies@x.example"));
     }
@@ -337,7 +368,8 @@ mod tests {
         person(&conn, "kim.b@example.org", "Kim Brandt", 1);
         let got = lookup(&conn, "kim", 2).unwrap();
         let alder = got.iter().filter(|c| c.name == "Kim Alder").count();
-        assert_eq!(alder, MAX_ADDRESSES_PER_CONTACT, "{got:?}");
+        // Every address of the first Kim, none withheld by alphabet.
+        assert_eq!(alder, 4, "{got:?}");
         assert!(
             got.iter().any(|c| c.name == "Kim Brandt"),
             "the second Kim is offered: {got:?}"

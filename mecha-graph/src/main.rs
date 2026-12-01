@@ -916,7 +916,8 @@ enum Command {
     Contacts {
         /// What has been typed so far
         query: String,
-        /// Most rows to return (capped at 50)
+        /// Most contacts to return (capped at 50); each comes with every
+        /// address on file, so there can be more rows than this
         #[arg(long, default_value_t = 8)]
         limit: usize,
     },
