@@ -2506,12 +2506,22 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         }
         Command::TaskPosition { task, position, clear } => {
+            // `--json` (or a pipe) answers `{task, position}` on every branch,
+            // as `task-project` does — the board is a program (review of #30).
+            let json = want_json(cli_json, cli_text);
+            let say = |p: Option<f64>, prose: String| {
+                if json {
+                    println!("{}", serde_json::json!({ "task": task, "position": p }));
+                } else {
+                    println!("{prose}");
+                }
+            };
             if clear {
                 gtd::set_task_position(&conn, &task, None)?;
-                println!("{task} is back in the board's own order");
+                say(None, format!("{task} is back in the board's own order"));
             } else if let Some(p) = position {
                 gtd::set_task_position(&conn, &task, Some(p))?;
-                println!("{task} placed at {p}");
+                say(Some(p), format!("{task} placed at {p}"));
             } else {
                 // Omitted reads, never erases: an absent argument meaning
                 // "clear" is the convention `captured_from` already ruled
@@ -2519,8 +2529,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 let t = gtd::get_task(&conn, &task)?
                     .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
                 match t.position {
-                    Some(p) => println!("{task} is at {p}"),
-                    None => println!("{task} is unplaced (the board's own order)"),
+                    Some(p) => say(Some(p), format!("{task} is at {p}")),
+                    None => say(None, format!("{task} is unplaced (the board's own order)")),
                 }
             }
         }

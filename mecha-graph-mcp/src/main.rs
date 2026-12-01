@@ -272,7 +272,8 @@ fn tool_definitions() -> Value {
                             "at": { "type": "string", "description": "When the original is dated, RFC 3339" }
                         },
                         "required": ["kind", "id"]
-                    }
+                    },
+                    "position": { "description": "Not accepted: a task's place in the owner's list is theirs to set. Leave it out (null is fine); a number is refused and no task is created." }
                 },
                 "required": ["name"]
             }
@@ -1547,10 +1548,17 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // A JSON null is absent, as for every other field here: a consumer that
     // sends back the row it read (where an unplaced task says `null`) must
     // still be able to close it (found in review of #30).
-    if args.get("position").is_some_and(|v| !v.is_null()) {
-        return Err(mecha_graph_core::Error::Other(
-            "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
-        ));
+    //
+    // An echo is not a change: a placed task's row carries its number, and a
+    // consumer sending back what it read must not be refused for it — only a
+    // different value is (found in review of #30).
+    if let Some(sent) = args.get("position").filter(|v| !v.is_null()) {
+        let stored = gtd::get_task(conn, task)?.and_then(|t| t.position);
+        if sent.as_f64() != stored {
+            return Err(mecha_graph_core::Error::Other(
+                "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
+            ));
+        }
     }
     // And who the task waits on — resolved after the status landed, a typo
     // returned an error on a call that had already closed the task and
@@ -2529,6 +2537,16 @@ mod tests {
         );
         assert!(closed.is_ok(), "{closed:?}");
         // And create refuses a placement rather than dropping it.
+        // An echo of the stored value is not a change, and is accepted.
+        let fresh = kg_task_create(&conn, &json!({ "name": "Echoed" })).unwrap();
+        let fid = fresh["id"].as_str().unwrap().to_string();
+        gtd::set_task_position(&conn, &fid, Some(2.5)).unwrap();
+        let echoed = kg_task_update(
+            &conn,
+            &json!({ "task": fid, "status": "next", "position": 2.5 }),
+        );
+        assert!(echoed.is_ok(), "{echoed:?}");
+        assert!(kg_task_update(&conn, &json!({ "task": fid, "position": 7 })).is_err());
         assert!(kg_task_create(&conn, &json!({ "name": "Placed", "position": 1 })).is_err());
         assert!(kg_task_create(&conn, &json!({ "name": "Unplaced", "position": null })).is_ok());
     }
