@@ -58,44 +58,69 @@ fn is_unreplyable(email: &str) -> bool {
         .any(|w| squashed.contains(w))
 }
 
+/// The most addresses one contact contributes. A person with four on file
+/// is still one person, and must not crowd the second Kim out of a short list.
+pub const MAX_ADDRESSES_PER_CONTACT: usize = 3;
+
 /// Contacts whose name, alias or address starts with `query` — at the
-/// start of the field or at the start of any word in a name. An empty
-/// query matches nothing (an address book is not dumped by asking for
-/// nothing). `limit` is clamped to `1..=MAX_LIMIT`.
+/// start of the field or at the start of any word of a name or alias (after
+/// a space or a hyphen, so `jane` finds Mary-Jane). An empty query matches
+/// nothing (an address book is not dumped by asking for nothing). `limit`
+/// counts **contacts**, clamped to `1..=MAX_LIMIT`; each contributes at most
+/// [`MAX_ADDRESSES_PER_CONTACT`] addresses.
 ///
-/// Order: an address or display name that *begins* with the query first,
-/// then by how much the owner corresponds with them, then by recency.
+/// Order: a contact whose address, name or alias *begins* with the query
+/// first, then by how much the owner corresponds with them, then by recency;
+/// within a contact, an address that begins with the query first.
+///
+/// Names are compared through `canonical_name` and `node_alias`, both stored
+/// lowercased, against a lowercased query — SQLite's `LIKE` folds case for
+/// ASCII only, so `n.name` would miss `Ólafur` typed as `ól`.
 pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contact>> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Ok(Vec::new());
     }
     let limit = limit.clamp(1, MAX_LIMIT);
-    let start = format!("{}%", like_escape(&q));
-    let word = format!("% {}%", like_escape(&q));
+    let esc = like_escape(&q);
+    let start = format!("{esc}%");
+    let after_space = format!("% {esc}%");
+    let after_hyphen = format!("%-{esc}%");
 
-    // Over-fetch so the unreplyable filter cannot starve the list.
-    let fetch = (limit * 4) as i64;
+    // No LIMIT here, deliberately: the unreplyable filter runs in Rust, and a
+    // SQL limit would cut before it — a prefix matching two hundred no-reply
+    // senders and one real person would return nothing (found in review of
+    // #29). SQLite steps rows lazily, so stopping early below is the limit.
+    //
+    // Every sort key but the last two is per node, so one contact's rows are
+    // contiguous, which is what lets the loop count contacts.
     let mut stmt = conn.prepare(
         "SELECT n.id, n.node_type, n.name, i.value,
-                COALESCE(pi.interaction_count, 0), pi.last_email_at, pi.last_seen_at,
-                (i.value LIKE ?1 ESCAPE '\\' OR n.name LIKE ?1 ESCAPE '\\') AS leading
+                COALESCE(pi.interaction_count, 0), pi.last_email_at, pi.last_seen_at
          FROM node_identifier i
          JOIN nodes n ON n.id = i.node_id
          LEFT JOIN person_interaction pi ON pi.node_id = n.id
          WHERE i.kind = 'email'
            AND (i.value LIKE ?1 ESCAPE '\\'
-                OR n.name LIKE ?1 ESCAPE '\\' OR n.name LIKE ?2 ESCAPE '\\'
+                OR n.canonical_name LIKE ?1 ESCAPE '\\'
+                OR n.canonical_name LIKE ?2 ESCAPE '\\'
+                OR n.canonical_name LIKE ?3 ESCAPE '\\'
                 OR EXISTS (SELECT 1 FROM node_alias a
                            WHERE a.node_id = n.id
-                             AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\')))
-         ORDER BY leading DESC,
+                             AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\'
+                                  OR a.alias LIKE ?3 ESCAPE '\\')))
+         ORDER BY (n.canonical_name LIKE ?1 ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM node_alias a
+                              WHERE a.node_id = n.id AND a.alias LIKE ?1 ESCAPE '\\')
+                   OR EXISTS (SELECT 1 FROM node_identifier j
+                              WHERE j.node_id = n.id AND j.kind = 'email'
+                                AND j.value LIKE ?1 ESCAPE '\\')) DESC,
                   COALESCE(pi.interaction_count, 0) DESC,
                   COALESCE(pi.last_email_at, pi.last_seen_at, '') DESC,
-                  n.name, i.value
-         LIMIT ?3",
+                  n.canonical_name, n.id,
+                  (i.value LIKE ?1 ESCAPE '\\') DESC, i.value",
     )?;
-    let rows = stmt.query_map(params![start, word, fetch], |r| {
+    let rows = stmt.query_map(params![start, after_space, after_hyphen], |r| {
         Ok(Contact {
             node_id: r.get(0)?,
             node_type: r.get(1)?,
@@ -106,15 +131,24 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
             last_seen_at: r.get(6)?,
         })
     })?;
-    let mut out = Vec::new();
+    let mut out: Vec<Contact> = Vec::new();
+    let (mut contacts, mut of_this) = (0usize, 0usize);
     for row in rows {
         let c = row?;
         if is_unreplyable(&c.email) {
             continue;
         }
-        out.push(c);
-        if out.len() == limit {
-            break;
+        let same = out.last().is_some_and(|p| p.node_id == c.node_id);
+        if !same {
+            if contacts == limit {
+                break;
+            }
+            contacts += 1;
+            of_this = 0;
+        }
+        if of_this < MAX_ADDRESSES_PER_CONTACT {
+            out.push(c);
+            of_this += 1;
         }
     }
     Ok(out)
@@ -256,5 +290,86 @@ mod tests {
         }
         assert_eq!(lookup(&conn, "kit", 0).unwrap().len(), 1);
         assert_eq!(lookup(&conn, "kit", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_crowd_of_no_reply_senders_cannot_hide_a_real_person() {
+        let conn = db::open_memory().unwrap();
+        for i in 0..200 {
+            person(
+                &conn,
+                &format!("noreply{i}@nora-shop.example"),
+                &format!("Nora Shop {i}"),
+                0,
+            );
+        }
+        person(&conn, "nora.vance@example.org", "Nora Vance", 0);
+        assert_eq!(
+            emails(&lookup(&conn, "nora", 8).unwrap()),
+            ["nora.vance@example.org"]
+        );
+    }
+
+    #[test]
+    fn a_hyphen_starts_a_word() {
+        let conn = db::open_memory().unwrap();
+        person(&conn, "mj@example.org", "Mary-Jane Okonkwo", 0);
+        assert_eq!(
+            emails(&lookup(&conn, "jane", 8).unwrap()),
+            ["mj@example.org"]
+        );
+    }
+
+    #[test]
+    fn the_limit_counts_people_not_addresses() {
+        let conn = db::open_memory().unwrap();
+        let id = person(&conn, "kim.a1@example.org", "Kim Alder", 9);
+        for n in 2..=4 {
+            graph::upsert_identifier(
+                &conn,
+                "email",
+                &format!("kim.a{n}@example.org"),
+                &id,
+                "test",
+            )
+            .unwrap();
+        }
+        person(&conn, "kim.b@example.org", "Kim Brandt", 1);
+        let got = lookup(&conn, "kim", 2).unwrap();
+        let alder = got.iter().filter(|c| c.name == "Kim Alder").count();
+        assert_eq!(alder, MAX_ADDRESSES_PER_CONTACT, "{got:?}");
+        assert!(
+            got.iter().any(|c| c.name == "Kim Brandt"),
+            "the second Kim is offered: {got:?}"
+        );
+        // One person's addresses arrive together.
+        let first_other = got.iter().position(|c| c.name != "Kim Alder").unwrap();
+        assert!(
+            got[first_other..].iter().all(|c| c.name != "Kim Alder"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn an_alias_that_is_the_query_leads() {
+        let conn = db::open_memory().unwrap();
+        let id = person(&conn, "e.hart@example.org", "Elizabeth Hart", 0);
+        graph::add_alias(&conn, &id, "Liz", "manual").unwrap();
+        person(&conn, "omar@example.org", "Omar Lizarraga", 50);
+        assert_eq!(
+            emails(&lookup(&conn, "liz", 8).unwrap())[0],
+            "e.hart@example.org"
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_prefix_leads_like_an_ascii_one() {
+        let conn = db::open_memory().unwrap();
+        person(&conn, "rae@example.org", "Rae Ólason", 50);
+        person(&conn, "olafur@example.org", "Ólafur Jónsson", 0);
+        assert_eq!(
+            emails(&lookup(&conn, "Ól", 8).unwrap())[0],
+            "olafur@example.org"
+        );
     }
 }
