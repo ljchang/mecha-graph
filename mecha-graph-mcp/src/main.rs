@@ -1324,6 +1324,13 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     let name = scalar_arg(args, "name")
         .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — no task was created")))?
         .unwrap_or_default();
+    // A placement is the owner's to make, on create as on update: refused by
+    // name, never dropped and answered `created` (found in review of #30).
+    if args.get("position").is_some_and(|v| !v.is_null()) {
+        return Err(mecha_graph_core::Error::Other(
+            "position is the owner's to set (their board, or `mecha-graph task-position`) — no task was created".into(),
+        ));
+    }
     if name.trim().is_empty() {
         // The commonest malformed call, with the clause every other
         // refusal here carries (found on review).
@@ -1536,7 +1543,10 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // `position` is on every row this surface hands out, and it is the
     // owner's: refused by name before anything is written, never skipped
     // and answered `updated` (found in review of #30).
-    if args.get("position").is_some() {
+    // A JSON null is absent, as for every other field here: a consumer that
+    // sends back the row it read (where an unplaced task says `null`) must
+    // still be able to close it (found in review of #30).
+    if args.get("position").is_some_and(|v| !v.is_null()) {
         return Err(mecha_graph_core::Error::Other(
             "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
         ));
@@ -2511,6 +2521,15 @@ mod tests {
             .find(|t| t["id"] == id.as_str())
             .unwrap();
         assert_eq!(row["position"], 2.5);
+        // A null position is absent: the row a consumer read can be sent back.
+        let closed = kg_task_update(
+            &conn,
+            &json!({ "task": id, "status": "done", "position": null }),
+        );
+        assert!(closed.is_ok(), "{closed:?}");
+        // And create refuses a placement rather than dropping it.
+        assert!(kg_task_create(&conn, &json!({ "name": "Placed", "position": 1 })).is_err());
+        assert!(kg_task_create(&conn, &json!({ "name": "Unplaced", "position": null })).is_ok());
     }
 
     /// The consumer reads `project_id` off the wire, not off `TaskItem`:

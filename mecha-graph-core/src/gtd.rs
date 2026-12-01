@@ -365,9 +365,10 @@ fn list_tasks_filtered(
                     .unwrap_or_default(),
                 project_id: r.get(15)?,
                 created_at: r.get(16)?,
-                // A position that is not a number (a hand-edited property)
-                // reads as unplaced, never as an error that sinks the list.
-                position: r.get::<_, Option<f64>>(17).ok().flatten(),
+                // A number or NULL by construction (the `CASE` in the query
+                // makes a hand-edited non-number NULL, i.e. unplaced), so a
+                // type error here is a real one and fails the row.
+                position: r.get(17)?,
             })
         })?
         .collect::<std::result::Result<_, _>>()?;

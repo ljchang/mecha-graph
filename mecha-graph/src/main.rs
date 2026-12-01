@@ -878,10 +878,10 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
-    /// Place a task in the owner's manual order (lower sorts first), or omit
-    /// the position to take it back out. The owner's lane only: a board drag
-    /// calls this, and it is deliberately not on `kg_task_update`, so no model
-    /// can rearrange the list
+    /// Place a task in the owner's manual order (lower sorts first); with no
+    /// position, print where it is; `--clear` takes it back out. The owner's
+    /// lane only: a board drag calls this, and it is deliberately not on
+    /// `kg_task_update`, so no model can rearrange the list
     TaskPosition {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: String,
