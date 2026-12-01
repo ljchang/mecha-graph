@@ -924,6 +924,19 @@ enum Command {
     },
     /// List duplicate-person merge candidates (same full name)
     Dups,
+    /// Address-book lookup: contacts whose name, alias or email starts with
+    /// what was typed — names and addresses only, for a recipient field. A
+    /// contact whose name, alias or address *begins* with it comes first, then
+    /// the ones you correspond with most; no-reply addresses are left out.
+    /// Read-only
+    Contacts {
+        /// What has been typed so far
+        query: String,
+        /// Most contacts to return (capped at 50); each comes with every
+        /// address on file, so there can be more rows than this
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
     /// Show or set the graph's owner — the person whose life this is
     Owner {
         /// Name, alias, or email to mark as owner; omit to show the current one
@@ -2852,6 +2865,29 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             format!("  {}", extra.join(" · "))
                         })
                     );
+                }
+            }
+        }
+        Command::Contacts { query, limit } => {
+            let found = mecha_graph_core::contacts::lookup(&conn, &query, limit)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string(&found)?);
+            } else if found.is_empty() {
+                println!("no contacts match");
+            } else {
+                // One line per contact, its addresses after it: `lookup`
+                // returns every address a contact has, and a name repeated per
+                // address reads as several people.
+                let mut i = 0;
+                while i < found.len() {
+                    let c = &found[i];
+                    let addrs: Vec<&str> = found[i..]
+                        .iter()
+                        .take_while(|o| o.node_id == c.node_id)
+                        .map(|o| o.email.as_str())
+                        .collect();
+                    println!("{}  <{}>  ({} interactions)", c.name, addrs.join(">, <"), c.interaction_count);
+                    i += addrs.len();
                 }
             }
         }

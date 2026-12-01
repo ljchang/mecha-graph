@@ -39,6 +39,7 @@ JSON, no flag needed.
 | `summarize` | Refresh generated entity-scope summaries. |
 | `memory-md` | Generate the boot-injection memory file (~500 tokens) — a digest an agent can load at session start. |
 | `tags` | Every tag in use. |
+| `contacts <prefix>` | Address-book lookup for a recipient field: contacts whose name, alias or address starts with the prefix (any word start of a name, after a space or hyphen), those beginning with it first, then your busiest correspondents, no-reply addresses left out. `--limit` counts contacts (default 8, max 50), each with every address on file. Names and addresses only. `--json`: `[{node_id, node_type, name, email, interaction_count, last_email_at, last_seen_at}]`. |
 
 ## Curate — the review loop
 
