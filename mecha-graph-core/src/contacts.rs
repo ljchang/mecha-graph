@@ -123,16 +123,18 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
     let mut stmt = conn.prepare(
         "SELECT n.id, n.node_type, n.name, i.value,
                 COALESCE(pi.interaction_count, 0), pi.last_email_at, pi.last_seen_at,
-                (n.canonical_name LIKE ?1 ESCAPE '\\'
-                 OR EXISTS (SELECT 1 FROM node_alias a
-                            WHERE a.node_id = n.id AND a.alias LIKE ?1 ESCAPE '\\')) AS name_leads,
+                (n.canonical_name LIKE ?1 ESCAPE '\\') AS name_leads,
                 (n.canonical_name LIKE ?1 ESCAPE '\\'
                  OR n.canonical_name LIKE ?2 ESCAPE '\\'
-                 OR n.canonical_name LIKE ?3 ESCAPE '\\'
-                 OR EXISTS (SELECT 1 FROM node_alias a
-                            WHERE a.node_id = n.id
-                              AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\'
-                                   OR a.alias LIKE ?3 ESCAPE '\\'))) AS name_matches
+                 OR n.canonical_name LIKE ?3 ESCAPE '\\') AS name_matches,
+                -- The matching aliases themselves, judged below: ingest stores
+                -- an address's local part as an alias, so `noreply@…` leaves
+                -- the alias `noreply`, which must not re-supply the match its
+                -- hidden address lost (found in review of #29).
+                (SELECT group_concat(a.alias, char(31)) FROM node_alias a
+                 WHERE a.node_id = n.id
+                   AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\'
+                        OR a.alias LIKE ?3 ESCAPE '\\')) AS aliases
          FROM node_identifier i
          JOIN nodes n ON n.id = i.node_id
          LEFT JOIN person_interaction pi ON pi.node_id = n.id
@@ -168,6 +170,7 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
             },
             r.get::<_, bool>(7)?,
             r.get::<_, bool>(8)?,
+            r.get::<_, Option<String>>(9)?,
         ))
     })?;
 
@@ -196,10 +199,23 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
         });
     };
     for row in rows {
-        let (c, name_leads, name_matches) = row?;
+        let (c, name_leads, name_matches, aliases) = row?;
         if current.as_ref().is_none_or(|(id, ..)| *id != c.node_id) {
             close(current.take(), &mut groups);
-            current = Some((c.node_id.clone(), Vec::new(), name_leads, name_matches));
+            // An alias counts unless it is a no-reply address's local part.
+            let shown: Vec<&str> = aliases
+                .as_deref()
+                .unwrap_or("")
+                .split('\u{1f}')
+                .filter(|a| !a.is_empty() && !is_unreplyable(&format!("{a}@alias")))
+                .collect();
+            let alias_leads = shown.iter().any(|a| a.starts_with(&q));
+            current = Some((
+                c.node_id.clone(),
+                Vec::new(),
+                name_leads || alias_leads,
+                name_matches || !shown.is_empty(),
+            ));
         }
         if !is_unreplyable(&c.email) {
             if let Some((_, kept, ..)) = current.as_mut() {
@@ -489,5 +505,20 @@ mod tests {
         person(&conn, "rosa@example.org", "Rosa Diaz", 0);
         let found = lookup(&conn, "ro", 8).unwrap();
         assert_eq!(emails(&found), ["rosa@example.org", "luis@example.org"]);
+    }
+
+    #[test]
+    fn the_alias_a_hidden_address_leaves_does_not_match_either() {
+        let conn = db::open_memory().unwrap();
+        // The ordinary ingest path: the first address's local part becomes an
+        // alias, so this node carries the alias `noreply`.
+        let shop = person(&conn, "noreply@shop.example", "Acme Shop", 90);
+        graph::upsert_identifier(&conn, "email", "orders@shop.example", &shop, "test").unwrap();
+        person(&conn, "nora.kim@example.org", "Nora Kim", 1);
+        let found = lookup(&conn, "no", 8).unwrap();
+        assert_eq!(emails(&found), ["nora.kim@example.org"]);
+        // A real alias still finds its contact.
+        let found = lookup(&conn, "orde", 8).unwrap();
+        assert_eq!(emails(&found), ["orders@shop.example"]);
     }
 }

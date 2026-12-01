@@ -910,9 +910,10 @@ enum Command {
     /// List duplicate-person merge candidates (same full name)
     Dups,
     /// Address-book lookup: contacts whose name, alias or email starts with
-    /// what was typed — names and addresses only, for a recipient field.
-    /// Ranked by how much you correspond with them; no-reply addresses are
-    /// left out. Read-only
+    /// what was typed — names and addresses only, for a recipient field. A
+    /// contact whose name, alias or address *begins* with it comes first, then
+    /// the ones you correspond with most; no-reply addresses are left out.
+    /// Read-only
     Contacts {
         /// What has been typed so far
         query: String,
@@ -2830,8 +2831,19 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             } else if found.is_empty() {
                 println!("no contacts match");
             } else {
-                for c in found {
-                    println!("{} <{}>  ({} interactions)", c.name, c.email, c.interaction_count);
+                // One line per contact, its addresses after it: `lookup`
+                // returns every address a contact has, and a name repeated per
+                // address reads as several people.
+                let mut i = 0;
+                while i < found.len() {
+                    let c = &found[i];
+                    let addrs: Vec<&str> = found[i..]
+                        .iter()
+                        .take_while(|o| o.node_id == c.node_id)
+                        .map(|o| o.email.as_str())
+                        .collect();
+                    println!("{}  <{}>  ({} interactions)", c.name, addrs.join(">, <"), c.interaction_count);
+                    i += addrs.len();
                 }
             }
         }
