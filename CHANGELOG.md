@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tasks carry `created_at` and the owner's manual `position`, and
+  `mecha-graph task-position <task> [position]` sets it.** The position is a
+  node property like `session` (no migration), read by nothing in the graph,
+  and written only by the owner's lane — deliberately not on
+  `kg_task_update`, so no model can rearrange someone's list. A non-numeric
+  position reads as unplaced rather than failing the list.
 - **`mecha-graph contacts <prefix>`: an address-book lookup for a recipient
   field.** Nodes holding an email identifier whose name, alias or address
   starts with what was typed (at the start of any word of a name), ranked with

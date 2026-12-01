@@ -878,6 +878,21 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
+    /// Place a task in the owner's manual order (lower sorts first); with no
+    /// position, print where it is; `--clear` takes it back out. The owner's
+    /// lane only: a board drag calls this, and it is deliberately not on
+    /// `kg_task_update`, so no model can rearrange the list
+    TaskPosition {
+        /// The task's node id, e.g. 'task-1a2b3c4d'
+        task: String,
+        /// Any finite number. Omit it to print the current position — as
+        /// `task-project` with no parent prints the parent — never to erase it
+        #[arg(allow_negative_numbers = true)]
+        position: Option<f64>,
+        /// Take the task out of the manual order
+        #[arg(long, conflicts_with = "position")]
+        clear: bool,
+    },
     /// Scan task titles for entities the graph already knows, filing matches
     /// as unreviewed (`shadow`) `about` associations. Dry unless --apply
     ScanTasks {
@@ -2501,6 +2516,35 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("survey only; --apply --include-plausible detaches every row above");
             } else {
                 println!("survey only; --apply detaches the slips (--include-plausible the rest)");
+            }
+        }
+        Command::TaskPosition { task, position, clear } => {
+            // `--json` (or a pipe) answers `{task, position}` on every branch,
+            // as `task-project` does — the board is a program (review of #30).
+            let json = want_json(cli_json, cli_text);
+            let say = |p: Option<f64>, prose: String| {
+                if json {
+                    println!("{}", serde_json::json!({ "task": task, "position": p }));
+                } else {
+                    println!("{prose}");
+                }
+            };
+            if clear {
+                gtd::set_task_position(&conn, &task, None)?;
+                say(None, format!("{task} is back in the board's own order"));
+            } else if let Some(p) = position {
+                gtd::set_task_position(&conn, &task, Some(p))?;
+                say(Some(p), format!("{task} placed at {p}"));
+            } else {
+                // Omitted reads, never erases: an absent argument meaning
+                // "clear" is the convention `captured_from` already ruled
+                // against (found in review of #30).
+                let t = gtd::get_task(&conn, &task)?
+                    .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
+                match t.position {
+                    Some(p) => say(Some(p), format!("{task} is at {p}")),
+                    None => say(None, format!("{task} is unplaced (the board's own order)")),
+                }
             }
         }
         Command::TaskProject { task, project } => {

@@ -236,7 +236,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each `{name, unreviewed}`, where `unreviewed: true` means a title-scan guess nobody has vetted — say so rather than reporting it as established), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each `{name, unreviewed}`, where `unreviewed: true` means a title-scan guess nobody has vetted — say so rather than reporting it as established), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,7 +272,8 @@ fn tool_definitions() -> Value {
                             "at": { "type": "string", "description": "When the original is dated, RFC 3339" }
                         },
                         "required": ["kind", "id"]
-                    }
+                    },
+                    "position": { "description": "Not accepted: a task's place in the owner's list is theirs to set. Leave it out (null is fine); a number is refused and no task is created." }
                 },
                 "required": ["name"]
             }
@@ -294,7 +295,8 @@ fn tool_definitions() -> Value {
                     "about_add": { "type": "array", "items": { "type": "string" }, "description": "Also file this task under these people/projects/topics. Permanent association that survives completion — see kg_task_create's `about`. Adds; it never replaces what is already there." },
                     "about_remove": { "type": "array", "items": { "type": "string" }, "description": "Stop filing this task under these entities. A valid-time close (the association ended), not a retraction of something that was never true." },
                     "session": { "type": "string", "description": "The agent conversation working this task. Set by the harness that starts one — do not invent a value; \"\" clears." },
-                    "captured_from": { "description": "What the task was captured from — same object kg_task_create takes; \"\" clears. Set it from what you actually read, never reconstructed from the task's wording." }
+                    "captured_from": { "description": "What the task was captured from — same object kg_task_create takes; \"\" clears. Set it from what you actually read, never reconstructed from the task's wording." },
+                    "position": { "description": "Read-only here: the owner's manual place in their list, which only they set. Send null or leave it out — sending back a row you read is fine — and a number is refused with nothing changed." }
                 },
                 "required": ["task"]
             }
@@ -1269,6 +1271,11 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         "unreadable_when": t.unreadable_when,
         "session": t.session, "completed_at": t.completed_at,
         "captured_from": t.captured_from,
+        // The "added" sort, and the owner's manual place (set only through
+        // the `task-position` CLI verb, never a field here). On the wire,
+        // not only on `TaskItem`: this object is the whole of what a
+        // consumer reads (found in review of #30 — they stopped at the struct).
+        "created_at": t.created_at, "position": t.position,
         "overdue": overdue
     })
 }
@@ -1319,6 +1326,13 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     let name = scalar_arg(args, "name")
         .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — no task was created")))?
         .unwrap_or_default();
+    // A placement is the owner's to make, on create as on update: refused by
+    // name, never dropped and answered `created` (found in review of #30).
+    if args.get("position").is_some_and(|v| !v.is_null()) {
+        return Err(mecha_graph_core::Error::Other(
+            "position is the owner's to set (their board, or `mecha-graph task-position`) — no task was created".into(),
+        ));
+    }
     if name.trim().is_empty() {
         // The commonest malformed call, with the clause every other
         // refusal here carries (found on review).
@@ -1528,6 +1542,26 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     let context_arg = scalar_arg(args, "context").map_err(changed_nothing)?;
     let waiting_on_arg = scalar_arg(args, "waiting_on").map_err(changed_nothing)?;
     let session_arg = scalar_arg(args, "session").map_err(changed_nothing)?;
+    // `position` is on every row this surface hands out, and it is the
+    // owner's: refused by name before anything is written, never skipped
+    // and answered `updated` (found in review of #30).
+    // A JSON null is absent, as for every other field here: a consumer that
+    // sends back the row it read (where an unplaced task says `null`) must
+    // still be able to close it (found in review of #30).
+    //
+    // An echo is not a change: a placed task's row carries its number, and a
+    // consumer sending back what it read must not be refused for it — only a
+    // different value is (found in review of #30).
+    if let Some(sent) = args.get("position").filter(|v| !v.is_null()) {
+        let stored = gtd::get_task(conn, task)?.and_then(|t| t.position);
+        // A non-number is never an echo: `None == None` let `"first"` on an
+        // unplaced task through as `updated` (found in review of #30).
+        if sent.as_f64().is_none() || sent.as_f64() != stored {
+            return Err(mecha_graph_core::Error::Other(
+                "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
+            ));
+        }
+    }
     // And who the task waits on — resolved after the status landed, a typo
     // returned an error on a call that had already closed the task and
     // retired the live claim (found on review, the one writer the block's
@@ -2440,6 +2474,96 @@ mod tests {
             out["task"]["about"].as_array().unwrap().is_empty(),
             "and a removal that did happen shows as one"
         );
+    }
+
+    /// `created_at` and `position` reach the wire, not only `TaskItem` —
+    /// `task_json` is all a consumer reads — and `position` is null rather
+    /// than missing until the owner places a task, and is not something
+    /// `kg_task_update` can set.
+    #[test]
+    fn every_task_surface_carries_created_at_and_position_on_the_wire() {
+        let conn = open_memory().unwrap();
+        let created = kg_task_create(&conn, &json!({ "name": "Book the room" })).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        // Null, not missing, before a placement: a reader can tell "unplaced"
+        // from "older server".
+        assert!(created["task"].get("position").is_some_and(Value::is_null));
+        assert!(created["task"]["created_at"].is_string());
+
+        gtd::set_task_position(&conn, &id, Some(2.5)).unwrap();
+        let listed = kg_task_list(&conn, &json!({})).unwrap();
+        let row = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["position"], 2.5);
+        assert!(row["created_at"].is_string());
+
+        let updated = kg_task_update(&conn, &json!({ "task": id, "status": "next" })).unwrap();
+        assert_eq!(updated["task"]["position"], 2.5);
+        // `position` is not something the model's update can set: a number is
+        // refused before anything in the call is written.
+        let refused = kg_task_update(
+            &conn,
+            &json!({ "task": id, "position": 9, "status": "waiting" }),
+        );
+        assert!(
+            refused.is_err(),
+            "a position on the model's update is refused, not skipped"
+        );
+        let row = kg_task_list(&conn, &json!({})).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            row["status"], "next",
+            "and nothing else in that call was written"
+        );
+        let again = kg_task_list(&conn, &json!({})).unwrap();
+        let row = again["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(row["position"], 2.5);
+        // A null position is absent: the row a consumer read can be sent back.
+        let closed = kg_task_update(
+            &conn,
+            &json!({ "task": id, "status": "done", "position": null }),
+        );
+        assert!(closed.is_ok(), "{closed:?}");
+        // And create refuses a placement rather than dropping it.
+        // An echo of the stored value is not a change, and is accepted.
+        let fresh = kg_task_create(&conn, &json!({ "name": "Echoed" })).unwrap();
+        let fid = fresh["id"].as_str().unwrap().to_string();
+        gtd::set_task_position(&conn, &fid, Some(2.5)).unwrap();
+        let echoed = kg_task_update(
+            &conn,
+            &json!({ "task": fid, "status": "next", "position": 2.5 }),
+        );
+        assert!(echoed.is_ok(), "{echoed:?}");
+        assert!(kg_task_update(&conn, &json!({ "task": fid, "position": 7 })).is_err());
+        // A non-number is refused even where nothing is stored to compare.
+        let unplaced = kg_task_create(&conn, &json!({ "name": "Unplaced too" })).unwrap();
+        let uid = unplaced["id"].as_str().unwrap().to_string();
+        for junk in [json!("first"), json!(true), json!([1]), json!({ "p": 1 })] {
+            assert!(
+                kg_task_update(
+                    &conn,
+                    &json!({ "task": uid, "position": junk, "status": "waiting" })
+                )
+                .is_err(),
+                "{junk} must be refused"
+            );
+        }
+        assert!(kg_task_create(&conn, &json!({ "name": "Placed", "position": 1 })).is_err());
+        assert!(kg_task_create(&conn, &json!({ "name": "Unplaced", "position": null })).is_ok());
     }
 
     /// The consumer reads `project_id` off the wire, not off `TaskItem`:
