@@ -885,9 +885,13 @@ enum Command {
     TaskPosition {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: String,
-        /// Any finite number; omit to clear
+        /// Any finite number. Omit it to print the current position — as
+        /// `task-project` with no parent prints the parent — never to erase it
         #[arg(allow_negative_numbers = true)]
         position: Option<f64>,
+        /// Take the task out of the manual order
+        #[arg(long, conflicts_with = "position")]
+        clear: bool,
     },
     /// Scan task titles for entities the graph already knows, filing matches
     /// as unreviewed (`shadow`) `about` associations. Dry unless --apply
@@ -2501,11 +2505,23 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("survey only; --apply detaches the slips (--include-plausible the rest)");
             }
         }
-        Command::TaskPosition { task, position } => {
-            gtd::set_task_position(&conn, &task, position)?;
-            match position {
-                Some(p) => println!("{task} placed at {p}"),
-                None => println!("{task} is back in the board's own order"),
+        Command::TaskPosition { task, position, clear } => {
+            if clear {
+                gtd::set_task_position(&conn, &task, None)?;
+                println!("{task} is back in the board's own order");
+            } else if let Some(p) = position {
+                gtd::set_task_position(&conn, &task, Some(p))?;
+                println!("{task} placed at {p}");
+            } else {
+                // Omitted reads, never erases: an absent argument meaning
+                // "clear" is the convention `captured_from` already ruled
+                // against (found in review of #30).
+                let t = gtd::get_task(&conn, &task)?
+                    .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
+                match t.position {
+                    Some(p) => println!("{task} is at {p}"),
+                    None => println!("{task} is unplaced (the board's own order)"),
+                }
             }
         }
         Command::TaskProject { task, project } => {

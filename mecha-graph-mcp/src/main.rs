@@ -1533,6 +1533,14 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     let context_arg = scalar_arg(args, "context").map_err(changed_nothing)?;
     let waiting_on_arg = scalar_arg(args, "waiting_on").map_err(changed_nothing)?;
     let session_arg = scalar_arg(args, "session").map_err(changed_nothing)?;
+    // `position` is on every row this surface hands out, and it is the
+    // owner's: refused by name before anything is written, never skipped
+    // and answered `updated` (found in review of #30).
+    if args.get("position").is_some() {
+        return Err(mecha_graph_core::Error::Other(
+            "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
+        ));
+    }
     // And who the task waits on — resolved after the status landed, a typo
     // returned an error on a call that had already closed the task and
     // retired the live claim (found on review, the one writer the block's
@@ -2476,7 +2484,25 @@ mod tests {
         assert_eq!(updated["task"]["position"], 2.5);
         // `position` is not something the model's update can set: the field
         // is unknown to kg_task_update and changes nothing.
-        let _ = kg_task_update(&conn, &json!({ "task": id, "position": 9 }));
+        let refused = kg_task_update(
+            &conn,
+            &json!({ "task": id, "position": 9, "status": "waiting" }),
+        );
+        assert!(
+            refused.is_err(),
+            "a position on the model's update is refused, not skipped"
+        );
+        let row = kg_task_list(&conn, &json!({})).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            row["status"], "next",
+            "and nothing else in that call was written"
+        );
         let again = kg_task_list(&conn, &json!({})).unwrap();
         let row = again["items"]
             .as_array()

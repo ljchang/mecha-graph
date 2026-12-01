@@ -260,7 +260,10 @@ fn list_tasks_filtered(
                 (SELECT p.id FROM nodes p WHERE p.id = td.parent_id),
                 -- Appended after column 15, so no earlier index moves.
                 n.created_at,
-                json_extract(n.properties, '$.position')
+                -- A number only: json_extract hands a JSON boolean back as
+                -- 1 or 0, which would read as a real, early placement.
+                CASE WHEN json_type(n.properties, '$.position') IN ('integer', 'real')
+                     THEN json_extract(n.properties, '$.position') END
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
@@ -5143,6 +5146,18 @@ mod position_tests {
         let id = task(&conn, "Book the room");
         conn.execute(
             "UPDATE nodes SET properties = json_set(properties, '$.position', 'first') WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+        let t = list_tasks(&conn, false)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.node_id == id)
+            .unwrap();
+        assert_eq!(t.position, None);
+        // A boolean is not a place either, though SQLite would hand it back as 1.
+        conn.execute(
+            "UPDATE nodes SET properties = json_set(properties, '$.position', json('true')) WHERE id = ?1",
             [&id],
         )
         .unwrap();
