@@ -1554,7 +1554,9 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // different value is (found in review of #30).
     if let Some(sent) = args.get("position").filter(|v| !v.is_null()) {
         let stored = gtd::get_task(conn, task)?.and_then(|t| t.position);
-        if sent.as_f64() != stored {
+        // A non-number is never an echo: `None == None` let `"first"` on an
+        // unplaced task through as `updated` (found in review of #30).
+        if sent.as_f64().is_none() || sent.as_f64() != stored {
             return Err(mecha_graph_core::Error::Other(
                 "position is the owner's to set (their board, or `mecha-graph task-position`) — nothing was changed".into(),
             ));
@@ -2547,6 +2549,19 @@ mod tests {
         );
         assert!(echoed.is_ok(), "{echoed:?}");
         assert!(kg_task_update(&conn, &json!({ "task": fid, "position": 7 })).is_err());
+        // A non-number is refused even where nothing is stored to compare.
+        let unplaced = kg_task_create(&conn, &json!({ "name": "Unplaced too" })).unwrap();
+        let uid = unplaced["id"].as_str().unwrap().to_string();
+        for junk in [json!("first"), json!(true), json!([1]), json!({ "p": 1 })] {
+            assert!(
+                kg_task_update(
+                    &conn,
+                    &json!({ "task": uid, "position": junk, "status": "waiting" })
+                )
+                .is_err(),
+                "{junk} must be refused"
+            );
+        }
         assert!(kg_task_create(&conn, &json!({ "name": "Placed", "position": 1 })).is_err());
         assert!(kg_task_create(&conn, &json!({ "name": "Unplaced", "position": null })).is_ok());
     }
