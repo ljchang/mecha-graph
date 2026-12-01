@@ -78,6 +78,18 @@ pub struct TaskItem {
     /// finished work becoming unfindable. Keeping them apart is what lets
     /// both be right.
     pub about: Vec<TaskAbout>,
+    /// When the task was captured (`nodes.created_at`) — the "added" sort a
+    /// board offers beside the due date. Already what the board's own order
+    /// falls back to; carried so a consumer can sort by it.
+    pub created_at: Option<String>,
+    /// The owner's manual place for this task among the others, when they
+    /// have dragged it: lower sorts first. A **property, not a column**, the
+    /// same way `session` is: it is presentation the owner sets, read by
+    /// nothing in the graph, and a migration for it would be a schema change
+    /// for one consumer's view. Written only by the owner's lane
+    /// ([`set_task_position`], the `task-position` CLI verb), never through
+    /// `kg_task_update` — a model has no business rearranging someone's list.
+    pub position: Option<f64>,
     /// What the task was captured *from* — the email that asked, the
     /// stranger's request, the conversation it fell out of. See
     /// [`set_task_captured_from`] for the shape and why it is a pointer.
@@ -245,7 +257,10 @@ fn list_tasks_filtered(
                 -- handed out by neither, where the raw column minted a
                 -- pointer to nothing for a consumer to cite (found on
                 -- review). The survey reads the raw column and reports it.
-                (SELECT p.id FROM nodes p WHERE p.id = td.parent_id)
+                (SELECT p.id FROM nodes p WHERE p.id = td.parent_id),
+                -- Appended after column 15, so no earlier index moves.
+                n.created_at,
+                json_extract(n.properties, '$.position')
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
@@ -346,6 +361,10 @@ fn list_tasks_filtered(
                     .map(|joined| joined.split(NAME_SEP).map(str::to_string).collect())
                     .unwrap_or_default(),
                 project_id: r.get(15)?,
+                created_at: r.get(16)?,
+                // A position that is not a number (a hand-edited property)
+                // reads as unplaced, never as an error that sinks the list.
+                position: r.get::<_, Option<f64>>(17).ok().flatten(),
             })
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -1598,6 +1617,39 @@ pub fn set_task_session(conn: &Connection, node_id: &str, session: &str) -> Resu
         }
     } else {
         node.set_property("session", serde_json::json!(session));
+    }
+    crate::graph::upsert_node(conn, &node)?;
+    Ok(())
+}
+
+/// Place a task in the owner's manual order, or take it out with `None`.
+///
+/// The owner's lane only (the `task-position` CLI verb, which mecha's web
+/// board calls on a drag): it is not on `kg_task_update`, so no model can
+/// rearrange the list. A position must be a finite number — a NaN would sort
+/// nowhere and an infinity would pin a task past every later drag.
+pub fn set_task_position(conn: &Connection, node_id: &str, position: Option<f64>) -> Result<()> {
+    if let Some(p) = position {
+        if !p.is_finite() {
+            return Err(Error::Other(format!(
+                "position must be a finite number, not {p}"
+            )));
+        }
+    }
+    let mut node = match crate::graph::get_node(conn, node_id)? {
+        Some(n) => n,
+        None => return Err(Error::Other(format!("{node_id} is not a node"))),
+    };
+    if !is_task(conn, node_id)? {
+        return Err(Error::Other(format!("{node_id} is not a task")));
+    }
+    match position {
+        None => {
+            if let serde_json::Value::Object(ref mut map) = node.properties {
+                map.remove("position");
+            }
+        }
+        Some(p) => node.set_property("position", serde_json::json!(p)),
     }
     crate::graph::upsert_node(conn, &node)?;
     Ok(())
@@ -5031,5 +5083,74 @@ mod tests {
             report.minted, 0,
             "tasks are not entities to file each other under"
         );
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+    use crate::db;
+
+    fn task(conn: &Connection, name: &str) -> String {
+        create_task(conn, name, None, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_task_carries_its_creation_time_and_no_position_until_placed() {
+        let conn = db::open_memory().unwrap();
+        let id = task(&conn, "Book the room");
+        let t = list_tasks(&conn, false)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.node_id == id)
+            .unwrap();
+        assert!(t.created_at.is_some(), "created_at rides the payload");
+        assert_eq!(t.position, None);
+    }
+
+    #[test]
+    fn a_position_is_set_read_back_and_cleared() {
+        let conn = db::open_memory().unwrap();
+        let id = task(&conn, "Book the room");
+        set_task_position(&conn, &id, Some(1.5)).unwrap();
+        let read = |c: &Connection| {
+            list_tasks(c, false)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.node_id == id)
+                .unwrap()
+                .position
+        };
+        assert_eq!(read(&conn), Some(1.5));
+        set_task_position(&conn, &id, Some(-2.0)).unwrap();
+        assert_eq!(read(&conn), Some(-2.0));
+        set_task_position(&conn, &id, None).unwrap();
+        assert_eq!(read(&conn), None);
+    }
+
+    #[test]
+    fn a_position_must_be_finite_and_on_a_task() {
+        let conn = db::open_memory().unwrap();
+        let id = task(&conn, "Book the room");
+        assert!(set_task_position(&conn, &id, Some(f64::NAN)).is_err());
+        assert!(set_task_position(&conn, &id, Some(f64::INFINITY)).is_err());
+        assert!(set_task_position(&conn, "task-nope", Some(1.0)).is_err());
+    }
+
+    #[test]
+    fn a_non_numeric_position_reads_as_unplaced_not_an_error() {
+        let conn = db::open_memory().unwrap();
+        let id = task(&conn, "Book the room");
+        conn.execute(
+            "UPDATE nodes SET properties = json_set(properties, '$.position', 'first') WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+        let t = list_tasks(&conn, false)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.node_id == id)
+            .unwrap();
+        assert_eq!(t.position, None);
     }
 }

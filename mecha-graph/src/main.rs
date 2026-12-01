@@ -878,6 +878,17 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
+    /// Place a task in the owner's manual order (lower sorts first), or omit
+    /// the position to take it back out. The owner's lane only: a board drag
+    /// calls this, and it is deliberately not on `kg_task_update`, so no model
+    /// can rearrange the list
+    TaskPosition {
+        /// The task's node id, e.g. 'task-1a2b3c4d'
+        task: String,
+        /// Any finite number; omit to clear
+        #[arg(allow_negative_numbers = true)]
+        position: Option<f64>,
+    },
     /// Scan task titles for entities the graph already knows, filing matches
     /// as unreviewed (`shadow`) `about` associations. Dry unless --apply
     ScanTasks {
@@ -2488,6 +2499,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("survey only; --apply --include-plausible detaches every row above");
             } else {
                 println!("survey only; --apply detaches the slips (--include-plausible the rest)");
+            }
+        }
+        Command::TaskPosition { task, position } => {
+            gtd::set_task_position(&conn, &task, position)?;
+            match position {
+                Some(p) => println!("{task} placed at {p}"),
+                None => println!("{task} is back in the board's own order"),
             }
         }
         Command::TaskProject { task, project } => {

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tasks carry `created_at` and the owner's manual `position`, and
+  `mecha-graph task-position <task> [position]` sets it.** The position is a
+  node property like `session` (no migration), read by nothing in the graph,
+  and written only by the owner's lane — deliberately not on
+  `kg_task_update`, so no model can rearrange someone's list. A non-numeric
+  position reads as unplaced rather than failing the list.
 - **`mecha-graph redact --source <S> --source-id <ID>`, and redaction that
   reaches every table.** Redact by provenance as well as by uid — how mecha
   purges a deleted chat (`--source agent:mecha --source-id <session id>`); no
