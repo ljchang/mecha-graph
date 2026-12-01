@@ -236,7 +236,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each `{name, unreviewed}`, where `unreviewed: true` means a title-scan guess nobody has vetted — say so rather than reporting it as established), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each `{name, unreviewed}`, where `unreviewed: true` means a title-scan guess nobody has vetted — say so rather than reporting it as established), — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation), when it was added (`created_at`), and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2447,10 +2447,10 @@ mod tests {
         );
     }
 
-    /// The consumer reads `project_id` off the wire, not off `TaskItem`:
-    /// every task surface carries it, equal to the parent node's id, and
-    /// the create echo carries it at the moment the citing consumer has it
-    /// to record.
+    /// `created_at` and `position` reach the wire, not only `TaskItem` —
+    /// `task_json` is all a consumer reads — and `position` is null rather
+    /// than missing until the owner places a task, and is not something
+    /// `kg_task_update` can set.
     #[test]
     fn every_task_surface_carries_created_at_and_position_on_the_wire() {
         let conn = open_memory().unwrap();
@@ -2487,6 +2487,10 @@ mod tests {
         assert_eq!(row["position"], 2.5);
     }
 
+    /// The consumer reads `project_id` off the wire, not off `TaskItem`:
+    /// every task surface carries it, equal to the parent node's id, and
+    /// the create echo carries it at the moment the citing consumer has it
+    /// to record.
     #[test]
     fn every_task_surface_carries_the_project_id_on_the_wire() {
         let conn = open_memory().unwrap();
