@@ -109,17 +109,30 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
     // No LIMIT here, deliberately: the unreplyable filter runs in Rust, and a
     // SQL limit would cut before it — a prefix matching two hundred no-reply
     // senders and one real person would return nothing (found in review of
-    // #29). The cost is honest, not hidden: the leading key is a correlated
-    // EXISTS, so the plan is `USE TEMP B-TREE FOR ORDER BY` — every match is
-    // sorted before the first row comes back, and the `break` below saves the
-    // copying, not the sort. Measured on the owner's store, release build:
-    // about 10 ms a call for a one-letter prefix.
+    // #29). Every match is sorted before the first row comes back anyway
+    // (`USE TEMP B-TREE FOR ORDER BY`), so reading them all costs nothing
+    // new. Measured on the owner's store, release build: about 10 ms a call
+    // for a one-letter prefix.
     //
-    // Every sort key but the last two is per node, so one contact's rows are
-    // contiguous, which is what lets the loop count contacts.
+    // SQL orders by the per-contact keys and keeps one contact's rows
+    // together (`n.id` breaks the last tie). Whether a contact matches at
+    // all, and whether it *leads*, is decided below, after the unreplyable
+    // filter, from what will actually be shown: a contact found only through
+    // an address the filter hides would otherwise appear — ranked first —
+    // with nothing visibly matching what was typed (found in review of #29).
     let mut stmt = conn.prepare(
         "SELECT n.id, n.node_type, n.name, i.value,
-                COALESCE(pi.interaction_count, 0), pi.last_email_at, pi.last_seen_at
+                COALESCE(pi.interaction_count, 0), pi.last_email_at, pi.last_seen_at,
+                (n.canonical_name LIKE ?1 ESCAPE '\\'
+                 OR EXISTS (SELECT 1 FROM node_alias a
+                            WHERE a.node_id = n.id AND a.alias LIKE ?1 ESCAPE '\\')) AS name_leads,
+                (n.canonical_name LIKE ?1 ESCAPE '\\'
+                 OR n.canonical_name LIKE ?2 ESCAPE '\\'
+                 OR n.canonical_name LIKE ?3 ESCAPE '\\'
+                 OR EXISTS (SELECT 1 FROM node_alias a
+                            WHERE a.node_id = n.id
+                              AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\'
+                                   OR a.alias LIKE ?3 ESCAPE '\\'))) AS name_matches
          FROM node_identifier i
          JOIN nodes n ON n.id = i.node_id
          LEFT JOIN person_interaction pi ON pi.node_id = n.id
@@ -137,43 +150,72 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
                            WHERE a.node_id = n.id
                              AND (a.alias LIKE ?1 ESCAPE '\\' OR a.alias LIKE ?2 ESCAPE '\\'
                                   OR a.alias LIKE ?3 ESCAPE '\\')))
-         ORDER BY (n.canonical_name LIKE ?1 ESCAPE '\\'
-                   OR EXISTS (SELECT 1 FROM node_alias a
-                              WHERE a.node_id = n.id AND a.alias LIKE ?1 ESCAPE '\\')
-                   OR EXISTS (SELECT 1 FROM node_identifier j
-                              WHERE j.node_id = n.id AND j.kind = 'email'
-                                AND j.value LIKE ?1 ESCAPE '\\')) DESC,
-                  COALESCE(pi.interaction_count, 0) DESC,
+         ORDER BY COALESCE(pi.interaction_count, 0) DESC,
                   COALESCE(pi.last_email_at, pi.last_seen_at, '') DESC,
                   n.canonical_name, n.id,
                   (i.value LIKE ?1 ESCAPE '\\') DESC, i.value",
     )?;
     let rows = stmt.query_map(params![start, after_space, after_hyphen], |r| {
-        Ok(Contact {
-            node_id: r.get(0)?,
-            node_type: r.get(1)?,
-            name: r.get(2)?,
-            email: r.get(3)?,
-            interaction_count: r.get(4)?,
-            last_email_at: r.get(5)?,
-            last_seen_at: r.get(6)?,
-        })
+        Ok((
+            Contact {
+                node_id: r.get(0)?,
+                node_type: r.get(1)?,
+                name: r.get(2)?,
+                email: r.get(3)?,
+                interaction_count: r.get(4)?,
+                last_email_at: r.get(5)?,
+                last_seen_at: r.get(6)?,
+            },
+            r.get::<_, bool>(7)?,
+            r.get::<_, bool>(8)?,
+        ))
     })?;
-    let mut out: Vec<Contact> = Vec::new();
-    let mut contacts = 0usize;
-    for row in rows {
-        let c = row?;
-        if is_unreplyable(&c.email) {
-            continue;
-        }
-        if out.last().is_none_or(|p| p.node_id != c.node_id) {
-            if contacts == limit {
-                break;
-            }
-            contacts += 1;
-        }
-        out.push(c);
+
+    // One group per contact, holding only the addresses that will be shown.
+    struct Group {
+        rows: Vec<Contact>,
+        leads: bool,
     }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut current: Option<(String, Vec<Contact>, bool, bool)> = None;
+    let close = |cur: Option<(String, Vec<Contact>, bool, bool)>, groups: &mut Vec<Group>| {
+        let Some((_, kept, name_leads, name_matches)) = cur else {
+            return;
+        };
+        if kept.is_empty() {
+            return;
+        }
+        // Addresses match by prefix only, so an address match also leads.
+        let address_matches = kept.iter().any(|c| c.email.to_lowercase().starts_with(&q));
+        if !(name_matches || address_matches) {
+            return;
+        }
+        groups.push(Group {
+            rows: kept,
+            leads: name_leads || address_matches,
+        });
+    };
+    for row in rows {
+        let (c, name_leads, name_matches) = row?;
+        if current.as_ref().is_none_or(|(id, ..)| *id != c.node_id) {
+            close(current.take(), &mut groups);
+            current = Some((c.node_id.clone(), Vec::new(), name_leads, name_matches));
+        }
+        if !is_unreplyable(&c.email) {
+            if let Some((_, kept, ..)) = current.as_mut() {
+                kept.push(c);
+            }
+        }
+    }
+    close(current.take(), &mut groups);
+
+    // Leading contacts first; otherwise SQL's order (stable sort).
+    groups.sort_by_key(|g| !g.leads);
+    let out: Vec<Contact> = groups
+        .into_iter()
+        .take(limit)
+        .flat_map(|g| g.rows)
+        .collect();
     Ok(out)
 }
 
@@ -421,5 +463,31 @@ mod tests {
             .collect::<Vec<_>>();
         got.sort();
         assert_eq!(got, ["jane.smith@b.example", "js@a.example"]);
+    }
+
+    #[test]
+    fn a_contact_found_only_through_a_hidden_address_is_not_suggested() {
+        let conn = db::open_memory().unwrap();
+        // Ann's only match for "no" is a no-reply address the filter hides.
+        let ann = person(&conn, "ann.lee@example.org", "Ann Lee", 90);
+        graph::upsert_identifier(&conn, "email", "noreply@ann-shop.example", &ann, "test").unwrap();
+        person(&conn, "nora.kim@example.org", "Nora Kim", 1);
+        assert_eq!(
+            emails(&lookup(&conn, "no", 8).unwrap()),
+            ["nora.kim@example.org"]
+        );
+    }
+
+    #[test]
+    fn a_hidden_address_does_not_make_a_contact_lead() {
+        let conn = db::open_memory().unwrap();
+        // "ro" matches Luis mid-name (Romero) and at the start of a hidden
+        // no-reply address; Rosa matches at the start of her name. The hidden
+        // address must not lift Luis, busier as he is, above her.
+        let luis = person(&conn, "luis@example.org", "Luis Romero", 90);
+        graph::upsert_identifier(&conn, "email", "robot-noreply@x.example", &luis, "test").unwrap();
+        person(&conn, "rosa@example.org", "Rosa Diaz", 0);
+        let found = lookup(&conn, "ro", 8).unwrap();
+        assert_eq!(emails(&found), ["rosa@example.org", "luis@example.org"]);
     }
 }
