@@ -210,11 +210,16 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
                 .filter(|a| !a.is_empty() && !is_unreplyable(&format!("{a}@alias")))
                 .collect();
             let alias_leads = shown.iter().any(|a| a.starts_with(&q));
+            // Nor does a name that is itself a no-reply address: ingest names
+            // a person after their address when the mail gave no display
+            // name, so `noreply@shop.example` can be the name (found in
+            // review of #29 — the one path the filter did not cover).
+            let name_hidden = c.name.contains('@') && is_unreplyable(&c.name);
             current = Some((
                 c.node_id.clone(),
                 Vec::new(),
-                name_leads || alias_leads,
-                name_matches || !shown.is_empty(),
+                (name_leads && !name_hidden) || alias_leads,
+                (name_matches && !name_hidden) || !shown.is_empty(),
             ));
         }
         if !is_unreplyable(&c.email) {
@@ -520,5 +525,16 @@ mod tests {
         // A real alias still finds its contact.
         let found = lookup(&conn, "orde", 8).unwrap();
         assert_eq!(emails(&found), ["orders@shop.example"]);
+    }
+
+    #[test]
+    fn a_name_that_is_a_hidden_address_does_not_match_either() {
+        let conn = db::open_memory().unwrap();
+        // No display name: ingest names the node after its address.
+        let shop = person(&conn, "noreply@shop.example", "", 90);
+        graph::upsert_identifier(&conn, "email", "orders@shop.example", &shop, "test").unwrap();
+        person(&conn, "nora.kim@example.org", "Nora Kim", 1);
+        let found = lookup(&conn, "no", 8).unwrap();
+        assert_eq!(emails(&found), ["nora.kim@example.org"]);
     }
 }
