@@ -124,7 +124,12 @@ pub fn lookup(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Contac
          JOIN nodes n ON n.id = i.node_id
          LEFT JOIN person_interaction pi ON pi.node_id = n.id
          WHERE i.kind = 'email'
-           AND (i.value LIKE ?1 ESCAPE '\\'
+           -- Every condition is the CONTACT's, not this row's: a match on one
+           -- address brings all of that person's addresses, or the one the
+           -- owner writes to could be withheld (found in review of #29).
+           AND (EXISTS (SELECT 1 FROM node_identifier m
+                        WHERE m.node_id = n.id AND m.kind = 'email'
+                          AND m.value LIKE ?1 ESCAPE '\\')
                 OR n.canonical_name LIKE ?1 ESCAPE '\\'
                 OR n.canonical_name LIKE ?2 ESCAPE '\\'
                 OR n.canonical_name LIKE ?3 ESCAPE '\\'
@@ -403,5 +408,18 @@ mod tests {
             emails(&lookup(&conn, "Ól", 8).unwrap())[0],
             "olafur@example.org"
         );
+    }
+
+    #[test]
+    fn an_address_match_brings_every_address_of_the_contact() {
+        let conn = db::open_memory().unwrap();
+        let id = person(&conn, "js@a.example", "Jo Smith", 20);
+        graph::upsert_identifier(&conn, "email", "jane.smith@b.example", &id, "test").unwrap();
+        let mut got = emails(&lookup(&conn, "jane.s", 8).unwrap())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        got.sort();
+        assert_eq!(got, ["jane.smith@b.example", "js@a.example"]);
     }
 }
