@@ -102,6 +102,14 @@ pub struct ContextPack {
     /// expected loss). mecha-graph detects; the consumer judges. See [`crate::flags`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<crate::flags::PackFlag>,
+    /// Why the vector arm did not run, when an embedder was configured but
+    /// the stored vectors are another model's or another wording's: this
+    /// pack was ranked by keywords alone. In-band, like `scope`, because a
+    /// consumer (or a verifier) cannot otherwise tell a thin pack from a
+    /// degraded retriever — and a stale index, unlike a down server, stays
+    /// stale until someone re-embeds. Omitted when vectors were usable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_search_off: Option<String>,
 }
 
 /// Which halves of the graph a retrieval may draw on (PLAN.md: the
@@ -743,7 +751,31 @@ pub fn query_lens(
         sources: lens.sources.clone(),
         window: lens.window.clone(),
         flags: vec![],
+        vector_search_off: None,
     };
+    // Stored vectors of another identity are not ranked against this
+    // model's query: drop the embedder for the whole pack, before dispatch.
+    // The pack says so only if a recall — the one path with a vector arm —
+    // then runs: a rollup LOOKUP, an AGGREGATE or a "which June?" never
+    // used vectors, and a note there would name the wrong reason (found
+    // on review).
+    let mut vector_note = None;
+    let embedder = match embedder {
+        Some(e) => match crate::embed::stored_vectors_note(conn, e) {
+            Some(note) => {
+                vector_note = Some(note);
+                None
+            }
+            None => Some(e),
+        },
+        None => None,
+    };
+    // Set where a recall runs, and only if it has text to rank: a tag- or
+    // time-only recall goes straight to the anchored listing with no vector
+    // arm, so a note about that arm would be about nothing (found on review;
+    // `eval` refuses a pack that carries one).
+    let mut recalled = false;
+    let has_text = !text_query.trim().is_empty();
 
     // Blocked on a "which June?" — return the disambiguation immediately
     // (§11.2: resolve at the point of use).
@@ -805,6 +837,7 @@ pub fn query_lens(
             }
             // Fall through to a small recall supplement if nothing matched.
             if pack.items.is_empty() {
+                recalled = has_text;
                 recall_into(
                     conn,
                     embedder,
@@ -826,6 +859,7 @@ pub fn query_lens(
         }
         _ => {
             // Recall, plus Lookup/Aggregate under evidence_only.
+            recalled = has_text;
             recall_into(
                 conn,
                 embedder,
@@ -840,6 +874,10 @@ pub fn query_lens(
                 &mut pack,
             )?;
         }
+    }
+
+    if recalled {
+        pack.vector_search_off = vector_note;
     }
 
     // Rank across kinds: facts and episodes carry the same RRF scale, so a
@@ -877,7 +915,15 @@ pub fn query_lens(
     // Ledger + demand bump (V009). Best-effort: telemetry must never break
     // retrieval, so the Result is deliberately dropped.
     if let Some(t) = tool {
-        let _ = crate::ledger::record(conn, t, &pack);
+        // Not a pack whose vector arm was dropped over another model's
+        // vectors: its winners are the keyword arm's alone, so its touches
+        // would credit them and starve everything else in `utility`'s
+        // demand signal, and its thin result would bank a "gap" for what
+        // is a degraded index — for as many nights as the index stays
+        // stale (found on review). The flags it showed still count.
+        if pack.vector_search_off.is_none() {
+            let _ = crate::ledger::record(conn, t, &pack);
+        }
         // flag_shown events: the denominator of the flag-actioned ratio
         // (RESEARCH_LOOP observability) — event_log's first real writer.
         for f in &pack.flags {
@@ -903,8 +949,8 @@ pub fn query_lens(
 /// (±[-2,4] in `ledger::activation`) bounds any item to a few ranks either
 /// way — a tie-break, never a takeover. Deliberately low: the rich-get-
 /// richer feedback loop is real (ACT-R itself adds noise for this reason),
-/// and the write side is already guarded (eval and scoped probes never
-/// bump touches).
+/// and the write side is already guarded (eval, scoped probes and a pack
+/// whose vector arm was dropped never bump touches).
 const ACT_WEIGHT: f64 = 0.0004;
 
 fn touch_nudge(conn: &Connection, kind: &str, uid: &str) -> f64 {

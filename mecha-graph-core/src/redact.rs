@@ -28,7 +28,8 @@
 //!   vectors (`vec_rejected`).
 //! - telemetry naming it or its facts: `retrieval_touch` rows, and
 //!   `event_log` rows whose ref or payload names the episode or one of its
-//!   facts (corrections carry the corrected text in their payload).
+//!   facts (corrections carry the corrected text in their payload), plus
+//!   the `embed_cut` records of its vectors, keyed on their row ids.
 //! - derived views over it: the `person_interaction` rollup of every person
 //!   it mentioned is rebuilt, and the generated `node_context.summary` of
 //!   every node it touched is cleared for the nightly to regenerate (a
@@ -289,6 +290,11 @@ fn redact_targets(
         let mut uids: Vec<String> = targets.iter().map(|t| t.uid.clone()).collect();
         uids.extend(extra_uids.iter().cloned());
         purge_undo(conn, &uids, &identities, &mut rep, &mut touched)?;
+        // Cut records are keyed on vector row ids, which the uid and
+        // payload matching above never sees; the vectors are gone now, so
+        // their records go with them. Privacy path only: an undoable delete
+        // that restores a vector keeps the record that says it is cut.
+        rep.events += crate::embed::purge_orphan_cuts(conn)?;
     }
 
     let touched: Vec<String> = touched.into_iter().collect();
@@ -1005,6 +1011,13 @@ mod tests {
             params![id, vec768(0.25)],
         )
         .unwrap();
+        // Its vector was stored from a shortened passage: the record is
+        // keyed on the row id, not the uid.
+        conn.execute(
+            "INSERT INTO event_log (kind, ref, payload) VALUES ('embed_cut', ?1, '{\"kept\":10,\"of\":40}')",
+            params![format!("vec_episode:{id}")],
+        )
+        .unwrap();
 
         // Its sighting of the other belief, and a belief of its own.
         assert_fact(
@@ -1280,7 +1293,10 @@ mod tests {
         assert_eq!(rep.uids, vec![f.uid.clone()]);
         assert_eq!((rep.facts, rep.candidates, rep.observations), (1, 1, 1));
         assert_eq!(rep.undo_snapshots, 1, "the edit snapshot");
-        assert_eq!(rep.events, 3);
+        assert_eq!(
+            rep.events, 4,
+            "three named rows and its vector's cut record"
+        );
         assert_eq!(rep.touches, 2);
         assert_eq!(rep.summaries_cleared, 1);
         assert!(rep.fts_optimized);
@@ -2096,7 +2112,7 @@ mod tests {
         assert!(crate::episode::get_episode(&conn, f.id).unwrap().is_some());
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM episode_tombstone"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM fact_candidate"), 1);
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM event_log"), 4);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM event_log"), 5);
     }
 
     fn file_holds(path: &std::path::Path, needle: &str) -> bool {

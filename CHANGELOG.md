@@ -163,6 +163,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The embedding model decides its prompt wording and its cosine
+  thresholds, and an unmeasured threshold switches its stage off.** A table
+  of known models (`embed_model::KNOWN_MODELS`), keyed exactly by
+  `[llm] embed_model` / `MECHA_GRAPH_EMBED_MODEL`: `harrier-oss-v1-0.6b`
+  (Qwen3 wording, today's thresholds unchanged), `embeddinggemma-2`
+  (`title: none | text:` documents, `task: search result | query:` queries,
+  `task: sentence similarity | query:` for statement-vs-statement) and
+  `wemm-embedding-omni-5b` (a chat-template turn ending in `<embedding>`).
+  Five cosine thresholds now come from the model — precheck's dup (0.97),
+  flag (0.83) and restatement (0.90) lines, the cross-class group floor
+  (0.90) and the kNN linker's centered-cosine floor (0.15), harrier's values
+  in brackets — each overridable as `[llm] embed_{dup,flag,restatement,
+  global_group,knn}_threshold` or `MECHA_GRAPH_EMBED_*_THRESHOLD`. The two
+  new models ship with all five unset, as does an unknown name (which keeps
+  harrier's wording and warns once): **never filled in from harrier's
+  scale**. An unset one skips what reads it — precheck's lanes (and
+  auto-accept when the dup or flag line is missing), with
+  `SEMANTIC TIERS OFF — …` in its summary and an ALERT from `nightly.sh`;
+  the kNN tier; and the grouping and `--like` verbs, which ask for
+  `--threshold`. Behaviour on harrier is unchanged, including its recorded
+  index identity and its candidate-vector cache keys.
+- **`embed_meta` is checked, not only written.** Its `instruction`
+  column now records the prompt style's document wording (harrier's stays
+  `document`), and `mecha-graph embed` refuses to add vectors to tables of
+  another identity at the same width, or of none recorded (a
+  pre-`embed_meta` snapshot; every reader treats that state the same
+  way) — `embed --rebuild` drops and re-embeds —
+  while precheck turns its semantic tiers and auto-accept off,
+  `dedupe-facts` refuses, and vector search and the kNN linker drop out
+  (keyword search answers alone, with a warning, and a recall's context
+  pack carries `vector_search_off`) rather than compare two models'
+  vectors. `embed` records the identity before its first vector, so an
+  interrupted re-embed resumes rather than refusing itself.
+  `calibrate-groups` sweeps from 0.50 for a model not yet measured (0.80
+  for harrier, as before) and records the model and sweep start in its
+  report; `nightly-mecha.sh` raises the same ALERT as `nightly.sh` on
+  `SEMANTIC TIERS OFF —`. A flag or restatement line set at or above the
+  dup line could never fire, so it is refused back to unset, with a
+  warning. A model's table lines apply only at the width they were
+  measured at; a known model at another `embed_dims` counts as
+  unmeasured. `mecha-graph eval` refuses to score when the router dropped
+  the vector arm, rather than report keyword-only recall as the
+  retriever's. A kNN tier that is off reports `knn: OFF` and
+  `KNN TIER OFF — <why>` (ALERTed by `nightly.sh`), not `knn: 0 staged`.
+- **A passage the embedding server refuses as too long is cut and retried,
+  not fatal.** A bidirectional model needs each input whole in one physical
+  batch, and llama-server answers HTTP 500 `input (N tokens) is too large
+  to process`; that, and a single input past the context, now cut the input
+  (in proportion to the stated sizes, else by half; at most six times) and
+  log which input and how far. A multi-input batch still splits first. A
+  cut vector is stored as its passage's, so the cut is recorded in
+  `event_log` (`embed_cut`) for as long as that vector stands, every
+  `embed` ends with an `EMBED CUT — <n>` line naming each such row and the
+  repair, and `nightly.sh` raises an ALERT on it until they are repaired.
+  A candidate statement the server takes only shortened is never judged
+  on its fragment: precheck compares it on no vector and holds it for a
+  person — no reject, no auto-accept, no shadow mint (counted in its
+  summary); a `--like` cascade refuses a cut seed and leaves out cut
+  members; the group views show it alone (`embed_candidates` gives it no
+  vector); calibration leaves it off the curve and says how many; and
+  the candidate cache skips it. A cut vector and its record are written
+  as one unit. Precheck's summary prints `CUT STATEMENTS — <n>` and both
+  nightlies raise an ALERT on it.
+- **`eval` refuses to score with no embedder over a store that has
+  vectors**, as it does over a stale index: a server that did not answer
+  drops the same arm.
+- **A pack whose vector arm was dropped is not demand.** Over another
+  model's vectors, a query's winners are the keyword arm's alone; it no
+  longer writes `query_log` or bumps `retrieval_touch`, so a stale index
+  cannot starve `utility`'s demand signal or bank "gap" rows for a
+  degraded search. The flags it showed are still logged.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could

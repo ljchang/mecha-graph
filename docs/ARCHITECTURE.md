@@ -133,7 +133,7 @@ be staged for review:
 | Alias/name scan | known names found in episode text | direct mentions (unambiguous only) |
 | Temporal join | Bee recording overlaps calendar meeting | direct mentions, confidence < 1 |
 | Statistical (NPMI) | frequency-corrected co-occurrence | direct `related_to`, capped confidence |
-| Embedding kNN | mean-centered node centroids, similar contexts | **staged** as candidates |
+| Embedding kNN | mean-centered node centroids, similar contexts (off for a model with no calibrated kNN line, or over another model's vectors) | **staged** as candidates |
 | Structural (Adamic-Adar) | shared graph neighborhoods | **staged** as candidates |
 | LLM extraction | gemma reads episodes, proposes facts | **staged** as candidates |
 
@@ -147,11 +147,18 @@ are flagged and always held for a human, and (opt-in) clean novel facts
 on durable predicates auto-accept. With `--triage` (opt-in, set from the
 owner's own verdict history), two more lanes run: a restatement of a live
 fact — same subject, predicate and object, no longer, not negated, cosine
-0.90–0.97 — is folded into it as an observation, and a claim about a
+between the model's restatement and dup lines (0.90–0.97 on harrier) — is
+folded into it as an observation, and a claim about a
 subject the graph knows nothing about and that fewer than three claims
 name is rejected as a one-off (minting and the lane count one pool, so the
 third mention mints the node instead). What reaches the TUI review screen
 is meant to be only what genuinely needs a decision.
+
+Every cosine line belongs to one embedding model at one width
+(`embed_model::KNOWN_MODELS`, docs/INTEGRATIONS.md): a model with none
+measured, or stored vectors of another identity, switches the semantic
+lanes off — and auto-accept with them — and precheck says
+`SEMANTIC TIERS OFF —`, rather than run on a borrowed scale.
 
 ## Retrieval — filter first, rank second
 
@@ -178,8 +185,8 @@ Only *live* beliefs are served: the search indexes cover every row ever
 written, so retrieval filters retracted facts explicitly rather than
 trusting the index to forget them.
 
-The envelope carries two further self-descriptions, both omitted when
-they have nothing to say:
+The envelope carries three further self-descriptions, each omitted when
+it has nothing to say:
 
 - **`flags`** (≤2) — problems mecha-graph detected in what it is about to
   return: a contradiction on a single-valued predicate, a denial
@@ -190,6 +197,12 @@ they have nothing to say:
   A verifier has to know what an answer *could* have drawn on;
   `facts_only`/`evidence_only` are how two readers can be given
   deliberately blind halves of the same question.
+- **`vector_search_off`** — why a recall was ranked by keywords alone: the
+  stored vectors are another model's, or carry no recorded identity, and
+  a query is never ranked against another geometry. In-band for the same
+  reason as `scope`: a verifier must be able to tell a thin pack from a
+  degraded retriever, and a stale index (unlike a down server) stays
+  stale until someone re-embeds.
 
 ## Time, privacy, and ops
 

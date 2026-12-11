@@ -115,6 +115,20 @@ pub fn run(
     embedder: Option<&Embedder>,
     gold: &[GoldQuery],
 ) -> Result<EvalReport> {
+    // The other way the vector arm goes missing: no embedder (the server
+    // did not answer — an on-demand one asleep, a restart, a moved port)
+    // over a store that has vectors. Keyword-only scored as the full
+    // retriever is the same wrong number as a stale index, and eval is
+    // hand-run after a router change, exactly when the server may be down
+    // (found on review). A store with no vectors has no vector arm to lose.
+    if embedder.is_none() && crate::embed::has_stored_vectors(conn)? {
+        return Err(crate::error::Error::Embed(
+            "eval refused: the embedding server did not answer and the store holds vectors. \
+             Scoring now would measure keyword-only retrieval as the full retriever — \
+             start the server and run again"
+                .into(),
+        ));
+    }
     let mut results = Vec::new();
 
     for g in gold {
@@ -127,6 +141,18 @@ pub fn run(
             None
         };
         let pack = router::query(conn, emb, &g.query, 10, 8000, true, None)?;
+        // The router drops the vector arm over another model's (or no
+        // recorded model's) stored vectors and answers by keywords alone.
+        // Scored as the full retriever, that reads as a router regression
+        // and sends the hunt to the wrong diff — so the guard refuses to
+        // run rather than measure a path that is not the one asked about
+        // (found on review).
+        if let Some(note) = &pack.vector_search_off {
+            return Err(crate::error::Error::Embed(format!(
+                "eval refused: {note}. Scoring now would measure keyword-only retrieval as \
+                 the full retriever"
+            )));
+        }
         let expected: Vec<String> = g
             .expect_ids
             .iter()
@@ -177,6 +203,62 @@ pub fn run(
         .collect();
 
     Ok(EvalReport { per_job, results })
+}
+
+#[cfg(test)]
+mod stale_index_tests {
+    use super::*;
+
+    /// Over another model's stored vectors the eval stops instead of
+    /// scoring the keyword-only path as the full retriever.
+    #[test]
+    fn the_guard_refuses_to_score_a_dropped_vector_arm() {
+        let conn = crate::db::open_memory().unwrap();
+        let mut e = Embedder::default();
+        e.model = crate::embed_model::HARRIER.into();
+        e.dims = 768;
+        crate::embed::set_embed_meta(&conn, "some-older-embedder", 768, "document").unwrap();
+        let gold = vec![GoldQuery {
+            query: "what happened at the kiln".into(),
+            job: "memory".into(),
+            expect_ids: vec![],
+            expect_contains: Some("kiln".into()),
+            note: None,
+        }];
+        let err = run(&conn, Some(&e), &gold).unwrap_err().to_string();
+        assert!(
+            err.contains("eval refused") && err.contains("some-older-embedder"),
+            "{err}"
+        );
+        // With no embedder and no stored vectors, keyword-only is the
+        // whole retriever: it scores.
+        assert!(run(&conn, None, &gold).is_ok());
+    }
+
+    /// With no embedder over a store that has vectors, the eval stops too:
+    /// a server that did not answer drops the same arm a stale index does.
+    #[test]
+    fn the_guard_refuses_to_score_without_an_embedder_over_vectors() {
+        let conn = crate::db::open_memory().unwrap();
+        crate::embed::rebuild_vec_tables(&conn, 4).unwrap();
+        conn.execute(
+            "INSERT INTO vec_episode (episode_id, embedding) VALUES (1, '[1,0,0,0]')",
+            [],
+        )
+        .unwrap();
+        let gold = vec![GoldQuery {
+            query: "what happened at the kiln".into(),
+            job: "memory".into(),
+            expect_ids: vec![],
+            expect_contains: Some("kiln".into()),
+            note: None,
+        }];
+        let err = run(&conn, None, &gold).unwrap_err().to_string();
+        assert!(
+            err.contains("eval refused") && err.contains("did not answer"),
+            "{err}"
+        );
+    }
 }
 
 #[cfg(test)]

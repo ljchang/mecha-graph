@@ -195,6 +195,13 @@ pre-migration backup and once against the re-embedded store.
 
 `SEMANTIC_DUP_THRESHOLD` 0.93 → **0.97**; the flag threshold stays at 0.83.
 
+These are **harrier's** numbers. Since 2026-12 the thresholds and the prompt
+wording follow the configured model (`embed_model::KNOWN_MODELS`; keys in
+docs/INTEGRATIONS.md): harrier's entry carries the values above, and a model
+not yet measured — `embeddinggemma-2`, `wemm-embedding-omni-5b` — has every
+threshold unset, which switches off the stages that read them rather than
+lending them harrier's scale.
+
 **This preserves the rate, not the accuracy.** If 0.93 was mis-set for nomic,
 0.97 is mis-set identically. Validating it needs labelled pairs, which
 attempt 2 established this corpus cannot supply.
@@ -231,7 +238,8 @@ attempt 2 established this corpus cannot supply.
    produce clean-looking tables.
 2. Measure the component, not the system, when choosing a component. Then
    re-check the system for regressions.
-3. Give each model family its own prompt convention.
+3. Give each model family its own prompt convention — now in code, per model
+   (`embed::PromptStyle`), and part of the identity `embed_meta` records.
 4. Sparse relevance judgment understates everyone. Do not read absolute
    retrieval numbers off a singly-labelled set.
 5. The threshold that reads a model's output is part of the model choice, not

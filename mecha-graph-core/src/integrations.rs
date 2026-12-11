@@ -99,6 +99,27 @@ pub struct LlmConfig {
     /// was ~8k tokens; the current candidates carry 32k.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_max_chars: Option<usize>,
+
+    // ── Cosine thresholds ───────────────────────────────────────────────────
+    // Each overrides the embedding model's entry in `embed_model::KNOWN_MODELS`
+    // for one threshold (an env var `MECHA_GRAPH_EMBED_*_THRESHOLD` overrides
+    // these in turn). A model with no measured value and no override has the
+    // stage that reads it skipped — never run on another model's number.
+    /// Duplicate line (harrier: 0.97).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_dup_threshold: Option<f64>,
+    /// Similar/grouping line (harrier: 0.83).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_flag_threshold: Option<f64>,
+    /// Restatement fold line (harrier: 0.90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_restatement_threshold: Option<f64>,
+    /// Cross-class grouping floor (harrier: 0.90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_global_group_threshold: Option<f64>,
+    /// kNN linker floor on mean-centered cosine (harrier: 0.15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_knn_threshold: Option<f64>,
 }
 
 impl LlmConfig {
@@ -112,6 +133,11 @@ impl LlmConfig {
             && self.embed_model.is_none()
             && self.embed_dims.is_none()
             && self.embed_max_chars.is_none()
+            && self.embed_dup_threshold.is_none()
+            && self.embed_flag_threshold.is_none()
+            && self.embed_restatement_threshold.is_none()
+            && self.embed_global_group_threshold.is_none()
+            && self.embed_knn_threshold.is_none()
     }
 }
 

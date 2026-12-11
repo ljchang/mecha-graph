@@ -137,6 +137,7 @@ run "$PKG" source sync
 # rate — ~190 unwanted proposals a night. They are opt-in per run now:
 # LINK_PROPOSE=1 in nightly.env turns them back on.
 LINK_PROPOSE="${LINK_PROPOSE:-0}"
+LINK_FROM=$(( $(wc -l <"$LOG") + 1 ))
 if [ "$LINK_PROPOSE" = "1" ]; then
     run "$PKG" link --propose
 else
@@ -230,7 +231,15 @@ done
     log "GPU free after ${waited}m wait (${GPU_UTIL}%) — proceeding"
 
 if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
+    # Where embed's output starts, for the cut alarm below.
+    EMBED_FROM=$(( $(wc -l <"$LOG") + 1 ))
     run "$PKG" embed
+    # A passage the server refused whole is cut and its vector stored as the
+    # passage's; the row is no longer pending. embed re-reports every cut
+    # still standing (recorded in event_log) on every run, so this ALERT
+    # repeats until they are repaired. Pinned to main.rs's `EMBED CUT — <n> `.
+    EMBED_CUT="$(tail -n +"$EMBED_FROM" "$LOG" \
+        | sed -n 's/^EMBED CUT — \([0-9]*\) .*/\1/p' | tail -n 1)"
     EXTRACT_ARGS=(--limit "$EXTRACT_LIMIT" --model "$EXTRACT_MODEL")
     for src in $EXTRACT_EXCLUDE; do EXTRACT_ARGS+=(--exclude-source "$src"); done
     EXTRACT_FROM=$(( $(wc -l <"$LOG") + 1 ))
@@ -315,10 +324,33 @@ elif grep -q "embedding server unreachable" <<<"$PRECHECK_OUT"; then
     # and with --triage on, "folded 0" is blindness, not a clean queue.
     STALE="${STALE:+$STALE; }precheck ran blind: embedding server unreachable"
 fi
+# Tiers switched off before the run began: the embedding model has no
+# calibrated threshold for them, or the stored vectors are another model's.
+# Not a failure to retry — a setting to measure and write — but just as
+# blind, so just as loud. Pinned to main.rs's `SEMANTIC TIERS OFF — <reason>`
+# summary line; the em dash keeps it apart from precheck.rs's mid-run
+# "… — SEMANTIC TIERS OFF for the rest of this run", which the grep above owns.
+if grep -q "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck semantic tiers OFF ($(grep -c "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT") reason(s) in the log: uncalibrated embedding thresholds or a stale index)"
+fi
+# Candidates too long for the embedding server whole: no semantic lane saw
+# them, and they come back each night. Pinned to main.rs's
+# `CUT STATEMENTS — <n>` line.
+if grep -q "^CUT STATEMENTS —" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck held statements too long for the embedding server whole ($(grep "^CUT STATEMENTS —" <<<"$PRECHECK_OUT" | head -1 | sed 's/^CUT STATEMENTS — \([0-9]*\).*/\1/') of them: raise its -ub / -c)"
+fi
 case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
 esac
+# The kNN tier asked for but switched off (no calibrated kNN line, or a
+# stale index) prints `knn: OFF` and this pinned line, never a bare 0.
+if tail -n +"${LINK_FROM:-1}" "$LOG" | grep -q "^KNN TIER OFF —"; then
+    STALE="${STALE:+$STALE; }link's kNN tier OFF (the \`KNN TIER OFF —\` line in the log says why: an uncalibrated embed_knn_threshold or a stale index)"
+fi
+if [ -n "${EMBED_CUT:-}" ]; then
+    STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
+fi
 case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;
     *) STALE="${STALE:+$STALE; }extract charged $EXTRACT_CHARGED episode(s) as their own failure (\`mecha-graph extract --charged\` lists them with why; \`extract --episode <id>\` re-runs one)" ;;

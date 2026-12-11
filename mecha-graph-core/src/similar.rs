@@ -25,9 +25,11 @@
 //!   ladder's human record never sees them. A cascade that counted as N
 //!   human verdicts would promote classes on their own volume.
 //! - **The threshold is precheck's flag threshold.** Cosine scales are a
-//!   property of the embedding model; one shared constant means a model
+//!   property of the embedding model; one shared value — the configured
+//!   model's `thresholds.flag` ([`crate::embed_model`]) — means a model
 //!   swap recalibrates every consumer together (`dedupe-facts` learned
-//!   this as a drifted literal).
+//!   this as a drifted literal). Callers pass the floor in; a model with
+//!   none calibrated gets no groups, never harrier's line.
 //!
 //! Grouping is deterministic: candidates in id order, greedy leader
 //! clustering — the same inputs always produce the same groups, so what a
@@ -40,7 +42,8 @@ use crate::precheck::cosine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-/// Grouping threshold: precheck's "similar" flag line, shared on purpose.
+/// Grouping threshold: precheck's "similar" flag line, shared on purpose —
+/// harrier's value. Callers use the configured model's `thresholds.flag`.
 pub const GROUP_THRESHOLD: f64 = crate::precheck::SEMANTIC_FLAG_THRESHOLD;
 
 /// The cross-class grouping floor — the global layer's default, above the
@@ -65,6 +68,10 @@ pub const GROUP_THRESHOLD: f64 = crate::precheck::SEMANTIC_FLAG_THRESHOLD;
 /// remains a *listing* (seeing the blast radius is harmless), the
 /// `--across-classes` cascade warns with these numbers at use, and the
 /// bulk-verdict surface (TUI groups) is deliberately within-class only.
+///
+/// Measured on harrier's scale: this is harrier's entry in
+/// [`crate::embed_model`], and callers read the configured model's
+/// `thresholds.global_group`.
 pub const GLOBAL_GROUP_THRESHOLD: f64 = 0.90;
 
 /// The same-class cascade agreement measured 2026-08-29 at
@@ -134,11 +141,28 @@ fn seed_class(conn: &Connection, seed_id: i64) -> Result<(String, String, bool)>
 /// be tested without an embedding server. Each vector joins the FIRST
 /// earlier leader within `threshold`, else becomes a leader itself.
 pub fn cluster(vecs: &[Vec<f32>], threshold: f64) -> Vec<(usize, Vec<(usize, f64)>)> {
+    cluster_where(vecs.len(), |i| Some(vecs[i].as_slice()), threshold)
+}
+
+/// [`cluster`] over slots some of which have no vector — a statement the
+/// embedding server would take only shortened. Such a slot stands alone: it
+/// leads no group anyone joins and joins none, because a fragment's
+/// similarity is not the statement's.
+fn cluster_where<'a>(
+    n: usize,
+    vec: impl Fn(usize) -> Option<&'a [f32]>,
+    threshold: f64,
+) -> Vec<(usize, Vec<(usize, f64)>)> {
     let mut groups: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
-    for (i, v) in vecs.iter().enumerate() {
+    for i in 0..n {
+        let Some(v) = vec(i) else {
+            groups.push((i, Vec::new()));
+            continue;
+        };
         let mut placed = false;
         for (leader, members) in groups.iter_mut() {
-            let sim = cosine(&vecs[*leader], v);
+            let Some(lv) = vec(*leader) else { continue };
+            let sim = cosine(lv, v);
             if sim >= threshold {
                 members.push((i, sim));
                 placed = true;
@@ -178,7 +202,7 @@ pub fn groups_for_class(
     let ids: Vec<i64> = pending.iter().map(|(id, _)| *id).collect();
     let texts: Vec<String> = pending.iter().map(|(_, s)| s.clone()).collect();
     let vecs = crate::embed::embed_candidates(conn, embedder, &ids, &texts, EmbedTask::Document)?;
-    let mut out: Vec<SimilarGroup> = cluster(&vecs, threshold)
+    let mut out: Vec<SimilarGroup> = cluster_where(vecs.len(), |i| vecs[i].as_deref(), threshold)
         .into_iter()
         .map(|(leader, members)| SimilarGroup {
             leader_id: pending[leader].0,
@@ -266,10 +290,10 @@ fn all_pending(conn: &Connection, proposer: Option<&str>) -> Result<Vec<(i64, St
 /// queue reads as having covered it.
 fn assemble_global_groups(
     rows: &[(i64, String, String)],
-    vecs: &[Vec<f32>],
+    vecs: &[Option<Vec<f32>>],
     threshold: f64,
 ) -> Vec<GlobalGroup> {
-    let mut out: Vec<GlobalGroup> = cluster(vecs, threshold)
+    let mut out: Vec<GlobalGroup> = cluster_where(vecs.len(), |i| vecs[i].as_deref(), threshold)
         .into_iter()
         .filter(|(_, members)| !members.is_empty())
         .map(|(leader, members)| {
@@ -404,11 +428,24 @@ pub fn similar_to(
         .position(|(id, _)| *id == seed_id)
         .ok_or_else(|| Error::Other(format!("candidate {seed_id} not in its own class listing")))?;
     let texts: Vec<String> = pending.iter().map(|(_, s)| s.clone()).collect();
-    let vecs = embedder.embed(&texts, EmbedTask::Document)?;
+    let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
+    // A statement the server took only shortened is not compared on its
+    // fragment: a cut seed refuses the cascade, and a cut member is left
+    // out of it, for a person to judge alone (found on review).
+    let was_cut = |i: usize| cut.iter().any(|c| c.index == i);
+    if was_cut(seed_idx) {
+        return Err(Error::Embed(format!(
+            "candidate {seed_id}'s statement is too long for the embedding server whole — \
+             no --like cascade on a fragment's vector (raise the server's -ub / -c)"
+        )));
+    }
     let seed_vec = &vecs[seed_idx];
     let mut out: Vec<(i64, f64)> = pending
         .iter()
         .zip(vecs.iter())
+        .enumerate()
+        .filter(|(i, _)| !was_cut(*i))
+        .map(|(_, p)| p)
         .filter(|((id, _), _)| *id != seed_id)
         .filter_map(|((id, _), v)| {
             let sim = cosine(seed_vec, v);
@@ -497,8 +534,18 @@ pub struct CalibrationPoint {
 pub struct CalibrationReport {
     /// Which embedding space produced the vectors ("document" | "dedup").
     pub task: String,
-    /// Decided human verdicts the curve rests on (after the cap).
+    /// The embedding model whose cosines these are, and where its sweep
+    /// starts: a saved curve is only comparable with another of the same
+    /// model, and a 0.50 start is a model not yet measured.
+    pub model: String,
+    pub sweep_from: f64,
+    /// Decided human verdicts the curve rests on (after the cap, and
+    /// without `cut`).
     pub verdicts: usize,
+    /// Verdicts left off the curve because the server would take their
+    /// statement only shortened — the long ones, so a curve with many of
+    /// these under-measures long statements.
+    pub cut: usize,
     pub points: Vec<CalibrationPoint>,
     /// The same curve over pairs that share a (proposer, predicate) class
     /// — the within-class cascade's floor is judged by THESE, because in
@@ -509,10 +556,10 @@ pub struct CalibrationReport {
 }
 
 /// Pure half: pair (cosine, verdicts-agree) observations → the curve at
-/// each threshold from 0.80 to 0.99. Split from the query and the
-/// embedder so the arithmetic is a unit test, not a server run.
-pub(crate) fn calibration_points(sims: &[(f64, bool)]) -> Vec<CalibrationPoint> {
-    (80..100)
+/// each threshold from `from_pct`/100 to 0.99. Split from the query and
+/// the embedder so the arithmetic is a unit test, not a server run.
+pub(crate) fn calibration_points(sims: &[(f64, bool)], from_pct: u32) -> Vec<CalibrationPoint> {
+    (from_pct.min(99)..100)
         .map(|t| {
             let threshold = t as f64 / 100.0;
             let (mut pairs, mut agree) = (0usize, 0usize);
@@ -578,15 +625,23 @@ pub fn calibrate_global_threshold(
     }
 
     let texts: Vec<String> = rows.iter().map(|(s, _, _)| s.clone()).collect();
-    let vecs = embedder.embed(&texts, task)?;
+    let (vecs, cut) = embedder.embed_noting_cuts(&texts, task)?;
+    // A fragment's vector would put a point on the curve for a statement
+    // nobody compared: cut statements take no part (found on review).
+    let whole = |i: usize| !cut.iter().any(|c| c.index == i);
+    // The sweep follows the model: harrier's from 0.80, as it always was;
+    // a model whose scale is not yet measured from lower, so the curve that
+    // is meant to calibrate it can see where it puts near-repeats.
+    let from_pct = crate::embed_model::calibration_sweep_from_pct(&embedder.model, embedder.dims);
+    let from = from_pct as f64 / 100.0;
 
     let mut sims: Vec<(f64, bool)> = Vec::new();
     let mut same_class: Vec<(f64, bool)> = Vec::new();
     let mut cross_class: Vec<(f64, bool)> = Vec::new();
-    for i in 0..vecs.len() {
-        for j in (i + 1)..vecs.len() {
+    for i in (0..vecs.len()).filter(|i| whole(*i)) {
+        for j in ((i + 1)..vecs.len()).filter(|j| whole(*j)) {
             let sim = cosine(&vecs[i], &vecs[j]);
-            if sim >= 0.80 {
+            if sim >= from {
                 let agree = rows[i].1 == rows[j].1;
                 sims.push((sim, agree));
                 if rows[i].2 == rows[j].2 {
@@ -600,10 +655,13 @@ pub fn calibrate_global_threshold(
 
     Ok(CalibrationReport {
         task: task.tag().to_string(),
-        verdicts: rows.len(),
-        points: calibration_points(&sims),
-        same_class_points: calibration_points(&same_class),
-        cross_class_points: calibration_points(&cross_class),
+        model: embedder.model.clone(),
+        sweep_from: from,
+        verdicts: rows.len() - cut.len(),
+        cut: cut.len(),
+        points: calibration_points(&sims, from_pct),
+        same_class_points: calibration_points(&same_class, from_pct),
+        cross_class_points: calibration_points(&cross_class, from_pct),
     })
 }
 
@@ -613,6 +671,26 @@ mod tests {
     use crate::db::open_memory;
     use crate::fact;
     use rusqlite::params;
+
+    /// An unmeasured model's sweep starts lower, so a scale that puts
+    /// near-repeats below 0.80 still shows up in the curve meant to
+    /// calibrate it.
+    #[test]
+    fn the_sweep_can_start_below_harriers_band() {
+        let sims = vec![(0.62, true), (0.55, false)];
+        let points = calibration_points(&sims, 50);
+        assert_eq!(points.first().unwrap().threshold, 0.50);
+        assert_eq!(points.len(), 50);
+        let at = |t: f64| {
+            points
+                .iter()
+                .find(|p| (p.threshold - t).abs() < 1e-9)
+                .unwrap()
+        };
+        assert_eq!((at(0.55).pairs, at(0.55).agree), (2, 1));
+        assert_eq!((at(0.60).pairs, at(0.60).agree), (1, 1));
+        assert!(calibration_points(&sims, 80).iter().all(|p| p.pairs == 0));
+    }
 
     /// The curve is cumulative from each floor upward, disagreements
     /// below a floor stop counting once the floor passes them, and an
@@ -624,7 +702,7 @@ mod tests {
             (0.95, false), // close, owner split — the pair a cascade would get wrong
             (0.85, true),
         ];
-        let points = calibration_points(&sims);
+        let points = calibration_points(&sims, 80);
         let at = |t: f64| {
             points
                 .iter()
@@ -638,7 +716,7 @@ mod tests {
         assert_eq!(at(0.96).agreement, Some(1.0));
         // Nothing sits at 0.995+ — but the last floor is 0.99, covered by
         // the 0.99 pair. An empty curve reports None everywhere.
-        let empty = calibration_points(&[]);
+        let empty = calibration_points(&[], 80);
         assert!(empty.iter().all(|p| p.agreement.is_none() && p.pairs == 0));
     }
 
@@ -651,6 +729,22 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn a_slot_with_no_vector_stands_alone() {
+        // First and in the middle: it leads nothing and joins nothing, while
+        // the two whole statements around it still group.
+        let a = vec![1.0, 0.0];
+        let b = vec![0.99, 0.14];
+        let vecs = [None, Some(a), None, Some(b)];
+        let groups = cluster_where(vecs.len(), |i| vecs[i].as_deref(), 0.9);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0], (0, vec![]), "a cut leader takes no members");
+        assert_eq!(groups[1].0, 1);
+        assert_eq!(groups[1].1.len(), 1, "the whole pair still groups");
+        assert_eq!(groups[1].1[0].0, 3);
+        assert_eq!(groups[2], (2, vec![]), "a cut member joins nothing");
     }
 
     #[test]
@@ -880,7 +974,11 @@ mod tests {
                 "llm . uses".to_string(),
             ),
         ];
-        let vecs = vec![vec![1.0, 0.0], vec![0.98, 0.19], vec![0.0, 1.0]];
+        let vecs = vec![
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.98, 0.19]),
+            Some(vec![0.0, 1.0]),
+        ];
         let groups = assemble_global_groups(&rows, &vecs, 0.9);
         assert_eq!(
             groups.len(),
@@ -891,7 +989,10 @@ mod tests {
         assert_eq!(g.leader_id, 1);
         assert_eq!(
             g.members,
-            vec![(2, crate::precheck::cosine(&vecs[0], &vecs[1]))]
+            vec![(
+                2,
+                crate::precheck::cosine(vecs[0].as_ref().unwrap(), vecs[1].as_ref().unwrap())
+            )]
         );
         assert_eq!(g.classes.len(), 2, "both classes are named");
         assert_eq!(g.classes["llm . has"], 1);

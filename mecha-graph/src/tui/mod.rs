@@ -885,6 +885,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
             sources: vec![],
             window: None,
             flags: vec![],
+            vector_search_off: None,
         });
         app.search.list.select(if n == 0 { None } else { Some(0) });
         return Ok(());
@@ -938,15 +939,21 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
         Err(e) => return Err(e),
     };
     // "semantic" only when a vector arm actually ran — never over keyword
-    // results, which would be a claim, not just silence.
-    app.search.mode = if embedder.is_some() && semantic_failed.is_none() {
-        "semantic"
-    } else {
-        "live"
-    };
+    // results, which would be a claim, not just silence. The router drops
+    // the arm itself over another model's stored vectors and says so in
+    // the pack; its warning goes to a stderr the alternate screen hides,
+    // so the status line is the only place the owner can see it (found on
+    // review).
+    let stale = pack.vector_search_off.clone();
+    app.search.mode = search_mode(embedder.is_some(), semantic_failed.is_some(), &pack);
     app.status = match (&semantic_failed, unavailable) {
         (Some(e), _) => format!(
             "semantic search failed ({e}) — showing {} keyword items instead",
+            pack.items.len()
+        ),
+        (None, false) if stale.is_some() => format!(
+            "keyword only — {}; showing {} keyword items",
+            stale.as_deref().unwrap_or_default(),
             pack.items.len()
         ),
         (None, true) => format!("{why}; showing {} keyword items", pack.items.len()),
@@ -966,6 +973,17 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
     });
     app.search.pack = Some(pack);
     Ok(())
+}
+
+/// The search view's mode word: `semantic` only when a vector arm ran —
+/// an embedder was asked, did not fail, and the pack does not say the
+/// router dropped the arm over another model's vectors.
+fn search_mode(asked: bool, failed: bool, pack: &router::ContextPack) -> &'static str {
+    if asked && !failed && pack.vector_search_off.is_none() {
+        "semantic"
+    } else {
+        "live"
+    }
 }
 
 // ─── Data plumbing ───────────────────────────────────────────────────────────
@@ -1045,6 +1063,25 @@ impl App {
             return Ok(());
         };
         let e = mecha_graph_core::embed::Embedder::default();
+        // The model's own similar line, never harrier's on another scale:
+        // with none calibrated there are no groups, and the status says
+        // which setting would bring them. Checked before the probe — it
+        // needs no server, so an uncalibrated model never pays a cold start
+        // to be told so (found on review).
+        let Some(threshold) = e.thresholds.flag else {
+            self.review.group_view = false;
+            self.review.cluster_view = true;
+            self.status = format!(
+                "no groups — {}",
+                mecha_graph_core::embed_model::unset_message(
+                    &e.model,
+                    e.dims,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "grouping"
+                )
+            );
+            return Ok(());
+        };
         // The key handler's budget, not the 20 s one — this runs after every
         // verdict while group view is on, and the server sleeps (found on
         // review). A sleeping server is woken by the probe and ready for the
@@ -1062,11 +1099,7 @@ impl App {
         // embed: an embedding failure is a status line here too, never an
         // error out of the event loop (found on review).
         self.review.groups = match mecha_graph_core::similar::groups_for_class(
-            &self.conn,
-            &e,
-            &proposer,
-            &predicate,
-            mecha_graph_core::similar::GROUP_THRESHOLD,
+            &self.conn, &e, &proposer, &predicate, threshold,
         ) {
             Ok(groups) => groups,
             Err(err @ mecha_graph_core::Error::Embed(_)) => {
@@ -4453,4 +4486,40 @@ fn draw_stats(f: &mut Frame, app: &mut App, area: Rect) {
     .wrap(Wrap { trim: false })
     .block(Block::default().borders(Borders::ALL).title(" health "));
     f.render_widget(para, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(off: Option<&str>) -> router::ContextPack {
+        router::ContextPack {
+            v: 1,
+            query: "q".into(),
+            intent: router::Intent::Recall,
+            entities: vec![],
+            tags: vec![],
+            ambiguous: vec![],
+            items: vec![],
+            truncated: false,
+            budget_tokens: 0,
+            generated_at: mecha_graph_core::ids::now(),
+            scope: router::Scope::Both,
+            sources: vec![],
+            window: None,
+            flags: vec![],
+            vector_search_off: off.map(str::to_string),
+        }
+    }
+
+    /// A pack ranked by keywords alone is never called semantic: not when
+    /// the embed failed, and not when the router dropped the vector arm
+    /// over another model's stored vectors.
+    #[test]
+    fn a_keyword_only_pack_is_never_called_semantic() {
+        assert_eq!(search_mode(true, false, &pack(None)), "semantic");
+        assert_eq!(search_mode(false, false, &pack(None)), "live");
+        assert_eq!(search_mode(true, true, &pack(None)), "live");
+        assert_eq!(search_mode(true, false, &pack(Some("stale index"))), "live");
+    }
 }
