@@ -259,7 +259,8 @@ impl Default for Embedder {
             .unwrap_or(DEFAULT_EMBED_DIMS);
         let thresholds =
             crate::embed_model::resolve_thresholds(&model, dims, &cfg, |k| std::env::var(k).ok());
-        let model_cap = crate::embed_model::known_model(&model).map(|m| m.max_chars);
+        let max_chars =
+            crate::embed_model::resolve_max_chars(&model, &cfg, |k| std::env::var(k).ok());
         Embedder {
             base_url: std::env::var("MECHA_GRAPH_EMBED_URL")
                 .ok()
@@ -268,12 +269,7 @@ impl Default for Embedder {
             model,
             thresholds,
             dims,
-            max_chars: std::env::var("MECHA_GRAPH_EMBED_MAX_CHARS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .or(cfg.embed_max_chars)
-                .or(model_cap)
-                .unwrap_or(24_000),
+            max_chars,
             timeout: Duration::from_secs(300),
         }
     }

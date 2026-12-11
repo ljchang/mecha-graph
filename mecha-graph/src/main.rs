@@ -97,7 +97,7 @@ fn cosine_floor(
     e.thresholds.get(t).ok_or_else(|| {
         mecha_graph_core::Error::Other(format!(
             "{} (or pass --threshold for this run)",
-            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, t, what)
+            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, e.max_chars, t, what)
         ))
     })
 }

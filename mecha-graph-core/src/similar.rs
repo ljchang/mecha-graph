@@ -632,7 +632,11 @@ pub fn calibrate_global_threshold(
     // The sweep follows the model: harrier's from 0.80, as it always was;
     // a model whose scale is not yet measured from lower, so the curve that
     // is meant to calibrate it can see where it puts near-repeats.
-    let from_pct = crate::embed_model::calibration_sweep_from_pct(&embedder.model, embedder.dims);
+    let from_pct = crate::embed_model::calibration_sweep_from_pct(
+        &embedder.model,
+        embedder.dims,
+        embedder.max_chars,
+    );
     let from = from_pct as f64 / 100.0;
 
     let mut sims: Vec<(f64, bool)> = Vec::new();

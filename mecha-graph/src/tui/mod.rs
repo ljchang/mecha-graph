@@ -1076,6 +1076,7 @@ impl App {
                 mecha_graph_core::embed_model::unset_message(
                     &e.model,
                     e.dims,
+                    e.max_chars,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "grouping"
                 )

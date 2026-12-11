@@ -190,13 +190,37 @@ pub struct KnownModel {
 pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
 
 /// Where calibration sweeps start for `name`, in hundredths.
-/// Keyed on (model, width) like [`resolve_thresholds`]: a known model at a
-/// width its lines were not measured at is swept as unmeasured, so the
-/// instrument that re-opens its stages can see a compressed scale.
-pub fn calibration_sweep_from_pct(name: &str, dims: usize) -> u32 {
-    known_model(name)
-        .filter(|m| m.native_dims == dims)
-        .map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
+/// Keyed on (model, width, cap) like [`resolve_thresholds`]: a known model
+/// at a width or passage cap its lines were not measured at is swept as
+/// unmeasured, so the instrument that re-opens its stages can see a
+/// compressed scale.
+pub fn calibration_sweep_from_pct(name: &str, dims: usize, max_chars: usize) -> u32 {
+    measured(name, dims, max_chars).map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
+}
+
+/// The table entry for `name` if its lines hold here: at the width and the
+/// passage cap they were measured at. Either one changed is another set of
+/// vectors (a truncated width another scale; a longer cap other text for
+/// every long episode, and through the kNN centring every centred cosine),
+/// so the model counts as unmeasured and its stages go off loudly rather
+/// than run on lines matched for something else (review of #32).
+pub fn measured(name: &str, dims: usize, max_chars: usize) -> Option<&'static KnownModel> {
+    known_model(name).filter(|m| m.native_dims == dims && m.max_chars == max_chars)
+}
+
+/// The passage cap in force: the environment, else `[llm] embed_max_chars`,
+/// else the model's own measured cap, else 24,000. One answer for the
+/// embedder and the thresholds, so the two cannot disagree.
+pub fn resolve_max_chars(
+    model: &str,
+    cfg: &LlmConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> usize {
+    env("MECHA_GRAPH_EMBED_MAX_CHARS")
+        .and_then(|s| s.trim().parse().ok())
+        .or(cfg.embed_max_chars)
+        .or(known_model(model).map(|m| m.max_chars))
+        .unwrap_or(24_000)
 }
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store
@@ -338,9 +362,9 @@ pub fn configured_model(cfg: &LlmConfig) -> String {
 /// The thresholds in force for `model` at `dims`: per threshold, the
 /// environment variable, else the config file's `[llm]` key, else the
 /// table — and an unknown model's table entry is all `None`, as is a known
-/// model's at any width but the one its lines were measured at (a
-/// truncated width is another scale; found on review). `env` is a
-/// parameter so tests do not have to mutate the process environment.
+/// model's at any width or passage cap but the ones its lines were measured
+/// at ([`measured`]). `env` is a parameter so tests do not have to mutate
+/// the process environment.
 ///
 /// A value that is not a number in `[-1, 1]` is refused with a warning and
 /// treated as absent, so it falls through to the next source rather than
@@ -351,8 +375,8 @@ pub fn resolve_thresholds(
     cfg: &LlmConfig,
     env: impl Fn(&str) -> Option<String>,
 ) -> CosineThresholds {
-    let mut out = known_model(model)
-        .filter(|m| m.native_dims == dims)
+    let cap = resolve_max_chars(model, cfg, &env);
+    let mut out = measured(model, dims, cap)
         .map(|m| m.thresholds)
         .unwrap_or(UNMEASURED);
     for t in Threshold::ALL {
@@ -422,7 +446,13 @@ fn valid(v: f64) -> bool {
 /// model at a width its lines were not measured at, that the width is why
 /// (found on review: the docs give harrier a dup line, and a message that
 /// says it has none at 512 dims hides the cure).
-pub fn unset_message(model: &str, dims: usize, t: Threshold, skipped: &str) -> String {
+pub fn unset_message(
+    model: &str,
+    dims: usize,
+    max_chars: usize,
+    t: Threshold,
+    skipped: &str,
+) -> String {
     // Only when the native width has this line: telling someone to
     // re-embed at a width that is just as unmeasured is a full rebuild for
     // the same message back (found on review).
@@ -431,6 +461,12 @@ pub fn unset_message(model: &str, dims: usize, t: Threshold, skipped: &str) -> S
             " at {dims} dims (its lines were measured at {}: set [llm] embed_dims = {} to use \
              them, or measure this width)",
             m.native_dims, m.native_dims
+        ),
+        Some(m) if m.max_chars != max_chars && m.thresholds.get(t).is_some() => format!(
+            " at a {max_chars}-character passage cap (its lines were measured at {}: unset \
+             [llm] embed_max_chars and MECHA_GRAPH_EMBED_MAX_CHARS, or set them to {}, and \
+             re-embed, or measure this cap)",
+            m.max_chars, m.max_chars
         ),
         _ => String::new(),
     };
@@ -457,11 +493,11 @@ mod tests {
     /// table does not know has no width to be told.
     #[test]
     fn the_width_cure_is_named_only_where_it_cures() {
-        let h = unset_message(HARRIER, 768, Threshold::Dup, "x");
+        let h = unset_message(HARRIER, 768, 24_000, Threshold::Dup, "x");
         assert!(h.contains("embed_dims = 1024"), "{h}");
-        let w = unset_message(WEMM_OMNI_5B, 1024, Threshold::Dup, "x");
+        let w = unset_message(WEMM_OMNI_5B, 1024, 24_000, Threshold::Dup, "x");
         assert!(w.contains("embed_dims = 2560"), "{w}");
-        let u = unset_message("some-new-embedder", 1024, Threshold::Dup, "x");
+        let u = unset_message("some-new-embedder", 1024, 24_000, Threshold::Dup, "x");
         assert!(!u.contains("embed_dims ="), "{u}");
     }
 
@@ -511,20 +547,24 @@ mod tests {
     /// scale is unknown is swept from low enough to see its near-repeats.
     #[test]
     fn the_calibration_sweep_follows_the_model() {
-        assert_eq!(calibration_sweep_from_pct(HARRIER, 1024), 80);
+        assert_eq!(calibration_sweep_from_pct(HARRIER, 1024, 24_000), 80);
         assert_eq!(
-            calibration_sweep_from_pct(HARRIER, 512),
+            calibration_sweep_from_pct(HARRIER, 512, 24_000),
             50,
             "another width"
         );
         for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B] {
             assert_eq!(
-                calibration_sweep_from_pct(model, native(model)),
+                calibration_sweep_from_pct(model, native(model), cap(model)),
                 80,
                 "{model}"
             );
         }
-        assert_eq!(calibration_sweep_from_pct("embed", 768), 50, "unknown");
+        assert_eq!(
+            calibration_sweep_from_pct("embed", 768, 24_000),
+            50,
+            "unknown"
+        );
     }
 
     /// The other two carry their own measured lines at their own width —
@@ -551,6 +591,47 @@ mod tests {
     /// unknown name.
     fn native(model: &str) -> usize {
         known_model(model).map_or(768, |m| m.native_dims)
+    }
+
+    fn cap(model: &str) -> usize {
+        known_model(model).map_or(24_000, |m| m.max_chars)
+    }
+
+    /// A known model at a passage cap its lines were not measured at is
+    /// unmeasured, exactly as at another width, and the message names the
+    /// cap as the reason (review of #32). Its own cap, set explicitly, is
+    /// still measured.
+    #[test]
+    fn another_passage_cap_is_another_scale() {
+        let cfg = LlmConfig {
+            embed_max_chars: Some(24_000),
+            ..LlmConfig::default()
+        };
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, 768, &cfg, no_env);
+        assert_eq!(t, UNMEASURED);
+        assert_eq!(
+            calibration_sweep_from_pct(EMBEDDINGGEMMA_2, 768, 24_000),
+            UNMEASURED_SWEEP_FROM_PCT
+        );
+        let env = |k: &str| (k == "MECHA_GRAPH_EMBED_MAX_CHARS").then(|| "8000".to_string());
+        assert_eq!(
+            resolve_max_chars(EMBEDDINGGEMMA_2, &cfg, env),
+            8_000,
+            "env wins"
+        );
+        assert!(resolve_thresholds(EMBEDDINGGEMMA_2, 768, &cfg, env)
+            .knn
+            .is_some());
+        let m = unset_message(EMBEDDINGGEMMA_2, 768, 24_000, Threshold::Knn, "x");
+        assert!(m.contains("measured at 8000"), "{m}");
+        assert_eq!(
+            resolve_max_chars(EMBEDDINGGEMMA_2, &LlmConfig::default(), no_env),
+            8_000
+        );
+        assert_eq!(
+            resolve_max_chars(HARRIER, &LlmConfig::default(), no_env),
+            24_000
+        );
     }
 
     /// A known model at a width its lines were not measured at is
@@ -658,6 +739,7 @@ mod tests {
         let m = unset_message(
             EMBEDDINGGEMMA_2,
             768,
+            8_000,
             Threshold::Restatement,
             "the fold lane",
         );
@@ -670,7 +752,7 @@ mod tests {
             "at its native width the width is not the cause"
         );
         // A known model at another width is told the width is why.
-        let m = unset_message(HARRIER, 512, Threshold::Dup, "semantic dedup");
+        let m = unset_message(HARRIER, 512, 24_000, Threshold::Dup, "semantic dedup");
         assert!(
             m.contains("at 512 dims") && m.contains("embed_dims = 1024"),
             "{m}"

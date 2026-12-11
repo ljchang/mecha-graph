@@ -410,6 +410,7 @@ pub fn link_knn_with(
             Some(crate::embed_model::unset_message(
                 &e.model,
                 e.dims,
+                e.max_chars,
                 crate::embed_model::Threshold::Knn,
                 "the kNN linker",
             )),

@@ -724,6 +724,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     Threshold::Dup,
                     "semantic dedup (and the rejection memory's paraphrase match)",
                 ));
@@ -732,6 +733,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     Threshold::Flag,
                     "the similar-statement flag",
                 ));
@@ -745,6 +747,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     missing,
                     "the restatement fold lane",
                 ));
@@ -1166,7 +1169,7 @@ pub fn precheck_pending_with(
                             conn,
                             c.id,
                             &format!(
-                                "precheck: paraphrase of a claim the review already                                  rejected (cosine {sim:.3} to '{what}')"
+                                "precheck: paraphrase of a claim the review already rejected (cosine {sim:.3} to '{what}')"
                             ),
                             false,
                         )?;

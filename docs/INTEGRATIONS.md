@@ -216,10 +216,10 @@ isolated.
   Each column holds at its model's native width (1024, 768, 2560) and at
   the passage cap it was measured at, which is the default `embed_max_chars`
   for that model (8,000 characters for `embeddinggemma-2`, 24,000 for the
-  others); set another cap and the kNN line no longer passes the share it
-  was matched for. A known model at any other `embed_dims` (a truncated
-  width is another scale) counts as unmeasured, as below, unless you set
-  the keys yourself. `embed_dims` defaults to 768, so a config naming
+  others). A known model at any other `embed_dims` (a truncated width is
+  another scale) or any other cap (other text for every long episode, and
+  through the kNN centring every centred cosine) counts as unmeasured, as
+  below, unless you set the keys yourself. `embed_dims` defaults to 768, so a config naming
   harrier needs `embed_dims = 1024` beside it to keep its thresholds, and
   one naming `wemm-embedding-omni-5b` needs `embed_dims = 2560`
   (`embeddinggemma-2`'s native width is the default). Naming one of the
