@@ -172,7 +172,8 @@ isolated.
   `embed::ensure_vec_dims` reconciles the `vec0` tables to `embed_dims` by
   rebuilding them — destructive by necessity, since vectors of a different
   width or model are not convertible — and `embed_meta` records
-  (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
+  (model, dims, prompt wording, and the passage cap when it is not
+  24,000). `mecha-graph embed` refuses to add vectors
   to tables holding another identity at the same width, or vectors with no
   recorded identity at all (a snapshot older than `embed_meta`; readers
   treat that state the same way) —

@@ -1609,10 +1609,10 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         // line here is either that, or the owner's own
                         // override — never a borrowed scale (found on review).
                         format!(
-                            "Its cosine thresholds are the ones measured for '{}' at {} dims, or \
-                             your [llm] / env overrides — if an override was measured on other \
+                            "Its cosine thresholds are the ones measured for '{}' at {} dims and \
+                             a {}-character passage cap, or your [llm] / env overrides — if an override was measured on other \
                              vectors, re-derive it before `precheck --auto-accept`.",
-                            embedder.model, embedder.dims
+                            embedder.model, embedder.dims, embedder.max_chars
                         )
                     } else {
                         format!(
@@ -1646,7 +1646,23 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // so the nightly ALERT repeats until the vector is repaired and
             // the record outlives log rotation. Pinned for the ALERT
             // (`EMBED CUT — <n> `).
-            let open = embed::outstanding_cuts(&conn)?;
+            let records = embed::outstanding_cut_records(&conn)?;
+            // Clipped at the passage cap: the setting working as set, so a
+            // count beside the run, not the ALERT (review of #32).
+            let capped = records.iter().filter(|(.., by_cap)| *by_cap).count();
+            if capped > 0 {
+                println!(
+                    "embed: {capped} stored vector(s) are of a passage's first {} characters \
+                     (the passage cap, [llm] embed_max_chars); the rest of each is found by \
+                     words only",
+                    embedder.max_chars
+                );
+            }
+            let open: Vec<(String, i64)> = records
+                .into_iter()
+                .filter(|(.., by_cap)| !by_cap)
+                .map(|(t, id, _)| (t, id))
+                .collect();
             if !open.is_empty() {
                 let new = ep.cut.len() + f.cut.len() + r.cut.len();
                 let list = |table: &str, what: &str| {

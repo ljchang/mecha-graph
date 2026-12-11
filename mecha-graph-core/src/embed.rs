@@ -333,6 +333,26 @@ impl Embedder {
     ) -> Result<(Vec<Vec<f32>>, Vec<Cut>)> {
         let mut cut = vec![];
         let v = self.embed_at(texts, task, 0, texts.len(), &mut cut)?;
+        // A server cut's `of` is the whole passage, not the capped prefix it
+        // was cut from; and a passage past the cap is clipped before the
+        // server sees it, which is a cut too — recorded, so a vector of a
+        // passage's first third is never indistinguishable from a whole one
+        // (review of #32).
+        for c in cut.iter_mut() {
+            c.of = texts[c.index].chars().count();
+        }
+        for (index, t) in texts.iter().enumerate() {
+            let of = t.chars().count();
+            if of > self.max_chars && !cut.iter().any(|c| c.index == index) {
+                cut.push(Cut {
+                    index,
+                    kept: self.max_chars,
+                    of,
+                    by_cap: true,
+                });
+            }
+        }
+        cut.sort_by_key(|c| c.index);
         Ok((v, cut))
     }
 
@@ -360,6 +380,7 @@ impl Embedder {
                     index: offset,
                     kept,
                     of,
+                    by_cap: false,
                 });
                 Ok(v)
             }
@@ -817,7 +838,8 @@ pub fn embed_pending_rejects(
                 c,
                 &embedder.model,
             )?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -837,12 +859,26 @@ pub fn embed_pending_rejects(
 /// no reader has to know the list. Adding a dimension to the identity later
 /// means adding it here, and every existing row becomes a miss on its own —
 /// which is the correct behaviour, and needs no migration to get it.
-fn candidate_key(model: &str, task: EmbedTask, text: &str) -> String {
+///
+/// The passage cap rides in it when it is not the 24,000 every row was
+/// written at before a model could carry its own, so a harrier cache stays
+/// warm and a cap change misses (review of #32).
+fn candidate_key(model: &str, max_chars: usize, task: EmbedTask, text: &str) -> String {
     let mut hasher = Sha256::new();
     // Length-prefixed: a statement is arbitrary text and may contain whatever
     // byte a delimiter would use, so fields are framed rather than joined.
     let wording = crate::embed_model::style_for(model).task_identity(task);
-    for part in [model, wording.as_str(), text] {
+    let cap =
+        (max_chars != crate::embed_model::DEFAULT_MAX_CHARS).then(|| format!("cap={max_chars}"));
+    for part in [
+        Some(model),
+        Some(wording.as_str()),
+        cap.as_deref(),
+        Some(text),
+    ]
+    .into_iter()
+    .flatten()
+    {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
@@ -893,7 +929,7 @@ pub fn embed_candidates(
     }
     let keys: Vec<String> = texts
         .iter()
-        .map(|t| candidate_key(&embedder.model, task, t))
+        .map(|t| candidate_key(&embedder.model, embedder.max_chars, task, t))
         .collect();
 
     // Hits, by position. A row whose key has moved on is simply absent here,
@@ -1163,6 +1199,11 @@ pub struct Cut {
     pub index: usize,
     pub kept: usize,
     pub of: usize,
+    /// Clipped at the passage cap (`max_chars`) rather than refused by the
+    /// server. Recorded on the same path, so it lives and dies with its
+    /// vector; reported apart, because it is the setting working as set,
+    /// not a refusal to repair, and an ALERT that never clears is noise.
+    pub by_cap: bool,
 }
 
 /// The `event_log` kind recording a stored vector that is of a shortened
@@ -1205,7 +1246,10 @@ fn store_vector(
             params![EMBED_CUT_EVENT, r#ref],
         )?;
         if let Some(c) = cut {
-            let payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+            let mut payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+            if c.by_cap {
+                payload["by"] = "cap".into();
+            }
             crate::ledger::log_event(
                 conn,
                 EMBED_CUT_EVENT,
@@ -1244,14 +1288,28 @@ pub fn purge_orphan_cuts(conn: &Connection) -> Result<usize> {
 
 /// Every stored vector that is still of a shortened passage, as
 /// (`vec_episode` | `vec_fact` | `vec_rejected`, row id) — a record whose
-/// vector is gone (deleted for repair, redacted) no longer counts.
+/// vector is gone (deleted for repair, redacted) no longer counts. Server
+/// cuts and cap clips both: see [`outstanding_cut_records`] to tell them
+/// apart.
 pub fn outstanding_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
-    let refs: Vec<String> = conn
-        .prepare("SELECT ref FROM event_log WHERE kind = ?1 ORDER BY id")?
-        .query_map(params![EMBED_CUT_EVENT], |r| r.get(0))?
+    Ok(outstanding_cut_records(conn)?
+        .into_iter()
+        .map(|(t, id, _)| (t, id))
+        .collect())
+}
+
+/// [`outstanding_cuts`], each with whether it was clipped at the passage
+/// cap (`true`) rather than refused by the server.
+pub fn outstanding_cut_records(conn: &Connection) -> Result<Vec<(String, i64, bool)>> {
+    let refs: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT ref, payload FROM event_log WHERE kind = ?1 ORDER BY id")?
+        .query_map(params![EMBED_CUT_EVENT], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out = vec![];
-    for r in refs {
+    for (r, payload) in refs {
+        let by_cap = payload
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .is_some_and(|p| p["by"] == "cap");
         let Some((table, id)) = r.split_once(':') else {
             continue;
         };
@@ -1270,7 +1328,7 @@ pub fn outstanding_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
             |r| r.get(0),
         )?;
         if present {
-            out.push((table.to_string(), id));
+            out.push((table.to_string(), id, by_cap));
         }
     }
     Ok(out)
@@ -1307,7 +1365,8 @@ pub fn embed_pending_episodes(
                 c,
                 &embedder.model,
             )?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -1339,7 +1398,8 @@ pub fn embed_pending_facts(
         for (i, ((id, _), vec)) in chunk.iter().zip(vecs.iter()).enumerate() {
             let c = cut.iter().find(|c| c.index == i);
             store_vector(conn, "vec_fact", "fact_id", *id, vec, c, &embedder.model)?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -1526,7 +1586,7 @@ mod cache_tests {
              VALUES (?1, ?2, ?3, ?4, datetime('now'))",
             params![
                 id,
-                candidate_key(&e.model, EmbedTask::Document, text),
+                candidate_key(&e.model, e.max_chars, EmbedTask::Document, text),
                 e.dims as i64,
                 vec_to_bytes(v)
             ],
@@ -1638,7 +1698,12 @@ mod cache_tests {
             "INSERT INTO candidate_embedding (candidate_id, text_hash, dims, embedding)
              VALUES (1, ?1, 4, ?2)",
             params![
-                candidate_key(&e.model, EmbedTask::Document, "Sage plays the cello"),
+                candidate_key(
+                    &e.model,
+                    e.max_chars,
+                    EmbedTask::Document,
+                    "Sage plays the cello"
+                ),
                 // Two floats where the row claims four — a truncated write.
                 vec_to_bytes(&[1.0, 0.0])
             ],
@@ -2161,7 +2226,12 @@ mod tests {
         };
         for task in [EmbedTask::Document, EmbedTask::Dedup] {
             assert_eq!(
-                candidate_key(crate::embed_model::HARRIER, task, "Rowan keeps bees."),
+                candidate_key(
+                    crate::embed_model::HARRIER,
+                    crate::embed_model::DEFAULT_MAX_CHARS,
+                    task,
+                    "Rowan keeps bees."
+                ),
                 old_key(crate::embed_model::HARRIER, task, "Rowan keeps bees.")
             );
         }
@@ -2402,6 +2472,52 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    /// A passage past the cap is clipped before the server sees it, and that
+    /// is recorded as a cut flagged `by_cap`, with `of` the whole passage;
+    /// a server cut's `of` is the whole passage too, not the capped prefix
+    /// (review of #32).
+    #[test]
+    fn a_passage_past_the_cap_is_recorded_not_silently_partial() {
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = Embedder {
+            max_chars: 50,
+            ..sized_embedder(url)
+        };
+        let texts = vec!["s".repeat(40), "L".repeat(70)];
+        let (_, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
+        assert_eq!(
+            cut,
+            [Cut {
+                index: 1,
+                kept: 50,
+                of: 70,
+                by_cap: true
+            }]
+        );
+        // Past the server's batch too: the server's cut, measured against
+        // the whole passage.
+        let (url, _) = size_limited_server(30, 100_000, true);
+        let e = Embedder {
+            max_chars: 50,
+            ..sized_embedder(url)
+        };
+        let (_, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!(cut.iter().all(|c| !c.by_cap), "{cut:?}");
+        assert_eq!(cut[1].of, 70);
+    }
+
+    /// The candidate cache misses on a cap change and stays warm at the
+    /// default (review of #32).
+    #[test]
+    fn the_candidate_key_names_a_non_default_cap() {
+        use crate::embed_model::{DEFAULT_MAX_CHARS, EMBEDDINGGEMMA_2};
+        let k = |cap| candidate_key(EMBEDDINGGEMMA_2, cap, EmbedTask::Document, "x");
+        assert_ne!(k(8_000), k(DEFAULT_MAX_CHARS));
+        assert_ne!(k(8_000), k(9_000));
+        assert_eq!(k(DEFAULT_MAX_CHARS), k(DEFAULT_MAX_CHARS));
     }
 
     fn sized_embedder(base_url: String) -> Embedder {

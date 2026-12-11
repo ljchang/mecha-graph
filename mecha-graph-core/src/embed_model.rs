@@ -216,9 +216,24 @@ pub fn resolve_max_chars(
     cfg: &LlmConfig,
     env: impl Fn(&str) -> Option<String>,
 ) -> usize {
+    // A cap that is not a positive whole number is refused with a warning
+    // and treated as absent, as a threshold outside [-1, 1] is: now that the
+    // cap gates the lines, a silent fall-through is the wrong way to be
+    // quiet (review of #32).
+    let usable = |what: &str, v: Option<usize>, raw: &str| match v {
+        Some(n) if n > 0 => Some(n),
+        _ => {
+            warn_once(&format!("{what}={raw}"), || {
+                format!("mecha-graph: {what}={raw:?} is not a positive character count — ignored")
+            });
+            None
+        }
+    };
     env("MECHA_GRAPH_EMBED_MAX_CHARS")
-        .and_then(|s| s.trim().parse().ok())
-        .or(cfg.embed_max_chars)
+        .and_then(|raw| usable("MECHA_GRAPH_EMBED_MAX_CHARS", raw.trim().parse().ok(), &raw))
+        .or(cfg
+            .embed_max_chars
+            .and_then(|n| usable("[llm] embed_max_chars", Some(n), &n.to_string())))
         .or(known_model(model).map(|m| m.max_chars))
         .unwrap_or(DEFAULT_MAX_CHARS)
 }
@@ -299,9 +314,11 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         style: PromptStyle::EmbeddingGemma,
         thresholds: EMBEDDINGGEMMA_2_THRESHOLDS,
         sweep_from_pct: 80,
-        // A choice, not a limit: 8,000 characters is about 2,000 tokens,
-        // well inside the server's 8,192-token batch. It is the cap these
-        // lines were measured at, so raising it means measuring them again.
+        // A choice, not a limit: 24,000 characters would fit the server's
+        // 8,192-token batch too. 8,000 mirrors mecha's own passage clip and
+        // is what the bake-off and the calibration ran at; raising it means
+        // measuring these lines again. A passage past it is recorded as a
+        // cap clip, never silently partial.
         max_chars: 8_000,
     },
     KnownModel {
@@ -614,6 +631,24 @@ mod tests {
     /// unknown name.
     fn native(model: &str) -> usize {
         known_model(model).map_or(768, |m| m.native_dims)
+    }
+
+    /// A cap that is not a positive whole number is ignored, not obeyed
+    /// silently, and `0` never empties every input (review of #32).
+    #[test]
+    fn a_cap_that_is_not_a_count_is_ignored() {
+        let env = |v: &'static str| {
+            move |k: &str| (k == "MECHA_GRAPH_EMBED_MAX_CHARS").then(|| v.to_string())
+        };
+        let d = LlmConfig::default();
+        assert_eq!(resolve_max_chars(HARRIER, &d, env("8,000")), 24_000);
+        assert_eq!(resolve_max_chars(HARRIER, &d, env("0")), 24_000);
+        assert_eq!(resolve_max_chars(HARRIER, &d, env("16000")), 16_000);
+        let zero = LlmConfig {
+            embed_max_chars: Some(0),
+            ..LlmConfig::default()
+        };
+        assert_eq!(resolve_max_chars(EMBEDDINGGEMMA_2, &zero, no_env), 8_000);
     }
 
     fn cap(model: &str) -> usize {
