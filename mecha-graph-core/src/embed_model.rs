@@ -30,15 +30,16 @@ use std::sync::{Mutex, OnceLock};
 /// thresholds — see [`known_model`].
 pub const DEFAULT_EMBED_MODEL: &str = "embed";
 
-/// The model this store was built on, and the only one with measured
-/// thresholds so far (Qwen3-style prompts, 1024 dims).
+/// The model this store was built on, and the one the others' thresholds
+/// are matched to (Qwen3-style prompts, 1024 dims).
 pub const HARRIER: &str = "harrier-oss-v1-0.6b";
 /// EmbeddingGemma 2 (768 dims): `title: … | text: …` documents and
-/// `task: … | query: …` queries. Thresholds not yet measured.
+/// `task: … | query: …` queries. Thresholds rate-matched to harrier's
+/// (see `EMBEDDINGGEMMA_2_THRESHOLDS`).
 pub const EMBEDDINGGEMMA_2: &str = "embeddinggemma-2";
 /// WeMM-Embedding-Omni-5B (2560 dims), served by stock llama-server with
 /// `--pooling last`: a chat-template prompt ending in `<embedding>`.
-/// Thresholds not yet measured.
+/// Thresholds rate-matched to harrier's (see `WEMM_OMNI_5B_THRESHOLDS`).
 pub const WEMM_OMNI_5B: &str = "wemm-embedding-omni-5b";
 
 /// Every cosine threshold calibrated on an embedding model's scale.
@@ -222,6 +223,13 @@ const UNMEASURED: CosineThresholds = CosineThresholds {
 /// them); kNN by the share of same-type centroid pairs, over 362 nodes built
 /// from 22,649 episodes. Harrier passes 1.4%, 8.8% and 27.7% of statements
 /// at dup, restatement and flag, and 25.8% of kNN pairs.
+///
+/// Both sweep from 0.80, as harrier does: their flag lines (0.875, 0.858)
+/// sit above it, so `calibrate-groups` shows the band in force. Re-measure a
+/// flag line below 0.80 and the sweep start must move with it, or the curve
+/// reads as "no near-repeats". The sweep steps in hundredths, so it can
+/// check these lines only to ±0.01. The method and its limits are in
+/// docs/EMBEDDING-RESEARCH.md §Other models.
 const EMBEDDINGGEMMA_2_THRESHOLDS: CosineThresholds = CosineThresholds {
     dup: Some(0.975),
     flag: Some(0.875),

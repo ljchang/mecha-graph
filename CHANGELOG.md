@@ -200,7 +200,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectors. `embed` records the identity before its first vector, so an
   interrupted re-embed resumes rather than refusing itself.
   `calibrate-groups` sweeps from 0.50 for a model not yet measured (0.80
-  for harrier, as before) and records the model and sweep start in its
+  for harrier, as before, and for the two rate-matched since) and records the model and sweep start in its
   report; `nightly-mecha.sh` raises the same ALERT as `nightly.sh` on
   `SEMANTIC TIERS OFF —`. A flag or restatement line set at or above the
   dup line could never fire, so it is refused back to unset, with a

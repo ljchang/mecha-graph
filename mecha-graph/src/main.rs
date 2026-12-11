@@ -1999,7 +1999,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // The singleton drop is reported, never silent: a view that
                 // shows less than the queue must say how much less.
                 println!(
-                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th:.2}; singletons stay in their class listings)\n",
+                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th}; singletons stay in their class listings)\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -2049,7 +2049,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 let covered: usize = gs.iter().map(|g| g.size()).sum();
                 println!(
-                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th:.2})\n",
+                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th})\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -3993,7 +3993,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     e.thresholds
                         .global_group
                         .map_or("unset — [llm] embed_global_group_threshold".to_string(), |t| {
-                            format!("{t:.2}")
+                            format!("{t}")
                         })
                 );
             }

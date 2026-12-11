@@ -217,9 +217,12 @@ isolated.
   nothing else: a known model at any other `embed_dims` (a truncated
   width is another scale) counts as unmeasured, as below, unless you set
   the keys yourself. `embed_dims` defaults to 768, so a config naming
-  harrier needs `embed_dims = 1024` beside it to keep its thresholds.
-  `embeddinggemma-2` and `wemm-embedding-omni-5b` ship with all five
-  **unset**, as does any unknown name. Unset and not overridden, the stage
+  harrier needs `embed_dims = 1024` beside it to keep its thresholds, and
+  one naming `wemm-embedding-omni-5b` needs `embed_dims = 2560`
+  (`embeddinggemma-2`'s native width is the default). Naming one of the
+  three at its native width and re-embedding puts all five lines **live**,
+  `precheck --auto-accept` included. An unknown name, or a known one at
+  another width, has all five **unset**. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck
   drops the lanes that need it (and auto-accept, when the dup or flag line is
   missing) and prints `SEMANTIC TIERS OFF — …` naming the model and the key —
@@ -230,8 +233,8 @@ isolated.
   group view says which key to set. A value outside [-1, 1] is ignored with
   a warning, and so is a flag or restatement line at or above the dup line
   (the dup arm is tested first, so such a lane could never fire). Measure on your own store (`dedupe-facts --threshold`,
-  `calibrate-groups`, whose sweep starts at 0.80 for harrier and at 0.50 for
-  a model not yet measured) before setting one, and before
+  `calibrate-groups`, whose sweep starts at 0.80 for the three measured
+  models and at 0.50 for any other) before setting one, and before
   `precheck --auto-accept`. `nightly.sh` and `nightly-mecha.sh` both raise an
   ALERT on `SEMANTIC TIERS OFF —`. An install that never set `embed_model`
   recorded its index as the placeholder `embed`; writing the real name in
