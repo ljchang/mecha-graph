@@ -183,8 +183,13 @@ pub struct KnownModel {
 pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
 
 /// Where calibration sweeps start for `name`, in hundredths.
-pub fn calibration_sweep_from_pct(name: &str) -> u32 {
-    known_model(name).map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
+/// Keyed on (model, width) like [`resolve_thresholds`]: a known model at a
+/// width its lines were not measured at is swept as unmeasured, so the
+/// instrument that re-opens its stages can see a compressed scale.
+pub fn calibration_sweep_from_pct(name: &str, dims: usize) -> u32 {
+    known_model(name)
+        .filter(|m| m.native_dims == dims)
+        .map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
 }
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store
@@ -453,14 +458,21 @@ mod tests {
     /// scale is unknown is swept from low enough to see its near-repeats.
     #[test]
     fn the_calibration_sweep_follows_the_model() {
-        assert_eq!(calibration_sweep_from_pct(HARRIER), 80);
+        assert_eq!(calibration_sweep_from_pct(HARRIER, 1024), 80);
+        assert_eq!(
+            calibration_sweep_from_pct(HARRIER, 512),
+            50,
+            "another width"
+        );
         for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B, "embed"] {
-            assert_eq!(calibration_sweep_from_pct(model), 50, "{model}");
+            assert_eq!(
+                calibration_sweep_from_pct(model, native(model)),
+                50,
+                "{model}"
+            );
         }
     }
 
-    /// A flag or restatement line at or above the dup line could never
-    /// fire; it is refused back to unset, so its lane goes off loudly.
     /// The width a model's lines were measured at, or the default for an
     /// unknown name.
     fn native(model: &str) -> usize {
@@ -489,6 +501,8 @@ mod tests {
         );
     }
 
+    /// A flag or restatement line at or above the dup line could never
+    /// fire; it is refused back to unset, so its lane goes off loudly.
     #[test]
     fn an_inverted_line_is_refused_to_unset() {
         let cfg = LlmConfig {

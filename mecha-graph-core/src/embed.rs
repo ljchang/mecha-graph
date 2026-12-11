@@ -906,8 +906,16 @@ pub fn embed_candidates(
         let batch: Vec<String> = misses.iter().map(|i| texts[*i].clone()).collect();
         // `embed` already bisects a batch that overflows the server's context,
         // so the misses go through it whole rather than being re-chunked here.
-        let fresh = embedder.embed(&batch, task)?;
-        for (slot, vec) in misses.iter().zip(fresh) {
+        let (fresh, cut) = embedder.embed_noting_cuts(&batch, task)?;
+        for (i, (slot, vec)) in misses.iter().zip(fresh).enumerate() {
+            // A vector of a shortened statement serves this call, but is
+            // not cached: the key does not change when the server's `-ub`
+            // is raised, so a cached cut would be the one every later
+            // grouping used, with nothing recording it (found on review).
+            if cut.iter().any(|c| c.index == i) {
+                cached[*slot] = Some(vec);
+                continue;
+            }
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO candidate_embedding
                      (candidate_id, text_hash, dims, embedding, written_at)
@@ -2417,6 +2425,30 @@ mod tests {
         assert_eq!(outstanding_cuts(&conn).unwrap().len(), 1);
         rebuild_vec_tables(&conn, 4).unwrap();
         assert!(outstanding_cuts(&conn).unwrap().is_empty());
+    }
+
+    /// A candidate vector of a shortened statement serves the call but is
+    /// not cached, so raising the server's batch size later gets a whole one.
+    #[test]
+    fn a_cut_candidate_vector_is_not_cached() {
+        let conn = crate::db::open_memory().unwrap();
+        let (url, seen) = size_limited_server(100, 100_000, true);
+        let e = sized_embedder(url);
+        let ids = [1, 2];
+        let texts = vec!["a".repeat(80), "b".repeat(300)];
+        let v = embed_candidates(&conn, &e, &ids, &texts, EmbedTask::Document).unwrap();
+        assert_eq!(v.len(), 2);
+        let cached: i64 = conn
+            .query_row("SELECT COUNT(*) FROM candidate_embedding", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached, 1, "only the whole one is cached");
+        let before = seen.lock().unwrap().len();
+        embed_candidates(&conn, &e, &ids, &texts, EmbedTask::Document).unwrap();
+        let asked: Vec<Vec<String>> = seen.lock().unwrap()[before..].to_vec();
+        assert!(
+            asked.iter().flatten().all(|t| t.starts_with('b')),
+            "the cut one is asked again, the cached one is not: {asked:?}"
+        );
     }
 
     /// A single input past the context is cut too — the same cure.
