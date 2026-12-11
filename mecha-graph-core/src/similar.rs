@@ -411,11 +411,24 @@ pub fn similar_to(
         .position(|(id, _)| *id == seed_id)
         .ok_or_else(|| Error::Other(format!("candidate {seed_id} not in its own class listing")))?;
     let texts: Vec<String> = pending.iter().map(|(_, s)| s.clone()).collect();
-    let vecs = embedder.embed(&texts, EmbedTask::Document)?;
+    let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
+    // A statement the server took only shortened is not compared on its
+    // fragment: a cut seed refuses the cascade, and a cut member is left
+    // out of it, for a person to judge alone (found on review).
+    let was_cut = |i: usize| cut.iter().any(|c| c.index == i);
+    if was_cut(seed_idx) {
+        return Err(Error::Embed(format!(
+            "candidate {seed_id}'s statement is too long for the embedding server whole — \
+             no --like cascade on a fragment's vector (raise the server's -ub / -c)"
+        )));
+    }
     let seed_vec = &vecs[seed_idx];
     let mut out: Vec<(i64, f64)> = pending
         .iter()
         .zip(vecs.iter())
+        .enumerate()
+        .filter(|(i, _)| !was_cut(*i))
+        .map(|(_, p)| p)
         .filter(|((id, _), _)| *id != seed_id)
         .filter_map(|((id, _), v)| {
             let sim = cosine(seed_vec, v);
@@ -590,7 +603,10 @@ pub fn calibrate_global_threshold(
     }
 
     let texts: Vec<String> = rows.iter().map(|(s, _, _)| s.clone()).collect();
-    let vecs = embedder.embed(&texts, task)?;
+    let (vecs, cut) = embedder.embed_noting_cuts(&texts, task)?;
+    // A fragment's vector would put a point on the curve for a statement
+    // nobody compared: cut statements take no part (found on review).
+    let whole = |i: usize| !cut.iter().any(|c| c.index == i);
     // The sweep follows the model: harrier's from 0.80, as it always was;
     // a model whose scale is not yet measured from lower, so the curve that
     // is meant to calibrate it can see where it puts near-repeats.
@@ -600,8 +616,8 @@ pub fn calibrate_global_threshold(
     let mut sims: Vec<(f64, bool)> = Vec::new();
     let mut same_class: Vec<(f64, bool)> = Vec::new();
     let mut cross_class: Vec<(f64, bool)> = Vec::new();
-    for i in 0..vecs.len() {
-        for j in (i + 1)..vecs.len() {
+    for i in (0..vecs.len()).filter(|i| whole(*i)) {
+        for j in ((i + 1)..vecs.len()).filter(|j| whole(*j)) {
             let sim = cosine(&vecs[i], &vecs[j]);
             if sim >= from {
                 let agree = rows[i].1 == rows[j].1;

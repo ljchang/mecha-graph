@@ -16,9 +16,11 @@
 //! is no version marker inside a vector and no way to tell a nomic 768 from a
 //! Qwen3-truncated 768 by looking at one. So the (model, instruction, dims)
 //! triple is recorded in `embed_meta` at write time and checked by
-//! [`index_identity_mismatch`] — `mecha-graph embed` refuses to add vectors of
-//! another identity to the tables, and precheck skips its semantic tiers —
-//! a mismatch is an error, not a slow drift in what a cosine means. The
+//! [`stored_identity_problem`] — another identity, or vectors with none
+//! recorded — so `mecha-graph embed` refuses to add to them ([`why_not_add_to`]),
+//! precheck skips its semantic tiers, and search and the kNN linker drop
+//! their vector arm ([`stored_vectors_note`]): a mismatch is an error, not a
+//! slow drift in what a cosine means. The
 //! "instruction" is the prompt style's wording ([`PromptStyle::index_identity`]).
 //!
 //! **Cosine scales are not comparable across models, and thresholds encode

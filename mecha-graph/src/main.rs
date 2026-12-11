@@ -3920,6 +3920,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // with the grep.
                 println!("SEMANTIC TIERS OFF — {line}");
             }
+            if r.cut_statements > 0 {
+                println!(
+                    "{} statement(s) too long for the embedding server whole: compared on no \
+                     vector and left for review, never auto-accepted (raise its -ub / -c)",
+                    r.cut_statements
+                );
+            }
             if r.semantic_skipped {
                 // In the summary, not just stderr: nightly.sh greps the log
                 // for this exact string and raises an ALERT line — a run

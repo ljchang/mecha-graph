@@ -283,6 +283,11 @@ pub struct PrecheckReport {
     /// a setting to measure and write, not a server to restart — and just as
     /// loud: a tier that never ran reads exactly like a clean queue.
     pub semantic_off: Vec<String>,
+    /// Statements the embedding server would take only shortened: compared
+    /// on no vector rather than on a fragment's, and never auto-accepted —
+    /// a lane that saw a fragment has not cleared the statement (found on
+    /// review). Left in the queue for a person.
+    pub cut_statements: usize,
     /// Triage lane: restatements folded into an existing fact.
     pub restatement_folded: usize,
     /// Triage lane: claims about a subject nothing else knows.
@@ -947,6 +952,8 @@ pub fn precheck_pending_with(
     // a clean queue. A failed chunk now announces itself, marks the report,
     // and stops asking (one timeout, not one per remaining chunk).
     const EMBED_CHUNK: usize = 256;
+    // Candidates whose statement was cut to fit: no vector, no auto-accept.
+    let mut cut_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let cand_vecs: Vec<Option<Vec<f32>>> = match embedder {
         Some(e) if !fact_vecs.is_empty() || auto_accept_asked => {
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(statements.len());
@@ -955,8 +962,18 @@ pub fn precheck_pending_with(
                     out.extend(std::iter::repeat_with(|| None).take(chunk.len()));
                     continue;
                 }
-                match e.embed(chunk, crate::embed::EmbedTask::Document) {
-                    Ok(vs) => out.extend(vs.into_iter().map(Some)),
+                match e.embed_noting_cuts(chunk, crate::embed::EmbedTask::Document) {
+                    Ok((vs, cut)) => {
+                        let base = out.len();
+                        for (i, v) in vs.into_iter().enumerate() {
+                            if cut.iter().any(|c| c.index == i) {
+                                cut_cands.insert(base + i);
+                                out.push(None);
+                            } else {
+                                out.push(Some(v));
+                            }
+                        }
+                    }
                     Err(err) => {
                         eprintln!(
                             "precheck: embedding failed after {} of {} statements ({err}) — \
@@ -973,6 +990,7 @@ pub fn precheck_pending_with(
         }
         _ => vec![None; candidates.len()],
     };
+    report.cut_statements = cut_cands.len();
 
     // Triage: how many claims have named each subject.
     // Keyed in Rust, with the SAME key the lookup uses: SQLite's `lower`
@@ -1591,6 +1609,7 @@ pub fn precheck_pending_with(
         let durable_class = DURABLE_CLASSES
             .contains(&(c.proposed_by.as_deref().unwrap_or("?"), predicate.as_str()));
         let auto_ok = auto_accept
+            && !cut_cands.contains(&ci)
             && !NEVER_AUTO.contains(&predicate.as_str())
             && (rung_ok || (durable_class && vetted_supported()?));
         if auto_ok && dry_run {
@@ -2135,6 +2154,15 @@ mod tests {
     /// A stand-in embedding server: each input maps to the fixed 3-d vector
     /// of the first key it contains, so a test sets cosines by choosing text.
     fn stub_embedder(vectors: &'static [(&'static str, [f32; 3])]) -> Embedder {
+        stub_embedder_refusing(vectors, None)
+    }
+
+    /// The stub, refusing as llama-server does any request holding an
+    /// input that contains `marker` and is longer than `limit` chars.
+    fn stub_embedder_refusing(
+        vectors: &'static [(&'static str, [f32; 3])],
+        refuse: Option<(&'static str, usize)>,
+    ) -> Embedder {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2156,6 +2184,26 @@ mod tests {
                 let mut body = vec![0u8; len];
                 reader.read_exact(&mut body).unwrap();
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let too_long = refuse.and_then(|(marker, limit)| {
+                    req["input"].as_array().and_then(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str())
+                            .find(|t| t.contains(marker) && t.chars().count() > limit)
+                            .map(|t| (t.chars().count(), limit))
+                    })
+                });
+                if let Some((asked, limit)) = too_long {
+                    let msg = format!(
+                        "{{\"error\":{{\"code\":500,\"message\":\"input ({asked} tokens) is too large to process. increase the physical batch size (current batch size: {limit})\"}}}}"
+                    );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        msg.len(),
+                        msg
+                    );
+                    continue;
+                }
                 let data: Vec<serde_json::Value> = req["input"]
                     .as_array()
                     .map(|a| a.as_slice())
@@ -2362,6 +2410,30 @@ mod tests {
         ("twin", [1.0, 0.0, 0.0]),
         ("the kiln.", [0.95, 0.3122499, 0.0]),
     ];
+
+    /// The twin's fragment would match the live fact; the whole twin is
+    /// refused by the server as too long.
+    static CUT_VECS: &[(&str, [f32; 3])] = &[
+        ("twin", [1.0, 0.0, 0.0]),
+        ("uses the sha", [1.0, 0.0, 0.0]),
+        ("the kiln.", [0.95, 0.3122499, 0.0]),
+    ];
+
+    /// A statement the server takes only shortened is compared on no vector
+    /// — never on its fragment's — and is counted, not auto-accepted.
+    #[test]
+    fn a_cut_statement_is_not_judged_on_its_fragment() {
+        let conn = open_memory().unwrap();
+        twin_and_restatement(&conn);
+        let e = stub_embedder_refusing(CUT_VECS, Some(("twin", 20)));
+        let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.cut_statements, 1, "the twin was cut to fit");
+        assert_eq!(
+            r.semantic_dup, 0,
+            "its fragment's vector matched the fact; it is not used"
+        );
+        assert!(!r.semantic_skipped, "a cut is not a failed embed");
+    }
 
     const DRY_TRIAGE_AUTO: PrecheckOpts = PrecheckOpts {
         auto_accept: true,
