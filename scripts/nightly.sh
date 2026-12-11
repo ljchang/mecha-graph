@@ -315,6 +315,13 @@ elif grep -q "embedding server unreachable" <<<"$PRECHECK_OUT"; then
     # and with --triage on, "folded 0" is blindness, not a clean queue.
     STALE="${STALE:+$STALE; }precheck ran blind: embedding server unreachable"
 fi
+# Tiers switched off before the run began: the embedding model has no
+# calibrated threshold for them, or the stored vectors are another model's.
+# Not a failure to retry — a setting to measure and write — but just as
+# blind, so just as loud.
+if grep -q "SEMANTIC TIERS OFF" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck semantic tiers OFF ($(grep -c "SEMANTIC TIERS OFF" <<<"$PRECHECK_OUT") reason(s) in the log: uncalibrated embedding thresholds or a stale index)"
+fi
 case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;

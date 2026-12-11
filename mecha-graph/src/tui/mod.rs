@@ -1061,12 +1061,24 @@ impl App {
         // The probe said ready, but the server can stop between it and the
         // embed: an embedding failure is a status line here too, never an
         // error out of the event loop (found on review).
+        // The model's own similar line, never harrier's on another scale:
+        // with none calibrated there are no groups, and the status says
+        // which setting would bring them.
+        let Some(threshold) = e.thresholds.flag else {
+            self.review.group_view = false;
+            self.review.cluster_view = true;
+            self.status = format!(
+                "no groups — {}",
+                mecha_graph_core::embed_model::unset_message(
+                    &e.model,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "grouping"
+                )
+            );
+            return Ok(());
+        };
         self.review.groups = match mecha_graph_core::similar::groups_for_class(
-            &self.conn,
-            &e,
-            &proposer,
-            &predicate,
-            mecha_graph_core::similar::GROUP_THRESHOLD,
+            &self.conn, &e, &proposer, &predicate, threshold,
         ) {
             Ok(groups) => groups,
             Err(err @ mecha_graph_core::Error::Embed(_)) => {

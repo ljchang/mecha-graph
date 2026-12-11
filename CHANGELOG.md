@@ -163,6 +163,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The embedding model decides its prompt wording and its cosine
+  thresholds, and an unmeasured threshold switches its stage off.** A table
+  of known models (`embed_model::KNOWN_MODELS`), keyed exactly by
+  `[llm] embed_model` / `MECHA_GRAPH_EMBED_MODEL`: `harrier-oss-v1-0.6b`
+  (Qwen3 wording, today's thresholds unchanged), `embeddinggemma-2`
+  (`title: none | text:` documents, `task: search result | query:` queries,
+  `task: sentence similarity | query:` for statement-vs-statement) and
+  `wemm-embedding-omni-5b` (a chat-template turn ending in `<embedding>`).
+  Five cosine thresholds now come from the model — precheck's dup (0.97),
+  flag (0.83) and restatement (0.90) lines, the cross-class group floor
+  (0.90) and the kNN linker's centered-cosine floor (0.15), harrier's values
+  in brackets — each overridable as `[llm] embed_{dup,flag,restatement,
+  global_group,knn}_threshold` or `MECHA_GRAPH_EMBED_*_THRESHOLD`. The two
+  new models ship with all five unset, as does an unknown name (which keeps
+  harrier's wording and warns once): **never filled in from harrier's
+  scale**. An unset one skips what reads it — precheck's lanes (and
+  auto-accept when the dup or flag line is missing), with
+  `SEMANTIC TIERS OFF — …` in its summary and an ALERT from `nightly.sh`;
+  the kNN tier; and the grouping and `--like` verbs, which ask for
+  `--threshold`. Behaviour on harrier is unchanged, including its recorded
+  index identity and its candidate-vector cache keys.
+- **`embed_meta` is checked, not only written.** Its `instruction` column
+  now records the prompt style's document wording (harrier's stays
+  `document`), and `mecha-graph embed` refuses to add vectors to tables of
+  another identity at the same width — `embed --rebuild` drops and re-embeds
+  — while precheck turns its semantic tiers off and `dedupe-facts` refuses
+  rather than compare two models' vectors.
+- **A passage the embedding server refuses as too long is cut and retried,
+  not fatal.** A bidirectional model needs each input whole in one physical
+  batch, and llama-server answers HTTP 500 `input (N tokens) is too large
+  to process`; that, and a single input past the context, now cut the input
+  (in proportion to the stated sizes, else by half; at most six times) and
+  log which input and how far. A multi-input batch still splits first.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could

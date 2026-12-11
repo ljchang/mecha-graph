@@ -18,6 +18,7 @@ pub mod corrections;
 pub mod db;
 pub mod decay;
 pub mod embed;
+pub mod embed_model;
 pub mod enrich;
 pub mod entity_audit;
 pub mod episode;

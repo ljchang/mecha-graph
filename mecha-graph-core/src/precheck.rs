@@ -60,11 +60,14 @@ use std::collections::{HashMap, HashSet};
 // only oracle is a person. Until that exists, `precheck --auto-accept` is
 // deciding on a rate nobody has checked.
 
-/// Same-subject cosine at or above this is a duplicate statement.
-/// Calibrated for `harrier-oss-v1-0.6b`; `embed_meta` records which model the
-/// live vectors came from. Changing the embedder invalidates this number.
+/// Same-subject cosine at or above this is a duplicate statement — on
+/// HARRIER's scale (`harrier-oss-v1-0.6b`), and only there. Precheck reads the
+/// configured model's value (`Embedder::thresholds.dup`, from
+/// [`crate::embed_model`]); this constant is harrier's entry in that table.
+/// `embed_meta` records which model the live vectors came from.
 pub const SEMANTIC_DUP_THRESHOLD: f64 = 0.97;
 /// Band [flag, dup): kept, but annotated with the similar existing fact.
+/// Harrier's value, like the one above (`thresholds.flag`).
 pub const SEMANTIC_FLAG_THRESHOLD: f64 = 0.83;
 
 // The two triage lanes below were set from the owner's own verdicts, not
@@ -85,7 +88,8 @@ pub const SEMANTIC_FLAG_THRESHOLD: f64 = 0.83;
 
 /// Same-subject, same-predicate cosine at or above this (and below the dup
 /// threshold) is a restatement: folded into the existing fact as an
-/// observation. Harrier scale, like the two thresholds above.
+/// observation. Harrier scale, like the two thresholds above
+/// (`thresholds.restatement` is what precheck reads).
 pub const RESTATEMENT_THRESHOLD: f64 = 0.90;
 
 /// Subjects that name the owner without resolving to the owner's node. A
@@ -107,7 +111,8 @@ pub struct TriageDecision {
 
 /// The claim restates an existing fact closely enough to count as another
 /// observation of it rather than a new claim. Pure, so the guard is
-/// testable without an embedding server behind it.
+/// testable without an embedding server behind it. `band` is the model's
+/// `[restatement, dup)` pair — the dup tier owns everything from its line up.
 ///
 /// Every condition closes a way a high cosine lies:
 /// - same predicate — "served on X's committee" vs "collaborates with X";
@@ -118,8 +123,10 @@ pub struct TriageDecision {
 ///   node id when the object resolves, else its normalized text;
 /// - no more words than the fact — a longer restatement may carry the detail
 ///   the fact lacks, and that is the human's call.
+#[allow(clippy::too_many_arguments)]
 fn is_restatement(
     sim: f64,
+    band: (f64, f64),
     cand_predicate: &str,
     fact_predicate: &str,
     cand_object: Option<&str>,
@@ -127,7 +134,7 @@ fn is_restatement(
     cand_words: usize,
     fact_words: usize,
 ) -> bool {
-    (RESTATEMENT_THRESHOLD..SEMANTIC_DUP_THRESHOLD).contains(&sim)
+    (band.0..band.1).contains(&sim)
         && cand_predicate == fact_predicate
         && !NEVER_AUTO.contains(&cand_predicate)
         && cand_object.is_some()
@@ -269,6 +276,13 @@ pub struct PrecheckReport {
     /// could not work must SAY so — the nightly logged `semantic-dup 0`
     /// for a week and it read exactly like a clean queue.
     pub semantic_skipped: bool,
+    /// Semantic tiers (or parts of them) that were OFF before the run began,
+    /// one reason each: a threshold the configured embedding model has no
+    /// calibrated value for, or stored vectors of another model or wording.
+    /// Kept apart from `semantic_skipped` because the remedy is different —
+    /// a setting to measure and write, not a server to restart — and just as
+    /// loud: a tier that never ran reads exactly like a clean queue.
+    pub semantic_off: Vec<String>,
     /// Triage lane: restatements folded into an existing fact.
     pub restatement_folded: usize,
     /// Triage lane: claims about a subject nothing else knows.
@@ -647,7 +661,84 @@ pub fn precheck_pending_with(
         dry_run,
         triage,
     } = opts;
+    let mut auto_accept = auto_accept;
     let mut report = PrecheckReport::default();
+
+    // The semantic tiers read cosines on the configured model's scale, so
+    // each needs that model's threshold — never another model's. A missing
+    // one switches off exactly the lanes that read it; stored vectors of a
+    // different identity switch off all of them. Auto-accept rests on the
+    // dup and flag tiers having found nothing, so it goes too when either
+    // cannot run: "nothing similar" from a tier that never looked is not a
+    // finding. (With no embedder at all, nothing here changes: that case
+    // has its own marker, and its own message in the CLI.)
+    let mut embedder = embedder;
+    let (mut dup_th, mut flag_th, mut rest_th) = (None, None, None);
+    if let Some(e) = embedder {
+        let model = e.model.as_str();
+        if let Some((m, d, i)) = crate::embed::index_identity_mismatch(conn, e)? {
+            report.semantic_off.push(format!(
+                "the stored vectors were written by '{m}' ({d} dims, '{i}') but the configured \
+                 embedder is '{model}' ({} dims, '{}') — every semantic tier is off until \
+                 `mecha-graph embed` rebuilds the index (`--rebuild` when the width matches)",
+                e.dims,
+                e.index_identity()
+            ));
+            embedder = None;
+        } else {
+            use crate::embed_model::{unset_message, Threshold};
+            dup_th = e.thresholds.dup;
+            flag_th = e.thresholds.flag;
+            rest_th = e.thresholds.restatement;
+            if dup_th.is_none() {
+                report.semantic_off.push(unset_message(
+                    model,
+                    Threshold::Dup,
+                    "semantic dedup (and the rejection memory's paraphrase match)",
+                ));
+            }
+            if flag_th.is_none() {
+                report.semantic_off.push(unset_message(
+                    model,
+                    Threshold::Flag,
+                    "the similar-statement flag",
+                ));
+            }
+            if triage && (rest_th.is_none() || dup_th.is_none()) {
+                let missing = if rest_th.is_none() {
+                    Threshold::Restatement
+                } else {
+                    Threshold::Dup
+                };
+                report.semantic_off.push(unset_message(
+                    model,
+                    missing,
+                    "the restatement fold lane",
+                ));
+            }
+            if auto_accept && (dup_th.is_none() || flag_th.is_none()) {
+                report.semantic_off.push(format!(
+                    "auto-accept is off for this run: it accepts only what the semantic tiers \
+                     cleared, and '{model}' has no calibrated {} to clear anything with",
+                    if dup_th.is_none() {
+                        Threshold::Dup.what()
+                    } else {
+                        Threshold::Flag.what()
+                    }
+                ));
+                auto_accept = false;
+            }
+            if dup_th.is_none() && flag_th.is_none() {
+                // Nothing would read a vector: do not ask for any.
+                embedder = None;
+            }
+        }
+    }
+    for line in &report.semantic_off {
+        eprintln!("precheck: {line}");
+    }
+    // The fold band: both ends must be this model's.
+    let fold_band = rest_th.zip(dup_th);
     // Ordered confidence DESC, so the items past the cap — the ones that
     // never get triaged — would be precisely the lowest-confidence tail
     // (the hardcoded-0.5 bee class). Truncation must be loud: a silently
@@ -743,7 +834,7 @@ pub fn precheck_pending_with(
     // — same claim, different words — at the same 0.97 threshold the
     // live-fact dedup earned. Human rejects only, enforced at index build.
     let mut rejected_vecs: Vec<(String, Vec<f32>)> = Vec::new();
-    if embedder.is_some() {
+    if embedder.is_some() && dup_th.is_some() {
         crate::embed::ensure_vec_rejected(conn)?;
         let mut stmt = conn.prepare(
             "SELECT COALESCE(json_extract(c.payload, '$.statement'), ''), v.embedding
@@ -1022,8 +1113,8 @@ pub fn precheck_pending_with(
             continue;
         }
         if let Some(cv) = &cand_vecs[ci] {
-            if let Some((sim, what)) = nearest_rejected(cv, &rejected_vecs) {
-                if sim >= SEMANTIC_DUP_THRESHOLD {
+            if let (Some((sim, what)), Some(dup)) = (nearest_rejected(cv, &rejected_vecs), dup_th) {
+                if sim >= dup {
                     if !dry_run {
                         fact::reject_candidate_opts(
                             conn,
@@ -1212,7 +1303,8 @@ pub fn precheck_pending_with(
                     }
                 }
             }
-            if triage && c.proposed_by.as_deref() == Some("llm") {
+            let fold_lane = triage && c.proposed_by.as_deref() == Some("llm");
+            if let Some(band) = fold_band.filter(|_| fold_lane) {
                 if let Some((sim, _, Some(i))) = &best {
                     let f = &live[*i];
                     let cand_object = match candidate_str(c, "object") {
@@ -1227,6 +1319,7 @@ pub fn precheck_pending_with(
                         .or_else(|| f.object_value.as_deref().map(normalize));
                     if is_restatement(
                         *sim,
+                        band,
                         &predicate,
                         &f.predicate,
                         cand_object.as_deref().filter(|o| !o.is_empty()),
@@ -1250,7 +1343,7 @@ pub fn precheck_pending_with(
                 }
             }
             match best {
-                Some((sim, what, idx)) if sim >= SEMANTIC_DUP_THRESHOLD => {
+                Some((sim, what, idx)) if dup_th.is_some_and(|dup| sim >= dup) => {
                     if !dry_run {
                         if let Some(i) = idx {
                             bump_observation(conn, live[i].id)?;
@@ -1265,7 +1358,7 @@ pub fn precheck_pending_with(
                     report.semantic_dup += 1;
                     continue;
                 }
-                Some((sim, what, _)) if sim >= SEMANTIC_FLAG_THRESHOLD => {
+                Some((sim, what, _)) if flag_th.is_some_and(|flag| sim >= flag) => {
                     flagged_similar = Some((sim, what));
                 }
                 _ => {}
@@ -1748,7 +1841,8 @@ mod tests {
 
     #[test]
     fn a_restatement_folds_only_when_nothing_about_it_is_new() {
-        let fold = |sim, cp, fp, co, fo, cw, fw| is_restatement(sim, cp, fp, co, fo, cw, fw);
+        let band = (RESTATEMENT_THRESHOLD, SEMANTIC_DUP_THRESHOLD);
+        let fold = |sim, cp, fp, co, fo, cw, fw| is_restatement(sim, band, cp, fp, co, fo, cw, fw);
         let (a, b) = (Some("node-a"), Some("node-b"));
         assert!(
             fold(0.92, "advised", "advised", a, a, 4, 6),
@@ -2062,6 +2156,10 @@ mod tests {
         let mut e = Embedder::default();
         e.base_url = format!("http://{addr}");
         e.dims = TEST_DIMS;
+        // Pinned, not read from whatever config the machine running the
+        // tests has: these tests are about harrier's lanes.
+        e.model = crate::embed_model::HARRIER.into();
+        e.thresholds = crate::embed_model::HARRIER_THRESHOLDS;
         e
     }
 
@@ -2198,6 +2296,124 @@ mod tests {
         ] {
             assert_ne!(status_of(&conn, id), "rejected", "{why}");
         }
+    }
+
+    /// A store with a near-twin of a live fact and a restatement of it —
+    /// what the dup tier and the fold lane each catch on harrier's scale.
+    fn twin_and_restatement(conn: &Connection) {
+        upsert_node(conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        live_fact_with_vector(
+            conn,
+            "Nadia uses the lab's shared kiln daily.",
+            "kiln",
+            [1.0, 0.0, 0.0],
+        );
+        for (statement, object) in [
+            ("Nadia uses the shared kiln, twin.", "the kiln room"),
+            ("NADIA uses the kiln.", "Kiln"),
+        ] {
+            let p = fact::ProposedFact {
+                subject: "Nadia".into(),
+                predicate: "uses".into(),
+                object_value: Some(object.into()),
+                statement: statement.into(),
+                ..Default::default()
+            };
+            fact::propose_fact(conn, &p, "llm", None).unwrap();
+        }
+    }
+
+    static TWIN_VECS: &[(&str, [f32; 3])] = &[
+        ("twin", [1.0, 0.0, 0.0]),
+        ("the kiln.", [0.95, 0.3122499, 0.0]),
+    ];
+
+    const DRY_TRIAGE_AUTO: PrecheckOpts = PrecheckOpts {
+        auto_accept: true,
+        dry_run: true,
+        triage: true,
+    };
+
+    /// **A model with no calibrated thresholds runs no semantic lane**, and
+    /// says so — it never borrows harrier's numbers. The same store on
+    /// harrier's thresholds dedups the twin and folds the restatement,
+    /// which is what makes the zeros below a finding and not a dead stub.
+    #[test]
+    fn an_uncalibrated_model_runs_no_semantic_lane() {
+        let conn = open_memory().unwrap();
+        twin_and_restatement(&conn);
+
+        let harrier = stub_embedder(TWIN_VECS);
+        let r = precheck_pending_with(&conn, Some(&harrier), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 1, "harrier's dup line catches the twin");
+        assert_eq!(r.restatement_folded, 1, "and its fold band the restatement");
+        assert!(r.semantic_off.is_empty(), "{:?}", r.semantic_off);
+
+        let mut gemma = stub_embedder(TWIN_VECS);
+        gemma.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
+        gemma.thresholds = Default::default();
+        let r = precheck_pending_with(&conn, Some(&gemma), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 0, "no dup line, no semantic dedup");
+        assert_eq!(r.restatement_folded, 0, "no fold band, no fold");
+        assert_eq!(r.similar_flagged, 0, "no flag line, no flag");
+        assert_eq!(r.auto_accepted, 0);
+        let off = r.semantic_off.join("\n");
+        for needle in [
+            "embeddinggemma-2",
+            "embed_dup_threshold",
+            "MECHA_GRAPH_EMBED_DUP_THRESHOLD",
+            "embed_flag_threshold",
+            "embed_restatement_threshold",
+            "auto-accept is off",
+        ] {
+            assert!(off.contains(needle), "missing {needle:?} in:\n{off}");
+        }
+        assert!(!r.semantic_skipped, "uncalibrated is not a failed embed");
+
+        // One threshold set: only the lane that reads it comes back.
+        gemma.thresholds.flag = Some(0.83);
+        let r = precheck_pending_with(&conn, Some(&gemma), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 0, "the dup line is still unset");
+        assert_eq!(r.restatement_folded, 0);
+        assert_eq!(
+            r.similar_flagged, 2,
+            "the flag line is set: both are flagged"
+        );
+        assert!(r
+            .semantic_off
+            .iter()
+            .any(|l| l.contains("embed_dup_threshold")));
+        assert!(!r
+            .semantic_off
+            .iter()
+            .any(|l| l.contains("embed_flag_threshold")));
+    }
+
+    /// Stored vectors of another model are not compared with this one's:
+    /// every semantic tier is off, and the report says why.
+    #[test]
+    fn vectors_of_another_identity_are_not_compared() {
+        let conn = open_memory().unwrap();
+        twin_and_restatement(&conn);
+        crate::embed::set_embed_meta(&conn, "some-older-embedder", TEST_DIMS, "document").unwrap();
+        let e = stub_embedder(TWIN_VECS);
+        let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 0);
+        assert_eq!(r.restatement_folded, 0);
+        assert!(
+            r.semantic_off
+                .iter()
+                .any(|l| l.contains("some-older-embedder") && l.contains("--rebuild")),
+            "{:?}",
+            r.semantic_off
+        );
+
+        // The identity harrier writes is the one it always wrote: a store
+        // embedded before styles existed still matches.
+        crate::embed::set_embed_meta(&conn, crate::embed_model::HARRIER, TEST_DIMS, "document")
+            .unwrap();
+        let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 1, "{:?}", r.semantic_off);
     }
 
     #[test]

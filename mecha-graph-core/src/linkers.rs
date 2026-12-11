@@ -351,6 +351,12 @@ pub const KNN_MIN_MENTIONS: usize = 3;
 /// nodes (anisotropy), while centered cosines put unrelated pairs near 0.
 /// Calibrated on the live DB 2026-08-03: true pairs scored 0.17–0.59, the
 /// first junk pair 0.03.
+///
+/// Still a cosine of one model's vectors — centering removes the shared
+/// component, not the geometry — so it is model-bound like precheck's. This
+/// is harrier's entry in [`crate::embed_model`] (carried across from the
+/// nomic store the measurement was made on); [`link_knn`] reads the
+/// configured model's value and skips the tier when there is none.
 pub const KNN_SIM_THRESHOLD: f64 = 0.15;
 pub const KNN_MAX_CANDIDATES: usize = 40;
 
@@ -375,7 +381,29 @@ fn parse_embedding(raw: rusqlite::types::ValueRef<'_>) -> Option<Vec<f32>> {
     }
 }
 
+/// The kNN tier at the configured embedding model's threshold — skipped,
+/// with a warning naming the setting, when that model has none.
 pub fn link_knn(conn: &Connection) -> Result<usize> {
+    let (model, th) = crate::embed_model::configured();
+    if th.knn.is_none() {
+        eprintln!(
+            "link: {}",
+            crate::embed_model::unset_message(
+                &model,
+                crate::embed_model::Threshold::Knn,
+                "the kNN linker"
+            )
+        );
+    }
+    link_knn_at(conn, th.knn)
+}
+
+/// The kNN tier at an explicit floor. `None` stages nothing: a floor from
+/// another model's scale would propose pairs on a line nobody drew.
+pub fn link_knn_at(conn: &Connection, threshold: Option<f64>) -> Result<usize> {
+    let Some(knn_floor) = threshold else {
+        return Ok(0);
+    };
     // Episode vectors, loaded once (dominates the mention join otherwise).
     let mut stmt = conn.prepare("SELECT episode_id, embedding FROM vec_episode")?;
     let vectors: HashMap<i64, Vec<f32>> = stmt
@@ -512,7 +540,7 @@ pub fn link_knn(conn: &Connection) -> Result<usize> {
                 continue;
             }
             let sim: f64 = a.unit.iter().zip(&b.unit).map(|(x, y)| x * y).sum();
-            if sim >= KNN_SIM_THRESHOLD {
+            if sim >= knn_floor {
                 ranked.push((i, j, sim));
             }
         }
@@ -570,7 +598,7 @@ pub fn link_knn(conn: &Connection) -> Result<usize> {
             ),
             valid_from: None,
             // 0.80..1.0 similarity → 0.4..0.7: speculative territory, always.
-            confidence: Some((0.4 + (sim - KNN_SIM_THRESHOLD) * 1.5).clamp(0.4, 0.7)),
+            confidence: Some((0.4 + (sim - knn_floor) * 1.5).clamp(0.4, 0.7)),
             tags: None,
             subject_node: Some(a.clone()),
             object_node: Some(b.clone()),
@@ -1216,7 +1244,7 @@ mod tests {
             &[(0, 1.0), (1, 0.1)],
         );
 
-        let n = link_knn(&conn).unwrap();
+        let n = link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap();
         assert_eq!(n, 1, "exactly the similar same-type pair");
         let staged = fact::pending_candidates(&conn, 100).unwrap();
         assert_eq!(staged.len(), 1);
@@ -1239,7 +1267,7 @@ mod tests {
         // Idempotent: a second run must not re-stage the same pair. The pair
         // is now a live fact, so this exercises the `connected` guard; the
         // `staged` guard has its own test below.
-        assert_eq!(link_knn(&conn).unwrap(), 0);
+        assert_eq!(link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap(), 0);
     }
 
     /// The repair, and the compounding failure that makes it worth having.
@@ -1521,11 +1549,15 @@ mod tests {
         );
         seed_named(&conn, "topic-5e21", "Gardening", "topic", 4, &[(5, 1.0)]);
 
-        assert_eq!(link_knn(&conn).unwrap(), 1);
+        // A model with no calibrated kNN floor stages nothing — never a
+        // pair on harrier's line — and the same store at harrier's does.
+        assert_eq!(link_knn_at(&conn, None).unwrap(), 0);
+        assert!(fact::pending_candidates(&conn, 100).unwrap().is_empty());
+        assert_eq!(link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap(), 1);
         // Left pending — not accepted, so the `connected` guard cannot be
         // what stops the second run.
         assert_eq!(
-            link_knn(&conn).unwrap(),
+            link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap(),
             0,
             "the pending candidate blocks it"
         );
@@ -1539,7 +1571,7 @@ mod tests {
         let id = fact::pending_candidates(&conn, 100).unwrap()[0].id;
         fact::reject_candidate(&conn, id, "not related").unwrap();
         assert_eq!(
-            link_knn(&conn).unwrap(),
+            link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap(),
             0,
             "a rejected pair must never be re-proposed"
         );
@@ -1566,7 +1598,7 @@ mod tests {
         // Padding so the ≥10-vector guard passes.
         seed_node(&conn, "pad", "topic", 5, &[(9, 1.0)]);
 
-        assert_eq!(link_knn(&conn).unwrap(), 0);
+        assert_eq!(link_knn_at(&conn, Some(KNN_SIM_THRESHOLD)).unwrap(), 0);
     }
 
     #[test]

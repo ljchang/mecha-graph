@@ -15,8 +15,11 @@
 //! **Changing the embedder invalidates every stored vector, silently.** There
 //! is no version marker inside a vector and no way to tell a nomic 768 from a
 //! Qwen3-truncated 768 by looking at one. So the (model, instruction, dims)
-//! triple is recorded in `embed_meta` at write time and can be checked at read
-//! time — a mismatch is an error, not a slow drift in what a cosine means.
+//! triple is recorded in `embed_meta` at write time and checked by
+//! [`index_identity_mismatch`] — `mecha-graph embed` refuses to add vectors of
+//! another identity to the tables, and precheck skips its semantic tiers —
+//! a mismatch is an error, not a slow drift in what a cosine means. The
+//! "instruction" is the prompt style's wording ([`PromptStyle::index_identity`]).
 //!
 //! **Cosine scales are not comparable across models, and thresholds encode
 //! one.** Measured on identical text — the same claim in different words,
@@ -25,11 +28,14 @@
 //!   nomic-embed-text-v1.5   same 0.8650   unrelated 0.5579   gap 0.3071
 //!   Qwen3-Embedding-0.6B    same 0.6926   unrelated 0.2786   gap 0.4140
 //!
-//! `precheck::SEMANTIC_DUP_THRESHOLD` is 0.93 — a number that only means
+//! `precheck::SEMANTIC_DUP_THRESHOLD` was 0.93 — a number that only meant
 //! "duplicate" on nomic's compressed scale, where even unrelated text sits at
 //! 0.56. Carried onto a model whose genuine paraphrases score 0.69, it would
 //! silently stop matching anything. Recalibration is part of a model change,
-//! not an optimisation to do afterwards.
+//! not an optimisation to do afterwards — so the thresholds, and the prompt
+//! wording, now follow the configured model through
+//! [`crate::embed_model`], and a model with no measured threshold has the
+//! stage that needs it skipped rather than run on another model's number.
 
 use crate::error::{Error, Result};
 use rusqlite::{params, Connection};
@@ -112,6 +118,109 @@ impl EmbedTask {
     }
 }
 
+/// How one model family wants its input worded. Chosen from the configured
+/// model name by [`crate::embed_model::style_for`]; a wrong style returns a
+/// vector of the right width and quietly worse retrieval, which is why the
+/// style is part of every identity a stored vector is checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStyle {
+    /// Qwen3-Embedding and harrier: documents bare, the query side
+    /// `Instruct: {instruction}\nQuery: {text}`. The style every store was
+    /// built with before models had styles, and the one an unknown model
+    /// name keeps.
+    Qwen3,
+    /// EmbeddingGemma: documents `title: none | text: {text}`, queries
+    /// `task: {task} | query: {text}`, from the model card's prompt table.
+    EmbeddingGemma,
+    /// WeMM-Embedding-Omni served by stock llama-server (`--pooling last`):
+    /// a chat-template turn ending in `<embedding>`, whose last-token state
+    /// is the vector. The instruction leads the query turn.
+    Wemm,
+}
+
+impl PromptStyle {
+    pub fn tag(self) -> &'static str {
+        match self {
+            PromptStyle::Qwen3 => "qwen3",
+            PromptStyle::EmbeddingGemma => "embeddinggemma",
+            PromptStyle::Wemm => "wemm",
+        }
+    }
+
+    /// EmbeddingGemma's `task:` name for a query-side task.
+    ///
+    /// **`Dedup` is `sentence similarity`, not `fact checking`.** Dedup
+    /// vectors are only ever compared with other Dedup vectors — statement
+    /// against statement, both sides embedded the same way
+    /// (`similar::calibrate_global_threshold` embeds every decided statement
+    /// with one task and takes pairwise cosines; precheck itself compares
+    /// Document with Document). For harrier that symmetry comes from putting
+    /// the same instruction on both sides. EmbeddingGemma's card offers
+    /// exactly one symmetric prompt for "do these two texts say the same
+    /// thing" — `sentence similarity`, used for both sentences of an STS
+    /// pair. `fact checking` is asymmetric (a claim as the query against
+    /// evidence as the document), and putting it on both sides would ask a
+    /// question the model was never trained to answer.
+    fn gemma_task(task: EmbedTask) -> &'static str {
+        match task {
+            EmbedTask::Document => "",
+            EmbedTask::Retrieval => "search result",
+            EmbedTask::Dedup => "sentence similarity",
+        }
+    }
+
+    /// The exact string the server is sent for `text` under `task`.
+    pub fn format(self, task: EmbedTask, text: &str) -> String {
+        match self {
+            PromptStyle::Qwen3 => match task.default_instruction() {
+                Some(i) => format!("Instruct: {i}\nQuery: {text}"),
+                None => text.to_string(),
+            },
+            PromptStyle::EmbeddingGemma => match task {
+                EmbedTask::Document => format!("title: none | text: {text}"),
+                _ => format!("task: {} | query: {text}", Self::gemma_task(task)),
+            },
+            PromptStyle::Wemm => match task.default_instruction() {
+                Some(i) => format!("<|im_start|>user\n{i}.\n{text}<|im_end|><embedding>"),
+                None => format!("<|im_start|>user\n{text}<|im_end|><embedding>"),
+            },
+        }
+    }
+
+    /// What this style does to the text for `task`, as a string that
+    /// changes whenever the wording does: the cache key's and `embed_meta`'s
+    /// half of "what the server actually saw".
+    ///
+    /// **Qwen3 keeps the strings it had before styles existed** — the bare
+    /// instruction, empty for a document — so a harrier store's cached
+    /// vectors and its recorded identity still match and nothing is
+    /// re-embedded or refused because this table was added. Every other
+    /// style records its template, with the text left as `{text}`.
+    pub fn task_identity(self, task: EmbedTask) -> String {
+        match self {
+            PromptStyle::Qwen3 => task.default_instruction().unwrap_or("").to_string(),
+            _ => format!("{}:{}", self.tag(), self.format(task, "{text}")),
+        }
+    }
+
+    /// The identity recorded in `embed_meta`'s `instruction` column for the
+    /// searchable vector tables, which hold Document vectors only. For Qwen3
+    /// it is the bare task tag `document`, exactly what `mecha-graph embed`
+    /// has always written; another style's differs, so vectors written in
+    /// one style are caught by [`index_identity_mismatch`] instead of being
+    /// compared with vectors of another.
+    pub fn index_identity(self) -> String {
+        match self {
+            PromptStyle::Qwen3 => EmbedTask::Document.tag().to_string(),
+            _ => format!(
+                "{}|{}",
+                EmbedTask::Document.tag(),
+                self.task_identity(EmbedTask::Document)
+            ),
+        }
+    }
+}
+
 pub struct Embedder {
     pub base_url: String,
     pub model: String,
@@ -121,6 +230,10 @@ pub struct Embedder {
     /// 8,000-char clip. Still bounded, because one pathological episode should
     /// not become one pathological request.
     pub max_chars: usize,
+    /// The cosine thresholds for `model`, resolved once at construction
+    /// (env var, then `[llm]` key, then the model table). `None` means the
+    /// stage that reads it must be skipped — see [`crate::embed_model`].
+    pub thresholds: crate::embed_model::CosineThresholds,
     timeout: Duration,
 }
 
@@ -129,15 +242,16 @@ impl Default for Embedder {
         let cfg = crate::integrations::load_config()
             .map(|c| c.llm)
             .unwrap_or_default();
+        let model = crate::embed_model::configured_model(&cfg);
+        let thresholds =
+            crate::embed_model::resolve_thresholds(&model, &cfg, |k| std::env::var(k).ok());
         Embedder {
             base_url: std::env::var("MECHA_GRAPH_EMBED_URL")
                 .ok()
                 .or(cfg.embed_url)
                 .unwrap_or_else(|| DEFAULT_EMBED_URL.to_string()),
-            model: std::env::var("MECHA_GRAPH_EMBED_MODEL")
-                .ok()
-                .or(cfg.embed_model)
-                .unwrap_or_else(|| "embed".to_string()),
+            model,
+            thresholds,
             dims: std::env::var("MECHA_GRAPH_EMBED_DIMS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -154,6 +268,18 @@ impl Default for Embedder {
 }
 
 impl Embedder {
+    /// The prompt style for the configured model (an unknown name keeps
+    /// the Qwen3 wording and warns once).
+    pub fn style(&self) -> PromptStyle {
+        crate::embed_model::style_for(&self.model)
+    }
+
+    /// What `embed_meta` records for vectors this embedder writes to the
+    /// searchable tables — see [`PromptStyle::index_identity`].
+    pub fn index_identity(&self) -> String {
+        self.style().index_identity()
+    }
+
     /// Embed a batch. Returns one vector per input, in order.
     ///
     /// A batch is one HTTP request and llama-server bills the whole request
@@ -161,36 +287,101 @@ impl Embedder {
     /// context that every individual input fits in comfortably. That is a
     /// property of the batching, not of the data, and it killed a full
     /// re-embed at 348 s in on a single 9,292-token request. Splitting and
-    /// retrying converges on the one input that genuinely does not fit, which
-    /// then fails with a message about that input — instead of aborting a
-    /// corpus-wide job and leaving a half-written index that still answers
-    /// queries.
+    /// retrying converges on the one input that genuinely does not fit.
+    ///
+    /// **That one input is then shortened, not fatal.** A bidirectional
+    /// model (EmbeddingGemma) must see each input whole in one physical
+    /// batch, and llama-server refuses a longer one with HTTP 500 `input (N
+    /// tokens) is too large to process. increase the physical batch size`;
+    /// a causal one refuses a passage past its context the same way, by
+    /// size. Either way the cure is the same — a shorter passage — so a
+    /// single refused input is cut and retried a bounded number of times
+    /// ([`MAX_CUTS`]), and the cut is logged. A vector of a passage's first
+    /// part is a worse vector of that passage; aborting a corpus-wide embed
+    /// over it left a half-written index that still answered queries.
     pub fn embed(&self, texts: &[String], task: EmbedTask) -> Result<Vec<Vec<f32>>> {
+        self.embed_at(texts, task, 0, texts.len())
+    }
+
+    /// `embed`, knowing where `texts` sits in the caller's batch so a cut
+    /// can say which input it was.
+    fn embed_at(
+        &self,
+        texts: &[String],
+        task: EmbedTask,
+        offset: usize,
+        total: usize,
+    ) -> Result<Vec<Vec<f32>>> {
         match self.embed_once(texts, task) {
             Ok(v) => Ok(v),
-            Err(e) if texts.len() > 1 && is_context_overflow(&e) => {
+            Err(e) if texts.len() > 1 && is_too_long(&e) => {
                 let mid = texts.len() / 2;
-                let mut out = self.embed(&texts[..mid], task)?;
-                out.extend(self.embed(&texts[mid..], task)?);
+                let mut out = self.embed_at(&texts[..mid], task, offset, total)?;
+                out.extend(self.embed_at(&texts[mid..], task, offset + mid, total)?);
                 Ok(out)
+            }
+            Err(e) if texts.len() == 1 && is_too_long(&e) => {
+                self.embed_shortened(&texts[0], task, offset, total, e)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Cut one refused input until the server takes it, at most
+    /// [`MAX_CUTS`] times. Each cut keeps a leading share of the characters
+    /// sized from the server's own numbers when the refusal carries them
+    /// (`N tokens` against a batch or context of `M`), else half.
+    fn embed_shortened(
+        &self,
+        text: &str,
+        task: EmbedTask,
+        index: usize,
+        total: usize,
+        first: Error,
+    ) -> Result<Vec<Vec<f32>>> {
+        let chars: Vec<char> = text.chars().take(self.max_chars).collect();
+        let original = chars.len();
+        let mut keep = original;
+        let mut last = first;
+        for cut in 1..=MAX_CUTS {
+            let next = next_keep(keep, &last);
+            if next == 0 {
+                break;
+            }
+            keep = next;
+            let shortened: String = chars[..keep].iter().collect();
+            match self.embed_once(std::slice::from_ref(&shortened), task) {
+                Ok(v) => {
+                    eprintln!(
+                        "embed: input {} of {total} refused as too long; kept its first {keep} \
+                         of {original} chars ({:.0}%) after {cut} cut(s) — «{}»",
+                        index + 1,
+                        keep as f64 * 100.0 / original.max(1) as f64,
+                        preview(text)
+                    );
+                    return Ok(v);
+                }
+                Err(e) if is_too_long(&e) => last = e,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Embed(format!(
+            "input {} of {total} still refused as too long after cutting {original} chars to \
+             {keep} ({MAX_CUTS} cuts at most): {last}",
+            index + 1
+        )))
     }
 
     fn embed_once(&self, texts: &[String], task: EmbedTask) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let instruction = task.default_instruction();
+        let style = self.style();
         let inputs: Vec<String> = texts
             .iter()
             .map(|t| {
                 let t: String = t.chars().take(self.max_chars).collect();
-                match instruction {
-                    Some(i) => format!("Instruct: {i}\nQuery: {t}"),
-                    None => t,
-                }
+                style.format(task, &t)
             })
             .collect();
 
@@ -348,12 +539,91 @@ impl Embedder {
     }
 }
 
+/// How many times one refused input is cut before the refusal stands.
+/// Halving six times keeps 1/64 of a passage — past that the server is
+/// refusing something other than the length.
+pub const MAX_CUTS: usize = 6;
+
 /// Recognised by message text, because llama-server gives the condition a
 /// `type` in the body but the transport only surfaces the status. Same
 /// approach, and the same reason, as mecha's `is_context_overflow`.
 fn is_context_overflow(e: &Error) -> bool {
     let s = e.to_string();
     s.contains("exceed_context_size") || s.contains("exceeds the available context size")
+}
+
+/// llama-server's refusal of one input longer than the physical batch — a
+/// bidirectional model (EmbeddingGemma) needs every input whole in one
+/// ubatch: HTTP 500 `input (N tokens) is too large to process. increase the
+/// physical batch size (current batch size: M)`.
+fn is_batch_overflow(e: &Error) -> bool {
+    let s = e.to_string();
+    s.contains("too large to process") || s.contains("increase the physical batch size")
+}
+
+/// Refused by size, either way: a batch splits, a single input is cut.
+fn is_too_long(e: &Error) -> bool {
+    is_context_overflow(e) || is_batch_overflow(e)
+}
+
+/// The (tokens asked, tokens allowed) a size refusal states, if it states
+/// both: `input (N tokens) … (current batch size: M)`, or `request (N
+/// tokens) exceeds the available context size (M tokens)`.
+fn refusal_numbers(e: &Error) -> Option<(usize, usize)> {
+    let s = e.to_string();
+    let number_before = |s: &str, marker: &str| -> Option<usize> {
+        let end = s.find(marker)?;
+        let head = s[..end].trim_end();
+        let start = head
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1);
+        head[start..].parse().ok()
+    };
+    let number_after = |s: &str, marker: &str| -> Option<usize> {
+        let tail = s[s.find(marker)? + marker.len()..].trim_start();
+        let end = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        tail[..end].parse().ok()
+    };
+    let asked = number_before(&s, " tokens)")?;
+    let allowed = number_after(&s, "current batch size:")
+        .or_else(|| number_after(&s, "available context size ("))?;
+    (asked > 0 && allowed > 0).then_some((asked, allowed))
+}
+
+/// How many characters the next try keeps, from `keep`: in proportion to
+/// what the server said it allows, with a tenth's margin for the prompt
+/// wrapper and the tokenizer's unevenness, else half. Always strictly
+/// fewer than `keep`, so the loop shrinks even when the numbers lie.
+fn next_keep(keep: usize, refusal: &Error) -> usize {
+    let half = keep / 2;
+    match refusal_numbers(refusal) {
+        Some((asked, allowed)) if allowed < asked => {
+            let scaled = (keep as f64 * allowed as f64 / asked as f64 * 0.9) as usize;
+            if scaled < keep {
+                scaled
+            } else {
+                half
+            }
+        }
+        _ => half,
+    }
+}
+
+/// The start of an input, one line, for a log that has to say which input
+/// was cut.
+fn preview(text: &str) -> String {
+    let one_line: String = text
+        .chars()
+        .take(60)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().count() > 60 {
+        format!("{one_line}…")
+    } else {
+        one_line
+    }
 }
 
 /// The declared width of the vector tables, read back out of the schema. The
@@ -397,17 +667,48 @@ pub fn ensure_vec_dims(conn: &Connection, dims: usize) -> Result<bool> {
     match declared_vec_dims(conn)? {
         Some(d) if d == dims => Ok(false),
         _ => {
-            conn.execute_batch(&format!(
-                "DROP TABLE IF EXISTS vec_episode;
-                 DROP TABLE IF EXISTS vec_fact;
-                 DROP TABLE IF EXISTS vec_rejected;
-                 CREATE VIRTUAL TABLE vec_episode USING vec0(episode_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
-                 CREATE VIRTUAL TABLE vec_fact    USING vec0(fact_id    INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
-                 CREATE VIRTUAL TABLE vec_rejected USING vec0(candidate_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);"
-            ))?;
+            rebuild_vec_tables(conn, dims)?;
             Ok(true)
         }
     }
+}
+
+/// Drop and recreate the three searchable vector tables, empty, at `dims`.
+/// What [`ensure_vec_dims`] does on a width change, and what
+/// `mecha-graph embed --rebuild` does when the width matches but the model
+/// or its prompt wording does not.
+pub fn rebuild_vec_tables(conn: &Connection, dims: usize) -> Result<()> {
+    conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS vec_episode;
+         DROP TABLE IF EXISTS vec_fact;
+         DROP TABLE IF EXISTS vec_rejected;
+         CREATE VIRTUAL TABLE vec_episode USING vec0(episode_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
+         CREATE VIRTUAL TABLE vec_fact    USING vec0(fact_id    INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
+         CREATE VIRTUAL TABLE vec_rejected USING vec0(candidate_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);"
+    ))?;
+    Ok(())
+}
+
+/// Whether any searchable vector table holds a row — an index with nothing
+/// in it cannot disagree with anything.
+pub fn has_stored_vectors(conn: &Connection) -> Result<bool> {
+    for table in ["vec_episode", "vec_fact", "vec_rejected"] {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = ?1",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            let any: bool =
+                conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |r| {
+                    r.get(0)
+                })?;
+            if any {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Make `vec_rejected` exist at the store's current vector width.
@@ -486,8 +787,10 @@ pub fn embed_pending_rejects(
 
 /// What a cached candidate vector is keyed on: everything that decides what
 /// the numbers mean. The text, the model that produced it, and the task —
-/// via its instruction rather than its name, because the instruction is what
-/// the server actually saw, and two tasks that share one are interchangeable.
+/// via its wording under the model's prompt style rather than its name,
+/// because the wording is what the server actually saw, and two tasks that
+/// share one are interchangeable. (Qwen3's wording is the bare instruction,
+/// the key this cache had before styles, so a harrier cache stays warm.)
 ///
 /// Hashed rather than spread across columns so a miss is one comparison and
 /// no reader has to know the list. Adding a dimension to the identity later
@@ -497,7 +800,8 @@ fn candidate_key(model: &str, task: EmbedTask, text: &str) -> String {
     let mut hasher = Sha256::new();
     // Length-prefixed: a statement is arbitrary text and may contain whatever
     // byte a delimiter would use, so fields are framed rather than joined.
-    for part in [model, task.default_instruction().unwrap_or(""), text] {
+    let wording = crate::embed_model::style_for(model).task_identity(task);
+    for part in [model, wording.as_str(), text] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
@@ -678,6 +982,27 @@ pub fn get_embed_meta(conn: &Connection) -> Result<Option<(String, usize, String
         .unwrap_or(None))
 }
 
+/// The recorded identity of the stored vectors, when it is not what
+/// `embedder` would record — another model, width, or prompt wording.
+/// `None` when they agree or nothing is recorded (a store never embedded by
+/// `mecha-graph embed`).
+///
+/// Vectors from two identities are two geometries: a cosine between them is
+/// a number with no meaning, and nothing about either vector says so. This is
+/// the check that turns "the configured model changed" into a refusal rather
+/// than a quiet drift in every threshold that reads them.
+pub fn index_identity_mismatch(
+    conn: &Connection,
+    embedder: &Embedder,
+) -> Result<Option<(String, usize, String)>> {
+    let current = (
+        embedder.model.clone(),
+        embedder.dims,
+        embedder.index_identity(),
+    );
+    Ok(get_embed_meta(conn)?.filter(|stored| *stored != current))
+}
+
 fn vec_to_json(v: &[f32]) -> String {
     // sqlite-vec accepts vectors as JSON text.
     serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
@@ -760,6 +1085,7 @@ mod cache_tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_millis(200),
         }
     }
@@ -1030,6 +1356,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         assert!(
@@ -1066,6 +1393,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         assert!(e.available(), "a reset mid-start is not absence");
@@ -1094,6 +1422,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         assert!(matches!(
@@ -1123,6 +1452,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         let t = std::time::Instant::now();
@@ -1144,6 +1474,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         assert!(matches!(
@@ -1161,6 +1492,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         let t = std::time::Instant::now();
@@ -1185,6 +1517,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         let t = std::time::Instant::now();
@@ -1227,6 +1560,7 @@ mod tests {
             model: "test-embed".into(),
             dims: 4,
             max_chars: 1000,
+            thresholds: Default::default(),
             timeout: Duration::from_secs(5),
         };
         assert!(e.available(), "503 is loading, not absent");
@@ -1281,6 +1615,447 @@ mod tests {
         assert!(!is_context_overflow(&Error::Embed(
             "connection refused".into()
         )));
+    }
+
+    #[test]
+    fn a_batch_too_large_refusal_is_recognised_by_message() {
+        let e = Error::Embed(
+            "embedding server 500: {\"error\":{\"code\":500,\"message\":\"input (9001 tokens) is \
+             too large to process. increase the physical batch size (current batch size: \
+             2048)\",\"type\":\"server_error\"}}"
+                .into(),
+        );
+        assert!(is_batch_overflow(&e) && is_too_long(&e));
+        assert!(!is_context_overflow(&e), "the two stay distinguishable");
+        assert_eq!(refusal_numbers(&e), Some((9001, 2048)));
+        let overflow = Error::Embed(
+            "request (9292 tokens) exceeds the available context size (8192 tokens)".into(),
+        );
+        assert!(is_too_long(&overflow));
+        assert_eq!(refusal_numbers(&overflow), Some((9292, 8192)));
+        assert_eq!(
+            refusal_numbers(&Error::Embed("too large to process".into())),
+            None
+        );
+        assert!(!is_too_long(&Error::Embed(
+            "embedding server 500: out of memory".into()
+        )));
+    }
+
+    /// Each cut is strictly shorter, sized from the server's numbers when
+    /// it gives them and halved when it does not.
+    #[test]
+    fn the_next_cut_follows_the_servers_numbers() {
+        let said = |asked: usize, allowed: usize| {
+            Error::Embed(format!(
+                "input ({asked} tokens) is too large to process. increase the physical batch \
+                 size (current batch size: {allowed})"
+            ))
+        };
+        assert_eq!(next_keep(1000, &said(1000, 500)), 450);
+        assert_eq!(
+            next_keep(1000, &Error::Embed("too large to process".into())),
+            500
+        );
+        // Numbers that would not shrink it fall back to halving.
+        assert_eq!(next_keep(1000, &said(500, 1000)), 500);
+        assert_eq!(next_keep(1, &said(1000, 500)), 0);
+    }
+
+    // ── Prompt styles ──────────────────────────────────────────────────────
+
+    /// The exact strings each model is sent. A wrong prefix is a quieter
+    /// failure than a wrong width — a vector comes back either way.
+    #[test]
+    fn each_model_words_its_inputs_its_own_way() {
+        use EmbedTask::*;
+        let q = PromptStyle::Qwen3;
+        assert_eq!(q.format(Document, "Rowan keeps bees."), "Rowan keeps bees.");
+        assert_eq!(
+            q.format(Retrieval, "who keeps bees"),
+            "Instruct: Given a search query, retrieve relevant facts and episodes from a \
+             personal knowledge graph\nQuery: who keeps bees"
+        );
+        assert_eq!(
+            q.format(Dedup, "Rowan keeps bees."),
+            "Instruct: Retrieve statements that assert the same fact as the given \
+             statement\nQuery: Rowan keeps bees."
+        );
+
+        let g = PromptStyle::EmbeddingGemma;
+        assert_eq!(
+            g.format(Document, "Rowan keeps bees."),
+            "title: none | text: Rowan keeps bees."
+        );
+        assert_eq!(
+            g.format(Retrieval, "who keeps bees"),
+            "task: search result | query: who keeps bees"
+        );
+        assert_eq!(
+            g.format(Dedup, "Rowan keeps bees."),
+            "task: sentence similarity | query: Rowan keeps bees."
+        );
+
+        let w = PromptStyle::Wemm;
+        assert_eq!(
+            w.format(Document, "Rowan keeps bees."),
+            "<|im_start|>user\nRowan keeps bees.<|im_end|><embedding>"
+        );
+        assert_eq!(
+            w.format(Retrieval, "who keeps bees"),
+            "<|im_start|>user\nGiven a search query, retrieve relevant facts and episodes \
+             from a personal knowledge graph.\nwho keeps bees<|im_end|><embedding>"
+        );
+        assert_eq!(
+            w.format(Dedup, "Rowan keeps bees."),
+            "<|im_start|>user\nRetrieve statements that assert the same fact as the given \
+             statement.\nRowan keeps bees.<|im_end|><embedding>"
+        );
+    }
+
+    /// The configured name picks the style; an unknown name keeps Qwen3's.
+    #[test]
+    fn the_model_name_picks_the_style() {
+        let mut e = Embedder {
+            model: crate::embed_model::EMBEDDINGGEMMA_2.into(),
+            ..Embedder::default()
+        };
+        assert_eq!(e.style(), PromptStyle::EmbeddingGemma);
+        e.model = crate::embed_model::WEMM_OMNI_5B.into();
+        assert_eq!(e.style(), PromptStyle::Wemm);
+        e.model = crate::embed_model::HARRIER.into();
+        assert_eq!(e.style(), PromptStyle::Qwen3);
+        e.model = "an-embedder-from-next-year".into();
+        assert_eq!(e.style(), PromptStyle::Qwen3);
+    }
+
+    /// Harrier's identities are byte-for-byte the ones it had before styles
+    /// existed — the recorded `embed_meta` instruction and the cache key —
+    /// so an existing harrier store is neither refused nor re-embedded.
+    #[test]
+    fn harrier_keeps_the_identities_it_always_had() {
+        assert_eq!(PromptStyle::Qwen3.index_identity(), "document");
+        for task in [EmbedTask::Document, EmbedTask::Retrieval, EmbedTask::Dedup] {
+            assert_eq!(
+                PromptStyle::Qwen3.task_identity(task),
+                task.default_instruction().unwrap_or("")
+            );
+        }
+        // The cache key, computed the way it was before this table.
+        let old_key = |model: &str, task: EmbedTask, text: &str| {
+            let mut h = Sha256::new();
+            for part in [model, task.default_instruction().unwrap_or(""), text] {
+                h.update((part.len() as u64).to_le_bytes());
+                h.update(part.as_bytes());
+            }
+            format!("{:x}", h.finalize())
+        };
+        for task in [EmbedTask::Document, EmbedTask::Dedup] {
+            assert_eq!(
+                candidate_key(crate::embed_model::HARRIER, task, "Rowan keeps bees."),
+                old_key(crate::embed_model::HARRIER, task, "Rowan keeps bees.")
+            );
+        }
+    }
+
+    /// Change the style and the identity changes with it — in `embed_meta`
+    /// and per task — so stored vectors of one wording are caught, not
+    /// compared with another's.
+    #[test]
+    fn the_identity_changes_with_the_style() {
+        let styles = [
+            PromptStyle::Qwen3,
+            PromptStyle::EmbeddingGemma,
+            PromptStyle::Wemm,
+        ];
+        let index: std::collections::HashSet<String> =
+            styles.iter().map(|s| s.index_identity()).collect();
+        assert_eq!(index.len(), 3, "{index:?}");
+        for task in [EmbedTask::Document, EmbedTask::Retrieval, EmbedTask::Dedup] {
+            let per_task: std::collections::HashSet<String> =
+                styles.iter().map(|s| s.task_identity(task)).collect();
+            assert_eq!(per_task.len(), 3, "{task:?}: {per_task:?}");
+        }
+    }
+
+    #[test]
+    fn a_stored_identity_of_another_style_is_a_mismatch() {
+        let conn = crate::db::open_memory().unwrap();
+        let mut e = Embedder {
+            model: crate::embed_model::HARRIER.into(),
+            dims: 1024,
+            ..Embedder::default()
+        };
+        assert_eq!(
+            index_identity_mismatch(&conn, &e).unwrap(),
+            None,
+            "nothing recorded"
+        );
+
+        set_embed_meta(&conn, crate::embed_model::HARRIER, 1024, "document").unwrap();
+        assert_eq!(
+            index_identity_mismatch(&conn, &e).unwrap(),
+            None,
+            "harrier as written"
+        );
+
+        e.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
+        assert_eq!(
+            index_identity_mismatch(&conn, &e).unwrap(),
+            Some((crate::embed_model::HARRIER.into(), 1024, "document".into()))
+        );
+        // Same name, same width, the wording recorded by another style.
+        set_embed_meta(
+            &conn,
+            crate::embed_model::EMBEDDINGGEMMA_2,
+            1024,
+            "document",
+        )
+        .unwrap();
+        assert!(index_identity_mismatch(&conn, &e).unwrap().is_some());
+        set_embed_meta(
+            &conn,
+            crate::embed_model::EMBEDDINGGEMMA_2,
+            1024,
+            &e.index_identity(),
+        )
+        .unwrap();
+        assert_eq!(index_identity_mismatch(&conn, &e).unwrap(), None);
+    }
+
+    #[test]
+    fn stored_vectors_are_noticed_in_any_table() {
+        let conn = crate::db::open_memory().unwrap();
+        assert!(!has_stored_vectors(&conn).unwrap());
+        let v = vec_to_json(&[0.5f32; 768]);
+        conn.execute(
+            "INSERT INTO vec_rejected (candidate_id, embedding) VALUES (1, ?1)",
+            params![v],
+        )
+        .unwrap();
+        assert!(has_stored_vectors(&conn).unwrap());
+        rebuild_vec_tables(&conn, 768).unwrap();
+        assert!(
+            !has_stored_vectors(&conn).unwrap(),
+            "a rebuild empties all three"
+        );
+    }
+
+    // ── Shortening a refused input ─────────────────────────────────────────
+
+    /// A stand-in llama-server `/v1/embeddings` with llama-server's two size
+    /// refusals: a request whose inputs together pass `context` chars is a
+    /// context overflow, and one input past `batch` chars is the physical
+    /// batch refusal a bidirectional model gets. One char is one token.
+    /// Every request's inputs are recorded, in order.
+    fn size_limited_server(
+        batch: usize,
+        context: usize,
+        numbers: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let log = seen.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let inputs: Vec<String> = req["input"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.lock().unwrap().push(inputs.clone());
+                let sizes: Vec<usize> = inputs.iter().map(|t| t.chars().count()).collect();
+                let total: usize = sizes.iter().sum();
+                let refusal = if total > context {
+                    Some(format!(
+                        "request ({total} tokens) exceeds the available context size ({context} tokens)"
+                    ))
+                } else {
+                    sizes.iter().find(|n| **n > batch).map(|n| {
+                        if numbers {
+                            format!(
+                                "input ({n} tokens) is too large to process. increase the \
+                                 physical batch size (current batch size: {batch})"
+                            )
+                        } else {
+                            "input is too large to process".to_string()
+                        }
+                    })
+                };
+                let (status, out) = match refusal {
+                    Some(message) => (
+                        "500 Internal Server Error",
+                        serde_json::json!({"error": {"code": 500, "message": message, "type": "server_error"}}),
+                    ),
+                    None => (
+                        "200 OK",
+                        serde_json::json!({"data": inputs.iter().enumerate()
+                            .map(|(i, _)| serde_json::json!({"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]}))
+                            .collect::<Vec<_>>()}),
+                    ),
+                };
+                let out = out.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn sized_embedder(base_url: String) -> Embedder {
+        Embedder {
+            base_url,
+            // A known bare-document style, so an input's length on the wire
+            // is its length in the test.
+            model: crate::embed_model::HARRIER.into(),
+            dims: 4,
+            max_chars: 100_000,
+            thresholds: Default::default(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// **One passage the server refuses as too long is shortened and
+    /// retried, not fatal** — cut in proportion to what the server said it
+    /// takes, and the rest of the batch keeps its full text.
+    #[test]
+    fn a_single_input_too_long_for_the_batch_is_cut_and_retried() {
+        let (url, seen) = size_limited_server(100, 10_000, true);
+        let e = sized_embedder(url);
+        let texts = vec!["s".repeat(40), "L".repeat(1000), "t".repeat(40)];
+        let got = e
+            .embed(&texts, EmbedTask::Document)
+            .expect("cut, not fatal");
+        assert_eq!(got.len(), 3, "one vector per input, in order");
+
+        let seen = seen.lock().unwrap();
+        let accepted_long: Vec<usize> = seen
+            .iter()
+            .flatten()
+            .filter(|t| t.starts_with('L'))
+            .map(|t| t.chars().count())
+            .collect();
+        // 1000 asked against 100 allowed: 1000 × 100/1000 × 0.9 = 90.
+        assert_eq!(*accepted_long.last().unwrap(), 90, "{accepted_long:?}");
+        assert!(accepted_long.iter().all(|n| *n == 1000 || *n == 90));
+        for short in seen.iter().flatten().filter(|t| !t.starts_with('L')) {
+            assert_eq!(short.chars().count(), 40, "its neighbours are never cut");
+        }
+    }
+
+    /// Without numbers in the refusal, each try keeps half.
+    #[test]
+    fn a_refusal_without_numbers_halves() {
+        let (url, seen) = size_limited_server(100, 10_000, false);
+        let e = sized_embedder(url);
+        e.embed(&["L".repeat(1000)], EmbedTask::Document).unwrap();
+        let sizes: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|t| t.chars().count())
+            .collect();
+        assert_eq!(sizes, vec![1000, 500, 250, 125, 62]);
+    }
+
+    /// A batch that overflows the context as a whole still SPLITS first:
+    /// every input fits alone, so none of them is cut.
+    #[test]
+    fn an_overflowing_batch_splits_before_anything_is_cut() {
+        let (url, seen) = size_limited_server(100, 150, true);
+        let e = sized_embedder(url);
+        let texts = vec!["a".repeat(80), "b".repeat(80), "c".repeat(80)];
+        assert_eq!(e.embed(&texts, EmbedTask::Document).unwrap().len(), 3);
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 1, "split into several requests");
+        for t in seen.iter().flatten() {
+            assert_eq!(
+                t.chars().count(),
+                80,
+                "an input that fits alone is never cut"
+            );
+        }
+    }
+
+    /// A single input past the context is cut too — the same cure.
+    #[test]
+    fn a_single_input_past_the_context_is_cut_too() {
+        let (url, _) = size_limited_server(100_000, 300, true);
+        let e = sized_embedder(url);
+        assert_eq!(
+            e.embed(&["x".repeat(1000)], EmbedTask::Document)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Bounded: a server that keeps refusing gets MAX_CUTS more tries, then
+    /// the refusal stands, naming the input and how far it was cut.
+    #[test]
+    fn cutting_is_bounded() {
+        let (url, seen) = size_limited_server(0, 10_000, false);
+        let e = sized_embedder(url);
+        let err = e
+            .embed(&["a".repeat(1000), "L".repeat(1000)], EmbedTask::Document)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("still refused"), "{err}");
+        assert!(err.contains("input 1 of 2"), "{err}");
+        // The first input is the one refused first: the batch, then that
+        // input whole, then MAX_CUTS cuts.
+        assert_eq!(seen.lock().unwrap().len(), 2 + MAX_CUTS);
+    }
+
+    /// Anything other than a size refusal is not retried at all.
+    #[test]
+    fn other_failures_are_not_cut() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 65536];
+                let _ = conn.read(&mut buf);
+                let body = r#"{"error":{"message":"failed to allocate buffer"}}"#;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let e = sized_embedder(format!("http://127.0.0.1:{port}"));
+        assert!(e.embed(&["x".repeat(500)], EmbedTask::Document).is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

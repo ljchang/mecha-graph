@@ -82,6 +82,26 @@ fn draw_sample<T>(items: &mut Vec<T>, k: usize, seed: u64) {
     items.truncate(k);
 }
 
+/// A cosine floor for a CLI verb: the `--threshold` the owner typed, else
+/// the configured embedding model's value (env var, `[llm]` key, model
+/// table) — and a refusal when it has none, never another model's number.
+fn cosine_floor(
+    explicit: Option<f64>,
+    e: &embed::Embedder,
+    t: mecha_graph_core::embed_model::Threshold,
+    what: &str,
+) -> mecha_graph_core::Result<f64> {
+    if let Some(v) = explicit {
+        return Ok(v);
+    }
+    e.thresholds.get(t).ok_or_else(|| {
+        mecha_graph_core::Error::Other(format!(
+            "{} (or pass --threshold for this run)",
+            mecha_graph_core::embed_model::unset_message(&e.model, t, what)
+        ))
+    })
+}
+
 /// Human on a TTY, JSON when piped/captured — overridable either way.
 fn want_json(cli_json: bool, cli_text: bool) -> bool {
     if cli_json {
@@ -223,6 +243,12 @@ enum Command {
         limit: usize,
         #[arg(long, default_value_t = 16)]
         batch: usize,
+        /// Drop every stored vector and re-embed from scratch. Needed when
+        /// the configured model or its prompt wording changed but the width
+        /// did not: `embed` refuses to add vectors of one identity to tables
+        /// holding another's (a width change rebuilds on its own).
+        #[arg(long)]
+        rebuild: bool,
     },
     /// Query the graph — returns a context pack (JSON). `#tag` tokens filter
     /// to episodes carrying all those tags; a tag alone lists them newest-first.
@@ -396,9 +422,11 @@ enum Command {
         /// autonomy ladder.
         #[arg(long, conflicts_with_all = ["proposer","predicate","contains","min_confidence"])]
         like: bool,
-        /// Cosine floor for --like (default: precheck's similar-flag line).
-        #[arg(long, default_value_t = mecha_graph_core::similar::GROUP_THRESHOLD)]
-        threshold: f64,
+        /// Cosine floor for --like (default: the embedding model's
+        /// similar-flag line, `[llm] embed_flag_threshold` or the model
+        /// table; refused when the model has none).
+        #[arg(long)]
+        threshold: Option<f64>,
         /// Cascade over an EXPLICIT member list (comma-separated ids from a
         /// groups listing) instead of re-deriving similarity: the listing
         /// someone read is what their verdict is about, and no embedder
@@ -442,9 +470,11 @@ enum Command {
         /// it as a machine cascade — labeled, and invisible to the ladder.
         #[arg(long, conflicts_with_all = ["proposer","predicate","contains","max_confidence"])]
         like: bool,
-        /// Cosine floor for --like (default: precheck's similar-flag line).
-        #[arg(long, default_value_t = mecha_graph_core::similar::GROUP_THRESHOLD)]
-        threshold: f64,
+        /// Cosine floor for --like (default: the embedding model's
+        /// similar-flag line, `[llm] embed_flag_threshold` or the model
+        /// table; refused when the model has none).
+        #[arg(long)]
+        threshold: Option<f64>,
         /// Cascade over an EXPLICIT member list — see `accept --cascade`.
         #[arg(long, conflicts_with_all = ["like","proposer","predicate","contains","max_confidence"])]
         cascade: Option<String>,
@@ -758,8 +788,12 @@ enum Command {
         // until 2026-08-20, which meant the recalibration for a new embedding
         // model moved precheck's threshold and left this one behind — two
         // copies of one fact, and only one of them corrected.
-        #[arg(long, default_value_t = mecha_graph_core::precheck::SEMANTIC_DUP_THRESHOLD)]
-        threshold: f64,
+        //
+        // Since thresholds follow the embedding model, the default is the
+        // configured model's dup line (`[llm] embed_dup_threshold` or the
+        // model table) — refused when it has none, unless --exact.
+        #[arg(long)]
+        threshold: Option<f64>,
         /// Only exact matches after case/punctuation normalization — the
         /// tier that is safe to --apply
         #[arg(long)]
@@ -1488,7 +1522,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         },
 
-        Command::Embed { limit, batch } => {
+        Command::Embed { limit, batch, rebuild } => {
             let embedder = embed::Embedder::default();
             match embedder.health_within(embed::AVAILABLE_TIMEOUT) {
                 embed::EmbedHealth::Ready => {}
@@ -1520,12 +1554,51 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // tables are rebuilt and the whole corpus re-embedded. Say so
             // loudly: this is the one command that can discard an index, and
             // an "embedded 0 episodes" afterwards would look routine.
-            if embed::ensure_vec_dims(&conn, embedder.dims)? {
+            let rebuilt = if rebuild {
+                embed::rebuild_vec_tables(&conn, embedder.dims)?;
+                true
+            } else {
+                embed::ensure_vec_dims(&conn, embedder.dims)?
+            };
+            if !rebuilt && embed::has_stored_vectors(&conn)? {
+                // Same width, different identity: adding this model's (or
+                // this wording's) vectors beside the stored ones would make
+                // one table of two geometries, and every cosine across them
+                // meaningless. Refused, never mixed.
+                if let Some((m, d, i)) = embed::index_identity_mismatch(&conn, &embedder)? {
+                    return Err(mecha_graph_core::Error::Embed(format!(
+                        "the stored vectors were written by '{m}' ({d} dims, '{i}'), but the \
+                         configured embedder is '{}' ({} dims, '{}') — refusing to mix them. \
+                         Re-embed everything with `mecha-graph embed --rebuild`, or put the \
+                         old model back in [llm] embed_model",
+                        embedder.model,
+                        embedder.dims,
+                        embedder.index_identity()
+                    )));
+                }
+            }
+            if rebuilt {
+                let unset = embedder.thresholds.unset();
                 eprintln!(
-                    "mecha-graph: vector tables rebuilt at {} dims — every vector must be \
-                     re-embedded, and precheck's thresholds are calibrated to the OLD model. \
-                     Do not run `precheck --auto-accept` until they are re-derived.",
-                    embedder.dims
+                    "mecha-graph: vector tables rebuilt at {} dims for '{}' — every vector must \
+                     be re-embedded. {}",
+                    embedder.dims,
+                    embedder.model,
+                    if unset.is_empty() {
+                        "Its cosine thresholds come from the model table or [llm] embed_*_threshold; \
+                         check they were measured on this model before `precheck --auto-accept`."
+                            .to_string()
+                    } else {
+                        format!(
+                            "It has no calibrated {} — the stages reading them stay off until \
+                             they are measured and set.",
+                            unset
+                                .iter()
+                                .map(|t| t.config_key())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                 );
             }
             let n_ep = embed::embed_pending_episodes(&conn, &embedder, limit, batch)?;
@@ -1535,7 +1608,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 &conn,
                 &embedder.model,
                 embedder.dims,
-                embed::EmbedTask::Document.tag(),
+                &embedder.index_identity(),
             )?;
             println!("embedded {n_ep} episodes, {n_f} facts, {n_r} rejected statements");
         }
@@ -1827,7 +1900,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if !e.available() {
                     return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
                 }
-                let th = threshold.unwrap_or(mecha_graph_core::similar::GLOBAL_GROUP_THRESHOLD);
+                let th = cosine_floor(
+                    threshold,
+                    &e,
+                    mecha_graph_core::embed_model::Threshold::GlobalGroup,
+                    "cross-class groups",
+                )?;
                 let (gs, considered) = mecha_graph_core::similar::groups_across_classes(&conn, &e, th, proposer.as_deref())?;
                 if want_json(cli_json, cli_text) {
                     println!(
@@ -1870,7 +1948,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if !e.available() {
                     return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
                 }
-                let th = threshold.unwrap_or(mecha_graph_core::similar::GROUP_THRESHOLD);
+                let th = cosine_floor(
+                    threshold,
+                    &e,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "groups",
+                )?;
                 let gs = mecha_graph_core::similar::groups_for_class(&conn, &e, p, key, th)?;
                 if want_json(cli_json, cli_text) {
                     // An envelope, not a bare array: the threshold rides back
@@ -2145,6 +2228,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if !e.available() {
                     return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
                 }
+                let threshold = cosine_floor(
+                    threshold,
+                    &e,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "the --like cascade",
+                )?;
                 let similar = mecha_graph_core::similar::similar_to(&conn, &e, seed, threshold)?;
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would accept", similar.len());
@@ -2235,6 +2324,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if !e.available() {
                     return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
                 }
+                let threshold = cosine_floor(
+                    threshold,
+                    &e,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "the --like cascade",
+                )?;
                 let similar = mecha_graph_core::similar::similar_to(&conn, &e, seed, threshold)?;
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would reject", similar.len());
@@ -3737,6 +3832,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             if embedder.is_none() && !no_semantic {
                 println!("(embedding server unreachable — semantic tier skipped)");
             }
+            for line in &r.semantic_off {
+                // In the summary as well as on stderr, with its own marker:
+                // nightly.sh raises an ALERT on it. A tier that never ran
+                // must not read like a clean queue — keep the string in step
+                // with the grep.
+                println!("SEMANTIC TIERS OFF — {line}");
+            }
             if r.semantic_skipped {
                 // In the summary, not just stderr: nightly.sh greps the log
                 // for this exact string and raises an ALERT line — a run
@@ -3786,9 +3888,14 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     );
                 }
                 println!(
-                    "(current GLOBAL_GROUP_THRESHOLD = {:.2}; a cascade's disagreement rate \
+                    "(current cross-class floor for '{}' = {}; a cascade's disagreement rate \
                      at a floor is the rate it would overwrite a verdict you gave differently)",
-                    mecha_graph_core::similar::GLOBAL_GROUP_THRESHOLD
+                    e.model,
+                    e.thresholds
+                        .global_group
+                        .map_or("unset — [llm] embed_global_group_threshold".to_string(), |t| {
+                            format!("{t:.2}")
+                        })
                 );
             }
         }
@@ -4298,6 +4405,28 @@ reject: it was never true (retracted; the class learns)"
         }
 
         Command::DedupeFacts { threshold, exact, apply } => {
+            let threshold = if exact {
+                // Exact pairs score 1.0, so any floor up to 1.0 keeps them.
+                threshold.unwrap_or(1.0)
+            } else {
+                // Compares STORED vectors, so they must be the configured
+                // model's for its dup line to mean anything.
+                let e = embed::Embedder::default();
+                if let Some((m, d, i)) = embed::index_identity_mismatch(&conn, &e)? {
+                    return Err(mecha_graph_core::Error::Embed(format!(
+                        "the stored vectors were written by '{m}' ({d} dims, '{i}'), not the \
+                         configured '{}' — re-embed (`mecha-graph embed --rebuild`) before \
+                         comparing them, or use --exact",
+                        e.model
+                    )));
+                }
+                cosine_floor(
+                    threshold,
+                    &e,
+                    mecha_graph_core::embed_model::Threshold::Dup,
+                    "dedupe-facts",
+                )?
+            };
             let pairs = mecha_graph_core::precheck::live_fact_dups(&conn, threshold, exact)?;
             if pairs.is_empty() {
                 println!("no near-duplicate live facts at threshold {threshold}");

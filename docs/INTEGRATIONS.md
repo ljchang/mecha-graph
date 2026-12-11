@@ -167,18 +167,63 @@ isolated.
   used only if the router lists it, and otherwise `connect` refuses before the
   first request. Reading the placeholder as the model cost 100 extractions and
   30 summaries on 2026-09-27 — refused requests that extract marked attempted.
-- **Embedding config**: `[llm] embed_model`, `embed_dims`, `embed_max_chars`.
+- **Embedding config**: `[llm] embed_model`, `embed_dims`, `embed_max_chars`
+  (env: `MECHA_GRAPH_EMBED_MODEL`, `_DIMS`, `_MAX_CHARS`).
   `embed::ensure_vec_dims` reconciles the `vec0` tables to `embed_dims` by
   rebuilding them — destructive by necessity, since vectors of a different
   width or model are not convertible — and `embed_meta` records
-  (model, dims, instruction) so a swap is detectable afterwards.
-  **Changing the embedder invalidates `precheck`'s thresholds**, which encode
-  one model's cosine scale: measured on identical text, a same-claim pair
-  scores 0.8650 on nomic and 0.6926 on Qwen3-Embedding-0.6B, against a
-  `SEMANTIC_DUP_THRESHOLD` of 0.93. Recalibrate before re-enabling
-  `precheck --auto-accept`.
+  (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
+  to tables holding another identity at the same width (`embed --rebuild`
+  re-embeds everything), and `precheck` and `dedupe-facts` refuse to compare
+  across one.
+- **The model name decides the prompt wording and the cosine thresholds**
+  (`embed_model::KNOWN_MODELS`), matched exactly:
+
+  | `embed_model` | dims | document | query (retrieval) |
+  |---|---|---|---|
+  | `harrier-oss-v1-0.6b` | 1024 | bare | `Instruct: {instruction}\nQuery: {text}` |
+  | `embeddinggemma-2` | 768 | `title: none \| text: {text}` | `task: search result \| query: {text}` |
+  | `wemm-embedding-omni-5b` | 2560 | `<\|im_start\|>user\n{text}<\|im_end\|><embedding>` | `<\|im_start\|>user\n{instruction}.\n{text}<\|im_end\|><embedding>` |
+
+  Statement-vs-statement (`Dedup`) vectors use the same instruction on both
+  sides for harrier and WeMM, and `task: sentence similarity | query:` for
+  EmbeddingGemma — its one symmetric prompt. Any other name keeps harrier's
+  wording and warns once.
+- **Cosine thresholds follow the model, and an unmeasured one switches its
+  stage off.** A cosine scale belongs to one model: measured on identical
+  text, a same-claim pair scores 0.8650 on nomic and 0.6926 on
+  Qwen3-Embedding-0.6B. Each threshold comes from its env var, else its
+  `[llm]` key, else the model's table entry:
+
+  | `[llm]` key / env var | what reads it | harrier |
+  |---|---|---|
+  | `embed_dup_threshold` / `MECHA_GRAPH_EMBED_DUP_THRESHOLD` | precheck semantic dedup + rejection memory, `dedupe-facts` default | 0.97 |
+  | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 |
+  | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 |
+  | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 |
+  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 |
+
+  The harrier column is harrier's calibration and nothing else's.
+  `embeddinggemma-2` and `wemm-embedding-omni-5b` ship with all five
+  **unset**, as does any unknown name. Unset and not overridden, the stage
+  that reads it is **skipped, never run on harrier's number**: precheck
+  drops the lanes that need it (and auto-accept, when the dup or flag line is
+  missing) and prints `SEMANTIC TIERS OFF — …` naming the model and the key —
+  nightly.sh raises an ALERT on it; the kNN linker stages nothing; the CLI's
+  grouping and `--like` verbs refuse unless given `--threshold`; the TUI's
+  group view says which key to set. A value outside [-1, 1] is ignored with
+  a warning. Measure on your own store (`dedupe-facts --threshold`,
+  `calibrate-groups`) before setting one, and before `precheck --auto-accept`.
 - Serve an embedder with
   `llama-server -m <gguf> --port 8081 --embeddings --pooling last --embd-normalize 2`.
+  `--pooling last` is for the causal (decoder-only) embedders — harrier and
+  WeMM; a bidirectional one such as EmbeddingGemma takes the pooling its
+  model card names, and llama-server must hold each of its inputs whole in
+  one physical batch (`-ub`). A passage the server refuses as too long
+  (`too large to process … physical batch size`, or past the context) is cut
+  and retried — in proportion to the sizes the refusal states, else by
+  half, at most six times — and the cut is logged with the input's position
+  and opening words; a multi-input batch splits first.
 
 mecha's `docs/LLAMA-SERVER.md` is the full operational reference: slot
 geometry, KV arithmetic, the measured `-np` table, and the request contract.

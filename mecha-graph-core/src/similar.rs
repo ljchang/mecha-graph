@@ -25,9 +25,11 @@
 //!   ladder's human record never sees them. A cascade that counted as N
 //!   human verdicts would promote classes on their own volume.
 //! - **The threshold is precheck's flag threshold.** Cosine scales are a
-//!   property of the embedding model; one shared constant means a model
+//!   property of the embedding model; one shared value — the configured
+//!   model's `thresholds.flag` ([`crate::embed_model`]) — means a model
 //!   swap recalibrates every consumer together (`dedupe-facts` learned
-//!   this as a drifted literal).
+//!   this as a drifted literal). Callers pass the floor in; a model with
+//!   none calibrated gets no groups, never harrier's line.
 //!
 //! Grouping is deterministic: candidates in id order, greedy leader
 //! clustering — the same inputs always produce the same groups, so what a
@@ -40,7 +42,8 @@ use crate::precheck::cosine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-/// Grouping threshold: precheck's "similar" flag line, shared on purpose.
+/// Grouping threshold: precheck's "similar" flag line, shared on purpose —
+/// harrier's value. Callers use the configured model's `thresholds.flag`.
 pub const GROUP_THRESHOLD: f64 = crate::precheck::SEMANTIC_FLAG_THRESHOLD;
 
 /// The cross-class grouping floor — the global layer's default, above the
@@ -65,6 +68,10 @@ pub const GROUP_THRESHOLD: f64 = crate::precheck::SEMANTIC_FLAG_THRESHOLD;
 /// remains a *listing* (seeing the blast radius is harmless), the
 /// `--across-classes` cascade warns with these numbers at use, and the
 /// bulk-verdict surface (TUI groups) is deliberately within-class only.
+///
+/// Measured on harrier's scale: this is harrier's entry in
+/// [`crate::embed_model`], and callers read the configured model's
+/// `thresholds.global_group`.
 pub const GLOBAL_GROUP_THRESHOLD: f64 = 0.90;
 
 /// The same-class cascade agreement measured 2026-08-29 at
