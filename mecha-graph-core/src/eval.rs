@@ -115,6 +115,20 @@ pub fn run(
     embedder: Option<&Embedder>,
     gold: &[GoldQuery],
 ) -> Result<EvalReport> {
+    // The other way the vector arm goes missing: no embedder (the server
+    // did not answer — an on-demand one asleep, a restart, a moved port)
+    // over a store that has vectors. Keyword-only scored as the full
+    // retriever is the same wrong number as a stale index, and eval is
+    // hand-run after a router change, exactly when the server may be down
+    // (found on review). A store with no vectors has no vector arm to lose.
+    if embedder.is_none() && crate::embed::has_stored_vectors(conn)? {
+        return Err(crate::error::Error::Embed(
+            "eval refused: the embedding server did not answer and the store holds vectors. \
+             Scoring now would measure keyword-only retrieval as the full retriever — \
+             start the server and run again"
+                .into(),
+        ));
+    }
     let mut results = Vec::new();
 
     for g in gold {
@@ -216,8 +230,34 @@ mod stale_index_tests {
             err.contains("eval refused") && err.contains("some-older-embedder"),
             "{err}"
         );
-        // With no embedder there is no vector arm to drop: it scores.
+        // With no embedder and no stored vectors, keyword-only is the
+        // whole retriever: it scores.
         assert!(run(&conn, None, &gold).is_ok());
+    }
+
+    /// With no embedder over a store that has vectors, the eval stops too:
+    /// a server that did not answer drops the same arm a stale index does.
+    #[test]
+    fn the_guard_refuses_to_score_without_an_embedder_over_vectors() {
+        let conn = crate::db::open_memory().unwrap();
+        crate::embed::rebuild_vec_tables(&conn, 4).unwrap();
+        conn.execute(
+            "INSERT INTO vec_episode (episode_id, embedding) VALUES (1, '[1,0,0,0]')",
+            [],
+        )
+        .unwrap();
+        let gold = vec![GoldQuery {
+            query: "what happened at the kiln".into(),
+            job: "memory".into(),
+            expect_ids: vec![],
+            expect_contains: Some("kiln".into()),
+            note: None,
+        }];
+        let err = run(&conn, None, &gold).unwrap_err().to_string();
+        assert!(
+            err.contains("eval refused") && err.contains("did not answer"),
+            "{err}"
+        );
     }
 }
 

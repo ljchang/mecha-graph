@@ -3921,9 +3921,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("SEMANTIC TIERS OFF — {line}");
             }
             if r.cut_statements > 0 {
+                // Its own marker: the nightlies ALERT on it, since these
+                // statements skip every semantic lane and come back each
+                // night until the server takes them whole.
                 println!(
-                    "{} statement(s) too long for the embedding server whole: compared on no \
-                     vector and left for review, never auto-accepted (raise its -ub / -c)",
+                    "CUT STATEMENTS — {} too long for the embedding server whole: compared on \
+                     no vector and held for review, never auto-accepted or minted (raise its \
+                     -ub / -c)",
                     r.cut_statements
                 );
             }

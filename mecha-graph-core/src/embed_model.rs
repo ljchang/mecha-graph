@@ -380,8 +380,11 @@ fn valid(v: f64) -> bool {
 /// (found on review: the docs give harrier a dup line, and a message that
 /// says it has none at 512 dims hides the cure).
 pub fn unset_message(model: &str, dims: usize, t: Threshold, skipped: &str) -> String {
+    // Only when the native width has this line: telling someone to
+    // re-embed at a width that is just as unmeasured is a full rebuild for
+    // the same message back (found on review).
     let width = match known_model(model) {
-        Some(m) if m.native_dims != dims => format!(
+        Some(m) if m.native_dims != dims && m.thresholds.get(t).is_some() => format!(
             " at {dims} dims (its lines were measured at {}: set [llm] embed_dims = {} to use \
              them, or measure this width)",
             m.native_dims, m.native_dims
@@ -404,6 +407,16 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    /// The width cure is named only where it cures: harrier at 768 is
+    /// told about 1024, WeMM at 1024 is not told about 2560.
+    #[test]
+    fn the_width_cure_is_named_only_where_it_cures() {
+        let h = unset_message(HARRIER, 768, Threshold::Dup, "x");
+        assert!(h.contains("embed_dims = 1024"), "{h}");
+        let w = unset_message(WEMM_OMNI_5B, 1024, Threshold::Dup, "x");
+        assert!(!w.contains("embed_dims ="), "{w}");
     }
 
     #[test]

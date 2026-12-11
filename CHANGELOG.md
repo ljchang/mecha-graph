@@ -224,7 +224,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members; the group views show it alone (`embed_candidates` gives it no
   vector); calibration leaves it off the curve and says how many; and
   the candidate cache skips it. A cut vector and its record are written
-  as one unit.
+  as one unit. Precheck's summary prints `CUT STATEMENTS — <n>` and both
+  nightlies raise an ALERT on it.
+- **`eval` refuses to score with no embedder over a store that has
+  vectors**, as it does over a stale index: a server that did not answer
+  drops the same arm.
 - **A pack whose vector arm was dropped is not demand.** Over another
   model's vectors, a query's winners are the keyword arm's alone; it no
   longer writes `query_log` or bumps `retrieval_touch`, so a stale index

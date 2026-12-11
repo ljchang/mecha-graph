@@ -333,6 +333,12 @@ fi
 if grep -q "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT"; then
     STALE="${STALE:+$STALE; }precheck semantic tiers OFF ($(grep -c "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT") reason(s) in the log: uncalibrated embedding thresholds or a stale index)"
 fi
+# Candidates too long for the embedding server whole: no semantic lane saw
+# them, and they come back each night. Pinned to main.rs's
+# `CUT STATEMENTS — <n>` line.
+if grep -q "^CUT STATEMENTS —" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck held statements too long for the embedding server whole ($(grep "^CUT STATEMENTS —" <<<"$PRECHECK_OUT" | head -1 | sed 's/^CUT STATEMENTS — \([0-9]*\).*/\1/') of them: raise its -ub / -c)"
+fi
 case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
