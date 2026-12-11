@@ -306,6 +306,7 @@ mod tests {
             sources: vec![],
             window: None,
             flags: vec![],
+            vector_search_off: None,
         }
     }
 

@@ -190,8 +190,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another identity at the same width — `embed --rebuild` drops and re-embeds
   — while precheck turns its semantic tiers and auto-accept off,
   `dedupe-facts` refuses, and vector search and the kNN linker drop out
-  (keyword search answers alone, with a warning) rather than compare two
-  models' vectors. `embed` records the identity before its first vector, so
+  (keyword search answers alone, with a warning, and the context pack
+  carries `vector_search_off`) rather than compare two models' vectors.
+  `calibrate-groups` sweeps from 0.50 for a model not yet measured (0.80
+  for harrier, as before), so the tool meant to calibrate it can see where
+  it puts near-repeats; `nightly-mecha.sh` raises the same ALERT as
+  `nightly.sh` on `SEMANTIC TIERS OFF —`. `embed` records the identity before its first vector, so
   an interrupted re-embed resumes rather than refusing itself.
 - **A passage the embedding server refuses as too long is cut and retried,
   not fatal.** A bidirectional model needs each input whole in one physical

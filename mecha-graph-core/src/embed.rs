@@ -1004,37 +1004,38 @@ pub fn index_identity_mismatch(
     Ok(get_embed_meta(conn)?.filter(|stored| *stored != current))
 }
 
+/// Why `e` must not be used against the stored vectors, if it must not:
+/// they were written by another model, width or wording. `None` when they
+/// are its own (or nothing is recorded).
+pub fn stored_vectors_note(conn: &Connection, e: &Embedder) -> Option<String> {
+    let (m, d, i) = index_identity_mismatch(conn, e).ok().flatten()?;
+    Some(format!(
+        "the stored vectors were written by '{m}' ({d} dims, '{i}') but the configured \
+         embedder is '{}' ({} dims, '{}') — vector search and the kNN linker are off until \
+         `mecha-graph embed --rebuild` re-embeds them",
+        e.model,
+        e.dims,
+        e.index_identity()
+    ))
+}
+
 /// `embedder`, when the stored vectors are its own; `None` — with a warning,
-/// once per process per pair of identities — when they are another
-/// model's or another wording's. For the readers that rank or compare
-/// STORED vectors against the configured model's (retrieval's vector arm,
-/// the kNN linker): a query embedded by one model ranked against another's
-/// documents is noise that still returns results, so the arm is dropped
-/// and the keyword arm answers alone until `mecha-graph embed --rebuild`.
+/// once per process per distinct reason — when they are another model's or
+/// another wording's. For the readers that rank or compare STORED vectors
+/// against the configured model's (retrieval's vector arm, the kNN linker):
+/// a query embedded by one model ranked against another's documents is
+/// noise that still returns results, so the arm is dropped and the keyword
+/// arm answers alone until `mecha-graph embed --rebuild`. The context pack
+/// also says so in-band (`ContextPack::vector_search_off`).
 pub fn for_stored_vectors<'a>(
     conn: &Connection,
     embedder: Option<&'a Embedder>,
 ) -> Option<&'a Embedder> {
     let e = embedder?;
-    match index_identity_mismatch(conn, e).ok().flatten() {
+    match stored_vectors_note(conn, e) {
         None => Some(e),
-        Some((m, d, i)) => {
-            let current = e.index_identity();
-            crate::embed_model::warn_once(
-                &format!(
-                    "stored:{m}|{d}|{i}|configured:{}|{}|{current}",
-                    e.model, e.dims
-                ),
-                || {
-                    format!(
-                        "mecha-graph: the stored vectors were written by '{m}' ({d} dims, \
-                         '{i}') but the configured embedder is '{}' ({} dims, '{current}') — \
-                         vector search and the kNN linker are off until `mecha-graph embed \
-                         --rebuild` re-embeds them",
-                        e.model, e.dims
-                    )
-                },
-            );
+        Some(note) => {
+            crate::embed_model::warn_once(&note, || format!("mecha-graph: {note}"));
             None
         }
     }
@@ -1172,11 +1173,26 @@ mod cache_tests {
         )
         .is_ok());
         assert!(for_stored_vectors(&conn, Some(&e)).is_none());
+
+        // And the pack says so in-band: a consumer can tell a keyword-only
+        // pack from a thin one.
+        let pack = crate::router::query(&conn, Some(&e), "what happened", 5, 2000, true, None)
+            .expect("keyword-only, not an error");
+        let note = pack
+            .vector_search_off
+            .expect("the pack names the dropped arm");
+        assert!(
+            note.contains("some-older-embedder") && note.contains("--rebuild"),
+            "{note}"
+        );
+
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
         assert!(
             for_stored_vectors(&conn, Some(&e)).is_some(),
             "its own vectors"
         );
+        let pack = crate::router::query(&conn, None, "what happened", 5, 2000, true, None).unwrap();
+        assert!(pack.vector_search_off.is_none());
     }
 
     fn store(conn: &Connection, e: &Embedder, id: i64, text: &str, v: &[f32]) {

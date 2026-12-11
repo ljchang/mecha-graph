@@ -102,6 +102,14 @@ pub struct ContextPack {
     /// expected loss). mecha-graph detects; the consumer judges. See [`crate::flags`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<crate::flags::PackFlag>,
+    /// Why the vector arm did not run, when an embedder was configured but
+    /// the stored vectors are another model's or another wording's: this
+    /// pack was ranked by keywords alone. In-band, like `scope`, because a
+    /// consumer (or a verifier) cannot otherwise tell a thin pack from a
+    /// degraded retriever — and a stale index, unlike a down server, stays
+    /// stale until someone re-embeds. Omitted when vectors were usable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_search_off: Option<String>,
 }
 
 /// Which halves of the graph a retrieval may draw on (PLAN.md: the
@@ -743,6 +751,19 @@ pub fn query_lens(
         sources: lens.sources.clone(),
         window: lens.window.clone(),
         flags: vec![],
+        vector_search_off: None,
+    };
+    // Stored vectors of another identity are not ranked against this
+    // model's query: drop the embedder for the whole pack and say so in it.
+    let embedder = match embedder {
+        Some(e) => match crate::embed::stored_vectors_note(conn, e) {
+            Some(note) => {
+                pack.vector_search_off = Some(note);
+                None
+            }
+            None => Some(e),
+        },
+        None => None,
     };
 
     // Blocked on a "which June?" — return the disambiguation immediately

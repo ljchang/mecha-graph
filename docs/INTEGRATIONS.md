@@ -176,8 +176,9 @@ isolated.
   to tables holding another identity at the same width (`embed --rebuild`
   re-embeds everything); `precheck` turns its semantic tiers (and
   auto-accept) off, `dedupe-facts` refuses, and vector search and the kNN
-  linker drop out (keyword search answers alone, with a warning) rather than
-  compare across one. `embed` records the identity before the first vector
+  linker drop out — keyword search answers alone, with a warning, and the
+  context pack carries `vector_search_off: "<why>"` — rather than compare
+  across one. `embed` records the identity before the first vector
   lands, so an interrupted run resumes.
 - **The model name decides the prompt wording and the cosine thresholds**
   (`embed_model::KNOWN_MODELS`), matched exactly:
@@ -216,7 +217,10 @@ isolated.
   grouping and `--like` verbs refuse unless given `--threshold`; the TUI's
   group view says which key to set. A value outside [-1, 1] is ignored with
   a warning. Measure on your own store (`dedupe-facts --threshold`,
-  `calibrate-groups`) before setting one, and before `precheck --auto-accept`.
+  `calibrate-groups`, whose sweep starts at 0.80 for harrier and at 0.50 for
+  a model not yet measured) before setting one, and before
+  `precheck --auto-accept`. `nightly.sh` and `nightly-mecha.sh` both raise an
+  ALERT on `SEMANTIC TIERS OFF —`.
 - Serve an embedder with
   `llama-server -m <gguf> --port 8081 --embeddings --pooling last --embd-normalize 2`.
   `--pooling last` is for the causal (decoder-only) embedders — harrier and

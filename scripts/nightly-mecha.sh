@@ -176,6 +176,15 @@ run_precheck() {
     if printf '%s' "$out" | grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable"; then
         log "ALERT: precheck ran blind — no embeddings; its semantic lanes (fold, dedup) did nothing"
     fi
+    # Off before the run began, with the server up: the embedding model has
+    # no calibrated threshold for a lane, or the stored vectors are another
+    # model's. A setting to measure and write (or `embed --rebuild`), not a
+    # server to restart — so its own alert. Pinned to main.rs's
+    # `SEMANTIC TIERS OFF — <reason>` lines (the em dash keeps the mid-run
+    # failure line, matched above, out of it).
+    if printf '%s' "$out" | grep -q "SEMANTIC TIERS OFF —"; then
+        log "ALERT: precheck semantic lanes OFF before the run — $(printf '%s' "$out" | grep -c "SEMANTIC TIERS OFF —") reason(s) above: uncalibrated embedding thresholds ([llm] embed_*_threshold) or a stale index (embed --rebuild); auto-accept may not have banked tonight's vet verdicts"
+    fi
 }
 log "precheck (banking tonight's verdicts)"
 run_precheck

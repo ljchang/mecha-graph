@@ -516,10 +516,10 @@ pub struct CalibrationReport {
 }
 
 /// Pure half: pair (cosine, verdicts-agree) observations → the curve at
-/// each threshold from 0.80 to 0.99. Split from the query and the
-/// embedder so the arithmetic is a unit test, not a server run.
-pub(crate) fn calibration_points(sims: &[(f64, bool)]) -> Vec<CalibrationPoint> {
-    (80..100)
+/// each threshold from `from_pct`/100 to 0.99. Split from the query and
+/// the embedder so the arithmetic is a unit test, not a server run.
+pub(crate) fn calibration_points(sims: &[(f64, bool)], from_pct: u32) -> Vec<CalibrationPoint> {
+    (from_pct.min(99)..100)
         .map(|t| {
             let threshold = t as f64 / 100.0;
             let (mut pairs, mut agree) = (0usize, 0usize);
@@ -586,6 +586,11 @@ pub fn calibrate_global_threshold(
 
     let texts: Vec<String> = rows.iter().map(|(s, _, _)| s.clone()).collect();
     let vecs = embedder.embed(&texts, task)?;
+    // The sweep follows the model: harrier's from 0.80, as it always was;
+    // a model whose scale is not yet measured from lower, so the curve that
+    // is meant to calibrate it can see where it puts near-repeats.
+    let from_pct = crate::embed_model::calibration_sweep_from_pct(&embedder.model);
+    let from = from_pct as f64 / 100.0;
 
     let mut sims: Vec<(f64, bool)> = Vec::new();
     let mut same_class: Vec<(f64, bool)> = Vec::new();
@@ -593,7 +598,7 @@ pub fn calibrate_global_threshold(
     for i in 0..vecs.len() {
         for j in (i + 1)..vecs.len() {
             let sim = cosine(&vecs[i], &vecs[j]);
-            if sim >= 0.80 {
+            if sim >= from {
                 let agree = rows[i].1 == rows[j].1;
                 sims.push((sim, agree));
                 if rows[i].2 == rows[j].2 {
@@ -608,9 +613,9 @@ pub fn calibrate_global_threshold(
     Ok(CalibrationReport {
         task: task.tag().to_string(),
         verdicts: rows.len(),
-        points: calibration_points(&sims),
-        same_class_points: calibration_points(&same_class),
-        cross_class_points: calibration_points(&cross_class),
+        points: calibration_points(&sims, from_pct),
+        same_class_points: calibration_points(&same_class, from_pct),
+        cross_class_points: calibration_points(&cross_class, from_pct),
     })
 }
 
@@ -620,6 +625,26 @@ mod tests {
     use crate::db::open_memory;
     use crate::fact;
     use rusqlite::params;
+
+    /// An unmeasured model's sweep starts lower, so a scale that puts
+    /// near-repeats below 0.80 still shows up in the curve meant to
+    /// calibrate it.
+    #[test]
+    fn the_sweep_can_start_below_harriers_band() {
+        let sims = vec![(0.62, true), (0.55, false)];
+        let points = calibration_points(&sims, 50);
+        assert_eq!(points.first().unwrap().threshold, 0.50);
+        assert_eq!(points.len(), 50);
+        let at = |t: f64| {
+            points
+                .iter()
+                .find(|p| (p.threshold - t).abs() < 1e-9)
+                .unwrap()
+        };
+        assert_eq!((at(0.55).pairs, at(0.55).agree), (2, 1));
+        assert_eq!((at(0.60).pairs, at(0.60).agree), (1, 1));
+        assert!(calibration_points(&sims, 80).iter().all(|p| p.pairs == 0));
+    }
 
     /// The curve is cumulative from each floor upward, disagreements
     /// below a floor stop counting once the floor passes them, and an
@@ -631,7 +656,7 @@ mod tests {
             (0.95, false), // close, owner split — the pair a cascade would get wrong
             (0.85, true),
         ];
-        let points = calibration_points(&sims);
+        let points = calibration_points(&sims, 80);
         let at = |t: f64| {
             points
                 .iter()
@@ -645,7 +670,7 @@ mod tests {
         assert_eq!(at(0.96).agreement, Some(1.0));
         // Nothing sits at 0.995+ — but the last floor is 0.99, covered by
         // the 0.99 pair. An empty curve reports None everywhere.
-        let empty = calibration_points(&[]);
+        let empty = calibration_points(&[], 80);
         assert!(empty.iter().all(|p| p.agreement.is_none() && p.pairs == 0));
     }
 

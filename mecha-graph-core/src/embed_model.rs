@@ -167,6 +167,20 @@ pub struct KnownModel {
     pub name: &'static str,
     pub style: PromptStyle,
     pub thresholds: CosineThresholds,
+    /// Where `calibrate-groups` starts its cosine sweep, in hundredths —
+    /// the instrument that re-opens a stage switched off for want of a
+    /// threshold must be able to see where this model puts near-repeats.
+    pub sweep_from_pct: u32,
+}
+
+/// The sweep start for a model whose scale has not been measured: low
+/// enough to hold paraphrases on a Qwen3-like scale (same claim ~0.69,
+/// unrelated ~0.28), where harrier's 0.80 would show nothing at all.
+pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
+
+/// Where calibration sweeps start for `name`, in hundredths.
+pub fn calibration_sweep_from_pct(name: &str) -> u32 {
+    known_model(name).map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
 }
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store
@@ -197,16 +211,19 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         name: HARRIER,
         style: PromptStyle::Qwen3,
         thresholds: HARRIER_THRESHOLDS,
+        sweep_from_pct: 80,
     },
     KnownModel {
         name: EMBEDDINGGEMMA_2,
         style: PromptStyle::EmbeddingGemma,
         thresholds: UNMEASURED,
+        sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
     },
     KnownModel {
         name: WEMM_OMNI_5B,
         style: PromptStyle::Wemm,
         thresholds: UNMEASURED,
+        sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
     },
 ];
 
@@ -283,10 +300,14 @@ pub fn resolve_thresholds(
         let from_env = env(t.env_var()).and_then(|raw| match raw.trim().parse::<f64>() {
             Ok(v) if valid(v) => Some(v),
             _ => {
-                eprintln!(
-                    "mecha-graph: {}={raw:?} is not a cosine in [-1, 1] — ignored",
-                    t.env_var()
-                );
+                // Once per bad value: `Embedder::default()` resolves on every
+                // construction, and the TUI builds one per verdict.
+                warn_once(&format!("{}={raw}", t.env_var()), || {
+                    format!(
+                        "mecha-graph: {}={raw:?} is not a cosine in [-1, 1] — ignored",
+                        t.env_var()
+                    )
+                });
                 None
             }
         });
@@ -294,10 +315,12 @@ pub fn resolve_thresholds(
             if valid(v) {
                 Some(v)
             } else {
-                eprintln!(
-                    "mecha-graph: [llm] {} = {v} is not a cosine in [-1, 1] — ignored",
-                    t.config_key()
-                );
+                warn_once(&format!("{}={v}", t.config_key()), || {
+                    format!(
+                        "mecha-graph: [llm] {} = {v} is not a cosine in [-1, 1] — ignored",
+                        t.config_key()
+                    )
+                });
                 None
             }
         });
@@ -378,6 +401,16 @@ mod tests {
             let t = resolve_thresholds(model, &LlmConfig::default(), no_env);
             assert_eq!(t, CosineThresholds::default(), "{model}");
             assert_eq!(t.unset(), Threshold::ALL.to_vec(), "{model}");
+        }
+    }
+
+    /// Harrier's calibration sweep is the one it always had; a model whose
+    /// scale is unknown is swept from low enough to see its near-repeats.
+    #[test]
+    fn the_calibration_sweep_follows_the_model() {
+        assert_eq!(calibration_sweep_from_pct(HARRIER), 80);
+        for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B, "embed"] {
+            assert_eq!(calibration_sweep_from_pct(model), 50, "{model}");
         }
     }
 

@@ -885,6 +885,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
             sources: vec![],
             window: None,
             flags: vec![],
+            vector_search_off: None,
         });
         app.search.list.select(if n == 0 { None } else { Some(0) });
         return Ok(());
