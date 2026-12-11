@@ -2282,8 +2282,12 @@ mod tests {
         // The stub's identity, unless the test recorded another: vectors
         // with no recorded identity are unknown, and unknown is not clean.
         conn.execute(
-            "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, 'document')",
-            params![crate::embed_model::HARRIER, TEST_DIMS as i64],
+            "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, ?3)",
+            params![
+                crate::embed_model::HARRIER,
+                TEST_DIMS as i64,
+                format!("document|cap={}", crate::embed_model::DEFAULT_MAX_CHARS)
+            ],
         )
         .unwrap();
         id
@@ -2571,10 +2575,28 @@ mod tests {
             r.semantic_off
         );
 
-        // The identity harrier writes is the one it always wrote: a store
-        // embedded before styles existed still matches.
+        // harrier's own wording, written before the cap was recorded: its cap
+        // is unknown, so it is refused until a rebuild (the owner's ruling,
+        // review of #32) ...
         crate::embed::set_embed_meta(&conn, crate::embed_model::HARRIER, TEST_DIMS, "document")
             .unwrap();
+        let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 0, "{:?}", r.semantic_off);
+        assert!(
+            r.semantic_off
+                .iter()
+                .any(|l| l.contains("before the passage cap was recorded")),
+            "{:?}",
+            r.semantic_off
+        );
+        // ... and the identity a rebuild records matches.
+        crate::embed::set_embed_meta(
+            &conn,
+            crate::embed_model::HARRIER,
+            TEST_DIMS,
+            &e.index_identity(),
+        )
+        .unwrap();
         let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
         assert_eq!(r.semantic_dup, 1, "{:?}", r.semantic_off);
     }

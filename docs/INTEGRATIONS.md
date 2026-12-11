@@ -172,8 +172,9 @@ isolated.
   `embed::ensure_vec_dims` reconciles the `vec0` tables to `embed_dims` by
   rebuilding them — destructive by necessity, since vectors of a different
   width or model are not convertible — and `embed_meta` records
-  (model, dims, prompt wording, and the passage cap when it is not
-  24,000). `mecha-graph embed` refuses to add vectors
+  (model, dims, prompt wording, and the passage cap). A store recorded
+  before the cap was has an unknown cap and is refused until
+  `embed --rebuild`, once, after upgrading. `mecha-graph embed` refuses to add vectors
   to tables holding another identity at the same width, or vectors with no
   recorded identity at all (a snapshot older than `embed_meta`; readers
   treat that state the same way) —
@@ -253,8 +254,8 @@ isolated.
   model card names, and llama-server must hold each of its inputs whole in
   one physical batch (`-ub`). The graph's own cap (`embed_max_chars`, 8,000
   characters for `embeddinggemma-2`) sits well inside that, and is part of
-  what a stored vector is: a store records it when it is not 24,000, and a
-  store written at another cap is refused like one written by another model. A passage the server refuses as too long
+  what a stored vector is: a store records it, and a store written at
+  another cap is refused like one written by another model. A passage the server refuses as too long
   (`too large to process … physical batch size`, or past the context) is cut
   and retried — in proportion to the sizes the refusal states, else by
   half, at most six times — and the cut is logged with the input's position

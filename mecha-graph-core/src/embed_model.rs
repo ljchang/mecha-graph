@@ -234,17 +234,17 @@ pub fn resolve_max_chars(
     };
     env("MECHA_GRAPH_EMBED_MAX_CHARS")
         .and_then(|raw| usable("MECHA_GRAPH_EMBED_MAX_CHARS", raw.trim().parse().ok(), &raw))
-        .or(cfg
-            .embed_max_chars
-            .and_then(|n| usable("[llm] embed_max_chars", Some(n), &n.to_string())))
+        .or_else(|| {
+            cfg.embed_max_chars
+                .and_then(|n| usable("[llm] embed_max_chars", Some(n), &n.to_string()))
+        })
         .or(known_model(model).map(|m| m.max_chars))
         .unwrap_or(DEFAULT_MAX_CHARS)
 }
 
-/// The passage cap every store was embedded at before a model could carry
-/// its own. A store's recorded identity names its cap only when it is not
-/// this, so a store written before the cap was recorded reads as written at
-/// it (`Embedder::index_identity`).
+/// The passage cap for a model that carries none of its own, and what every
+/// store was embedded at before a model could (unless `embed_max_chars` was
+/// set). A store's identity always names its cap (`Embedder::index_identity`).
 pub const DEFAULT_MAX_CHARS: usize = 24_000;
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store

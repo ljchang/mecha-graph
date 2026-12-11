@@ -285,19 +285,15 @@ impl Embedder {
     /// What `embed_meta` records for vectors this embedder writes to the
     /// searchable tables — see [`PromptStyle::index_identity`].
     ///
-    /// The passage cap is part of it when it is not the default 24,000 (a
-    /// store recorded before caps were recorded names none, and reads as
-    /// written at the default; one written with `embed_max_chars` set then is
-    /// refused, with the cap named as the reason). Another cap is
-    /// other text for every long episode, so a cap change is refused like a
-    /// model change rather than mixed into the store (review of #32).
+    /// The passage cap is always part of it. Another cap is other text for
+    /// every long episode, so a cap change is refused like a model change
+    /// rather than mixed into the store. A store recorded before caps were
+    /// names none, and its cap is unknown, not assumed: it is refused until
+    /// `embed --rebuild` records one (the owner's ruling on review of #32 —
+    /// one rebuild on upgrade, rather than read a missing cap as the default
+    /// and miss a store once embedded at another).
     pub fn index_identity(&self) -> String {
-        let style = self.style().index_identity();
-        if self.max_chars == crate::embed_model::DEFAULT_MAX_CHARS {
-            style
-        } else {
-            format!("{style}|cap={}", self.max_chars)
-        }
+        format!("{}|cap={}", self.style().index_identity(), self.max_chars)
     }
 
     /// Embed a batch. Returns one vector per input, in order.
@@ -865,16 +861,14 @@ pub fn embed_pending_rejects(
 /// means adding it here, and every existing row becomes a miss on its own —
 /// which is the correct behaviour, and needs no migration to get it.
 ///
-/// The passage cap rides in it when it is not the 24,000 every row was
-/// written at before a model could carry its own, so a harrier cache stays
-/// warm and a cap change misses (review of #32).
+/// The passage cap rides in it, so a cap change misses, and so does every
+/// row written before the cap did (review of #32).
 fn candidate_key(model: &str, max_chars: usize, task: EmbedTask, text: &str) -> String {
     let mut hasher = Sha256::new();
     // Length-prefixed: a statement is arbitrary text and may contain whatever
     // byte a delimiter would use, so fields are framed rather than joined.
     let wording = crate::embed_model::style_for(model).task_identity(task);
-    let cap =
-        (max_chars != crate::embed_model::DEFAULT_MAX_CHARS).then(|| format!("cap={max_chars}"));
+    let cap = Some(format!("cap={max_chars}"));
     for part in [
         Some(model),
         Some(wording.as_str()),
@@ -1116,11 +1110,9 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             if (m.as_str(), d, i.as_str())
                 != (e.model.as_str(), e.dims, e.index_identity().as_str()) =>
         {
-            // The same model, width and wording, and only the cap differs:
-            // say so, because "another model" would send the owner looking
-            // for a switch that never happened. A store recorded with no cap
-            // was written before caps were recorded, at 24,000 unless
-            // `embed_max_chars` was set then (review of #32).
+            // The same model, width and wording, and only the cap differs (or
+            // the store records none): say so, because "another model" would
+            // send the owner looking for a switch that never happened.
             // A cap is read only from the exact suffix this module writes:
             // nothing after the wording is no recorded cap; `|cap=<digits>`
             // is one; anything else is another wording, and takes the
@@ -1136,11 +1128,6 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             };
             match (cap_of(&i), cap_of(&e.index_identity())) {
                 (Some(was), Some(now)) if (m.as_str(), d) == (e.model.as_str(), e.dims) => {
-                    let now = if now.is_empty() {
-                        crate::embed_model::DEFAULT_MAX_CHARS.to_string()
-                    } else {
-                        now
-                    };
                     // A store that records no cap cannot say which it was
                     // written at, so setting one back is no cure: it would
                     // match the identity and not the vectors (review of #32).
@@ -2317,8 +2304,11 @@ mod tests {
             }
             format!("{:x}", h.finalize())
         };
+        // The cap now rides in every key, so each row written before it
+        // misses once and is re-embedded: the cost of recording the cap
+        // always (the owner's ruling, review of #32).
         for task in [EmbedTask::Document, EmbedTask::Dedup] {
-            assert_eq!(
+            assert_ne!(
                 candidate_key(
                     crate::embed_model::HARRIER,
                     crate::embed_model::DEFAULT_MAX_CHARS,
@@ -2370,7 +2360,16 @@ mod tests {
             "nothing recorded"
         );
 
+        // harrier's wording with no cap: written before caps were recorded,
+        // so a mismatch even for harrier (review of #32) ...
         set_embed_meta(&conn, crate::embed_model::HARRIER, 1024, "document").unwrap();
+        assert!(
+            index_identity_mismatch(&conn, &e).unwrap().is_some(),
+            "an unrecorded cap is unknown"
+        );
+        // ... and what harrier writes now matches.
+        let harrier_now = e.index_identity();
+        set_embed_meta(&conn, crate::embed_model::HARRIER, 1024, &harrier_now).unwrap();
         assert_eq!(
             index_identity_mismatch(&conn, &e).unwrap(),
             None,
@@ -2378,9 +2377,10 @@ mod tests {
         );
 
         e.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
+        e.max_chars = 8_000;
         assert_eq!(
             index_identity_mismatch(&conn, &e).unwrap(),
-            Some((crate::embed_model::HARRIER.into(), 1024, "document".into()))
+            Some((crate::embed_model::HARRIER.into(), 1024, harrier_now))
         );
         // Same name, same width, the wording recorded by another style.
         set_embed_meta(
@@ -2454,26 +2454,35 @@ mod tests {
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
         assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "its own");
 
-        // The same model at another passage cap: other text for every long
-        // episode, refused like another model (review of #32). The default
-        // cap adds nothing, so a store written before the cap was recorded
-        // reads as written at it.
+        // A store recorded before caps were (the wording alone): its cap
+        // is unknown, so it is refused at every cap, the default included,
+        // and only a rebuild is offered (the owner's ruling, review of #32).
+        let style = e.style().index_identity();
+        set_embed_meta(&conn, &e.model, e.dims, &style).unwrap();
+        let at_default = Embedder {
+            model: e.model.clone(),
+            dims: e.dims,
+            max_chars: crate::embed_model::DEFAULT_MAX_CHARS,
+            ..Embedder::default()
+        };
+        assert!(at_default.index_identity().ends_with("|cap=24000"));
+        let said = why_not_add_to(&conn, &at_default)
+            .unwrap()
+            .expect("an unrecorded cap is not the default");
+        assert!(
+            said.contains("before the passage cap was recorded"),
+            "{said}"
+        );
+        assert!(
+            stored_vectors_note(&conn, &at_default).is_some(),
+            "readers refuse it too"
+        );
         let mut capped = Embedder {
             model: e.model.clone(),
             dims: e.dims,
             max_chars: 8_000,
             ..Embedder::default()
         };
-        if e.max_chars != crate::embed_model::DEFAULT_MAX_CHARS {
-            // The store above was recorded at e's cap; record it at the default.
-            let e24 = Embedder {
-                model: e.model.clone(),
-                dims: e.dims,
-                max_chars: crate::embed_model::DEFAULT_MAX_CHARS,
-                ..Embedder::default()
-            };
-            set_embed_meta(&conn, &e24.model, e24.dims, &e24.index_identity()).unwrap();
-        }
         assert!(capped.index_identity().ends_with("|cap=8000"));
         let said = why_not_add_to(&conn, &capped)
             .unwrap()
@@ -2495,8 +2504,14 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("(only a rebuild records it), but"), "{note}");
+        // A store that names its cap is offered the cap back, which is sound.
+        set_embed_meta(&conn, &e.model, e.dims, &at_default.index_identity()).unwrap();
+        let said = why_not_add_to(&conn, &capped)
+            .unwrap()
+            .expect("a cap change");
+        assert!(said.contains("embed_max_chars back to 24000"), "{said}");
         capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
-        assert_eq!(capped.index_identity(), capped.style().index_identity());
+        assert_eq!(why_not_add_to(&conn, &capped).unwrap(), None, "its own cap");
     }
 
     // ── Shortening a refused input ─────────────────────────────────────────
@@ -2693,6 +2708,15 @@ mod tests {
         assert_ne!(k(8_000), k(DEFAULT_MAX_CHARS));
         assert_ne!(k(8_000), k(9_000));
         assert_eq!(k(DEFAULT_MAX_CHARS), k(DEFAULT_MAX_CHARS));
+        // A row written before the cap rode in the key misses at every cap.
+        let mut old = Sha256::new();
+        let wording =
+            crate::embed_model::style_for(EMBEDDINGGEMMA_2).task_identity(EmbedTask::Document);
+        for part in [EMBEDDINGGEMMA_2, wording.as_str(), "x"] {
+            old.update((part.len() as u64).to_le_bytes());
+            old.update(part.as_bytes());
+        }
+        assert_ne!(format!("{:x}", old.finalize()), k(DEFAULT_MAX_CHARS));
     }
 
     fn sized_embedder(base_url: String) -> Embedder {
