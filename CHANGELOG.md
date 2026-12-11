@@ -176,7 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (0.90) and the kNN linker's centered-cosine floor (0.15), harrier's values
   in brackets — each overridable as `[llm] embed_{dup,flag,restatement,
   global_group,knn}_threshold` or `MECHA_GRAPH_EMBED_*_THRESHOLD`. The two
-  new models ship with all five unset, as does an unknown name (which keeps
+  new models carry their own five, rate-matched to harrier's on the
+  owner's graph (dup 0.975 / 0.976, flag 0.875 / 0.858, restatement and
+  group 0.921, kNN 0.146 / 0.123, EmbeddingGemma 2 / WeMM). An unknown
+  name has all five unset (which keeps
   harrier's wording and warns once): **never filled in from harrier's
   scale**. An unset one skips what reads it — precheck's lanes (and
   auto-accept when the dup or flag line is missing), with

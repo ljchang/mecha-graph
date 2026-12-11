@@ -215,6 +215,28 @@ const UNMEASURED: CosineThresholds = CosineThresholds {
     knn: None,
 };
 
+/// EmbeddingGemma 2's and WeMM-Omni-5B's, rate-matched to harrier's on the
+/// owner's graph (2026-12-11): each line passes the share harrier's passes.
+/// The statement lines by the share of 4,000 candidate statements whose
+/// nearest other clears the line (Document wording, as precheck embeds
+/// them); kNN by the share of same-type centroid pairs, over 362 nodes built
+/// from 22,649 episodes. Harrier passes 1.4%, 8.8% and 27.7% of statements
+/// at dup, restatement and flag, and 25.8% of kNN pairs.
+const EMBEDDINGGEMMA_2_THRESHOLDS: CosineThresholds = CosineThresholds {
+    dup: Some(0.975),
+    flag: Some(0.875),
+    restatement: Some(0.921),
+    global_group: Some(0.921),
+    knn: Some(0.146),
+};
+const WEMM_OMNI_5B_THRESHOLDS: CosineThresholds = CosineThresholds {
+    dup: Some(0.976),
+    flag: Some(0.858),
+    restatement: Some(0.921),
+    global_group: Some(0.921),
+    knn: Some(0.123),
+};
+
 pub const KNOWN_MODELS: &[KnownModel] = &[
     KnownModel {
         name: HARRIER,
@@ -227,15 +249,15 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         name: EMBEDDINGGEMMA_2,
         native_dims: 768,
         style: PromptStyle::EmbeddingGemma,
-        thresholds: UNMEASURED,
-        sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
+        thresholds: EMBEDDINGGEMMA_2_THRESHOLDS,
+        sweep_from_pct: 80,
     },
     KnownModel {
         name: WEMM_OMNI_5B,
         native_dims: 2560,
         style: PromptStyle::Wemm,
-        thresholds: UNMEASURED,
-        sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
+        thresholds: WEMM_OMNI_5B_THRESHOLDS,
+        sweep_from_pct: 80,
     },
 ];
 
@@ -409,14 +431,17 @@ mod tests {
         None
     }
 
-    /// The width cure is named only where it cures: harrier at 768 is
-    /// told about 1024, WeMM at 1024 is not told about 2560.
+    /// The width cure is named only where it cures: a measured model at
+    /// another width is told its own (harrier 1024, WeMM 2560); a name the
+    /// table does not know has no width to be told.
     #[test]
     fn the_width_cure_is_named_only_where_it_cures() {
         let h = unset_message(HARRIER, 768, Threshold::Dup, "x");
         assert!(h.contains("embed_dims = 1024"), "{h}");
         let w = unset_message(WEMM_OMNI_5B, 1024, Threshold::Dup, "x");
-        assert!(!w.contains("embed_dims ="), "{w}");
+        assert!(w.contains("embed_dims = 2560"), "{w}");
+        let u = unset_message("some-new-embedder", 1024, Threshold::Dup, "x");
+        assert!(!u.contains("embed_dims ="), "{u}");
     }
 
     #[test]
@@ -451,16 +476,10 @@ mod tests {
         assert!(t.unset().is_empty());
     }
 
-    /// The other two ship unmeasured, and nothing borrows harrier's scale
-    /// for them — nor for a name the table does not know.
+    /// A name the table does not know borrows no one's scale.
     #[test]
     fn unmeasured_and_unknown_models_have_no_thresholds() {
-        for model in [
-            EMBEDDINGGEMMA_2,
-            WEMM_OMNI_5B,
-            "embed",
-            "Harrier-OSS-v1-0.6B",
-        ] {
+        for model in ["embed", "Harrier-OSS-v1-0.6B"] {
             let t = resolve_thresholds(model, native(model), &LlmConfig::default(), no_env);
             assert_eq!(t, CosineThresholds::default(), "{model}");
             assert_eq!(t.unset(), Threshold::ALL.to_vec(), "{model}");
@@ -477,12 +496,33 @@ mod tests {
             50,
             "another width"
         );
-        for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B, "embed"] {
+        for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B] {
             assert_eq!(
                 calibration_sweep_from_pct(model, native(model)),
-                50,
+                80,
                 "{model}"
             );
+        }
+        assert_eq!(calibration_sweep_from_pct("embed", 768), 50, "unknown");
+    }
+
+    /// The other two carry their own measured lines at their own width —
+    /// never harrier's — every line set, and each ordered as the refusal
+    /// rule needs (flag and restatement under dup). At another width they
+    /// are unmeasured, like harrier.
+    #[test]
+    fn the_measured_models_carry_their_own_lines() {
+        for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B] {
+            let t = resolve_thresholds(model, native(model), &LlmConfig::default(), no_env);
+            assert!(t.unset().is_empty(), "{model}: {t:?}");
+            assert_ne!(t, HARRIER_THRESHOLDS, "{model}");
+            let dup = t.dup.unwrap();
+            assert!(
+                t.flag.unwrap() < dup && t.restatement.unwrap() < dup,
+                "{model}"
+            );
+            let off = resolve_thresholds(model, 1024, &LlmConfig::default(), no_env);
+            assert_eq!(off.unset().len(), Threshold::ALL.len(), "{model} at 1024");
         }
     }
 
@@ -560,7 +600,8 @@ mod tests {
             embed_flag_threshold: Some(0.70),
             ..LlmConfig::default()
         };
-        let t = resolve_thresholds(EMBEDDINGGEMMA_2, native(EMBEDDINGGEMMA_2), &cfg, |k| {
+        // A name with no table entry, so "unset stays unset" is visible.
+        let t = resolve_thresholds("embed", native("embed"), &cfg, |k| {
             (k == "MECHA_GRAPH_EMBED_FLAG_THRESHOLD").then(|| "0.72".to_string())
         });
         assert_eq!(t.dup, Some(0.91), "from the config file");

@@ -201,16 +201,20 @@ isolated.
   Qwen3-Embedding-0.6B. Each threshold comes from its env var, else its
   `[llm]` key, else the model's table entry:
 
-  | `[llm]` key / env var | what reads it | harrier |
-  |---|---|---|
-  | `embed_dup_threshold` / `MECHA_GRAPH_EMBED_DUP_THRESHOLD` | precheck semantic dedup + rejection memory, `dedupe-facts` default | 0.97 |
-  | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 |
-  | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 |
-  | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 |
-  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 |
+  | `[llm]` key / env var | what reads it | harrier | embeddinggemma-2 | wemm-embedding-omni-5b |
+  |---|---|---|---|---|
+  | `embed_dup_threshold` / `MECHA_GRAPH_EMBED_DUP_THRESHOLD` | precheck semantic dedup + rejection memory, `dedupe-facts` default | 0.97 | 0.975 | 0.976 |
+  | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 | 0.875 | 0.858 |
+  | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 | 0.921 | 0.921 |
+  | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 | 0.921 | 0.921 |
+  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 | 0.146 | 0.123 |
 
-  The harrier column is harrier's calibration at its native 1024 dims and
-  nothing else's: a known model at any other `embed_dims` (a truncated
+  The harrier column is harrier's own calibration. The other two were
+  rate-matched to it on the owner's graph (2026-12-11): each line passes the
+  same share of statements (by nearest neighbour, over 4,000 candidate
+  statements) or of kNN centroid pairs (362 nodes) that harrier's does.
+  Each column holds at its model's native width (1024, 768, 2560) and
+  nothing else: a known model at any other `embed_dims` (a truncated
   width is another scale) counts as unmeasured, as below, unless you set
   the keys yourself. `embed_dims` defaults to 768, so a config naming
   harrier needs `embed_dims = 1024` beside it to keep its thresholds.
