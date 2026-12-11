@@ -318,9 +318,11 @@ fi
 # Tiers switched off before the run began: the embedding model has no
 # calibrated threshold for them, or the stored vectors are another model's.
 # Not a failure to retry — a setting to measure and write — but just as
-# blind, so just as loud.
-if grep -q "SEMANTIC TIERS OFF" <<<"$PRECHECK_OUT"; then
-    STALE="${STALE:+$STALE; }precheck semantic tiers OFF ($(grep -c "SEMANTIC TIERS OFF" <<<"$PRECHECK_OUT") reason(s) in the log: uncalibrated embedding thresholds or a stale index)"
+# blind, so just as loud. Pinned to main.rs's `SEMANTIC TIERS OFF — <reason>`
+# summary line; the em dash keeps it apart from precheck.rs's mid-run
+# "… — SEMANTIC TIERS OFF for the rest of this run", which the grep above owns.
+if grep -q "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck semantic tiers OFF ($(grep -c "SEMANTIC TIERS OFF —" <<<"$PRECHECK_OUT") reason(s) in the log: uncalibrated embedding thresholds or a stale index)"
 fi
 case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;

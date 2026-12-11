@@ -382,20 +382,25 @@ fn parse_embedding(raw: rusqlite::types::ValueRef<'_>) -> Option<Vec<f32>> {
 }
 
 /// The kNN tier at the configured embedding model's threshold — skipped,
-/// with a warning naming the setting, when that model has none.
+/// with a warning naming the setting, when that model has none, and skipped
+/// when the stored episode vectors are another model's (the configured
+/// floor on another geometry is a line nobody drew).
 pub fn link_knn(conn: &Connection) -> Result<usize> {
-    let (model, th) = crate::embed_model::configured();
-    if th.knn.is_none() {
+    let e = crate::embed::Embedder::default();
+    if crate::embed::for_stored_vectors(conn, Some(&e)).is_none() {
+        return Ok(0);
+    }
+    if e.thresholds.knn.is_none() {
         eprintln!(
             "link: {}",
             crate::embed_model::unset_message(
-                &model,
+                &e.model,
                 crate::embed_model::Threshold::Knn,
                 "the kNN linker"
             )
         );
     }
-    link_knn_at(conn, th.knn)
+    link_knn_at(conn, e.thresholds.knn)
 }
 
 /// The kNN tier at an explicit floor. `None` stages nothing: a floor from

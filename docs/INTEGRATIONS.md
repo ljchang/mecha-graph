@@ -174,8 +174,11 @@ isolated.
   width or model are not convertible — and `embed_meta` records
   (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
   to tables holding another identity at the same width (`embed --rebuild`
-  re-embeds everything), and `precheck` and `dedupe-facts` refuse to compare
-  across one.
+  re-embeds everything); `precheck` turns its semantic tiers (and
+  auto-accept) off, `dedupe-facts` refuses, and vector search and the kNN
+  linker drop out (keyword search answers alone, with a warning) rather than
+  compare across one. `embed` records the identity before the first vector
+  lands, so an interrupted run resumes.
 - **The model name decides the prompt wording and the cosine thresholds**
   (`embed_model::KNOWN_MODELS`), matched exactly:
 

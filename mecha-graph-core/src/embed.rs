@@ -574,10 +574,11 @@ fn refusal_numbers(e: &Error) -> Option<(usize, usize)> {
     let number_before = |s: &str, marker: &str| -> Option<usize> {
         let end = s.find(marker)?;
         let head = s[..end].trim_end();
-        let start = head
-            .rfind(|c: char| !c.is_ascii_digit())
-            .map_or(0, |i| i + 1);
-        head[start..].parse().ok()
+        // The digits are ASCII, so trimming them off the end leaves a
+        // char boundary — never `rfind(..) + 1`, which can land inside a
+        // multi-byte char of a server's message.
+        let digits_from = head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        head[digits_from..].parse().ok()
     };
     let number_after = |s: &str, marker: &str| -> Option<usize> {
         let tail = s[s.find(marker)? + marker.len()..].trim_start();
@@ -1003,6 +1004,42 @@ pub fn index_identity_mismatch(
     Ok(get_embed_meta(conn)?.filter(|stored| *stored != current))
 }
 
+/// `embedder`, when the stored vectors are its own; `None` — with a warning,
+/// once per process per pair of identities — when they are another
+/// model's or another wording's. For the readers that rank or compare
+/// STORED vectors against the configured model's (retrieval's vector arm,
+/// the kNN linker): a query embedded by one model ranked against another's
+/// documents is noise that still returns results, so the arm is dropped
+/// and the keyword arm answers alone until `mecha-graph embed --rebuild`.
+pub fn for_stored_vectors<'a>(
+    conn: &Connection,
+    embedder: Option<&'a Embedder>,
+) -> Option<&'a Embedder> {
+    let e = embedder?;
+    match index_identity_mismatch(conn, e).ok().flatten() {
+        None => Some(e),
+        Some((m, d, i)) => {
+            let current = e.index_identity();
+            crate::embed_model::warn_once(
+                &format!(
+                    "stored:{m}|{d}|{i}|configured:{}|{}|{current}",
+                    e.model, e.dims
+                ),
+                || {
+                    format!(
+                        "mecha-graph: the stored vectors were written by '{m}' ({d} dims, \
+                         '{i}') but the configured embedder is '{}' ({} dims, '{current}') — \
+                         vector search and the kNN linker are off until `mecha-graph embed \
+                         --rebuild` re-embeds them",
+                        e.model, e.dims
+                    )
+                },
+            );
+            None
+        }
+    }
+}
+
 fn vec_to_json(v: &[f32]) -> String {
     // sqlite-vec accepts vectors as JSON text.
     serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
@@ -1111,6 +1148,35 @@ mod cache_tests {
             5
         )
         .is_err());
+    }
+
+    /// Stored vectors of another model are never ranked against this one's
+    /// query: the vector arm drops out and the keyword arm answers. Proven
+    /// with an embedder that cannot be reached — had the arm run, the
+    /// search would be an error (the test above).
+    #[test]
+    fn search_skips_the_vector_arm_over_another_models_vectors() {
+        let conn = crate::db::open_memory().unwrap();
+        let e = unreachable_embedder();
+        set_embed_meta(&conn, "some-older-embedder", e.dims, "document").unwrap();
+        assert!(crate::search::hybrid_facts(&conn, Some(&e), "anything", true, 5).is_ok());
+        assert!(crate::search::hybrid_episodes(
+            &conn,
+            Some(&e),
+            "anything",
+            None,
+            None,
+            None,
+            true,
+            5
+        )
+        .is_ok());
+        assert!(for_stored_vectors(&conn, Some(&e)).is_none());
+        set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
+        assert!(
+            for_stored_vectors(&conn, Some(&e)).is_some(),
+            "its own vectors"
+        );
     }
 
     fn store(conn: &Connection, e: &Embedder, id: i64, text: &str, v: &[f32]) {

@@ -1577,6 +1577,18 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     )));
                 }
             }
+            // Recorded now, before the first vector lands, not after the
+            // last: an embed interrupted part-way (Ctrl-C, a server
+            // restart) must leave the store naming the model whose vectors
+            // it holds, so the next `embed` resumes instead of refusing.
+            // Either the tables were just emptied, or they already hold this
+            // identity (the check above refused otherwise).
+            embed::set_embed_meta(
+                &conn,
+                &embedder.model,
+                embedder.dims,
+                &embedder.index_identity(),
+            )?;
             if rebuilt {
                 let unset = embedder.thresholds.unset();
                 eprintln!(

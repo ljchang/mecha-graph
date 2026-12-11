@@ -209,7 +209,9 @@ pub fn hybrid_episodes(
     // is, and probing again per arm doubled the wait on a server that never
     // came up (found on review). A server that dies mid-run is an error out
     // of `embed_query`, not a silently empty vector arm.
-    let vec = match embedder {
+    // Stored vectors of another identity are never ranked against this
+    // model's query: the arm drops out, said once on stderr.
+    let vec = match crate::embed::for_stored_vectors(conn, embedder) {
         Some(e) => {
             let qvec = e.embed_query(query)?;
             vec_ranked(conn, "vec_episode", "episode_id", &qvec, cand_slice, pool)?
@@ -259,7 +261,7 @@ pub fn hybrid_facts(
     // is, and probing again per arm doubled the wait on a server that never
     // came up (found on review). A server that dies mid-run is an error out
     // of `embed_query`, not a silently empty vector arm.
-    let vec = match embedder {
+    let vec = match crate::embed::for_stored_vectors(conn, embedder) {
         Some(e) => {
             let qvec = e.embed_query(query)?;
             vec_ranked(conn, "vec_fact", "fact_id", &qvec, None, pool)?

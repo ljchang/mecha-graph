@@ -241,12 +241,13 @@ pub fn style_for(name: &str) -> PromptStyle {
     }
 }
 
-fn warn_once(name: &str, msg: impl FnOnce() -> String) {
+/// Print `msg` the first time `key` is seen in this process.
+pub(crate) fn warn_once(key: &str, msg: impl FnOnce() -> String) {
     static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let first = WARNED
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .map(|mut s| s.insert(name.to_string()))
+        .map(|mut s| s.insert(key.to_string()))
         .unwrap_or(true);
     if first {
         eprintln!("{}", msg());
@@ -309,18 +310,6 @@ pub fn resolve_thresholds(
 
 fn valid(v: f64) -> bool {
     v.is_finite() && (-1.0..=1.0).contains(&v)
-}
-
-/// The configured model and its thresholds, for the stages that read stored
-/// vectors without holding an [`crate::embed::Embedder`] (the kNN linker).
-/// Same resolution as `Embedder::default()`.
-pub fn configured() -> (String, CosineThresholds) {
-    let cfg = crate::integrations::load_config()
-        .map(|c| c.llm)
-        .unwrap_or_default();
-    let model = configured_model(&cfg);
-    let th = resolve_thresholds(&model, &cfg, |k| std::env::var(k).ok());
-    (model, th)
 }
 
 /// The one message every skipped stage prints: which model, which

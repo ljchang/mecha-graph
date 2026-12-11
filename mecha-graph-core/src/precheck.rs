@@ -685,6 +685,14 @@ pub fn precheck_pending_with(
                 e.index_identity()
             ));
             embedder = None;
+            if auto_accept {
+                report.semantic_off.push(
+                    "auto-accept is off for this run: it accepts only what the semantic tiers \
+                     cleared, and none of them can run on another identity's vectors"
+                        .to_string(),
+                );
+                auto_accept = false;
+            }
         } else {
             use crate::embed_model::{unset_message, Threshold};
             dup_th = e.thresholds.dup;
@@ -2404,6 +2412,15 @@ mod tests {
             r.semantic_off
                 .iter()
                 .any(|l| l.contains("some-older-embedder") && l.contains("--rebuild")),
+            "{:?}",
+            r.semantic_off
+        );
+        // No tier looked, so nothing was cleared: auto-accept goes too
+        // (found on review — it stayed on in exactly this, the worst case).
+        assert!(
+            r.semantic_off
+                .iter()
+                .any(|l| l.contains("auto-accept is off")),
             "{:?}",
             r.semantic_off
         );

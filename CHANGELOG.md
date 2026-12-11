@@ -188,8 +188,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now records the prompt style's document wording (harrier's stays
   `document`), and `mecha-graph embed` refuses to add vectors to tables of
   another identity at the same width — `embed --rebuild` drops and re-embeds
-  — while precheck turns its semantic tiers off and `dedupe-facts` refuses
-  rather than compare two models' vectors.
+  — while precheck turns its semantic tiers and auto-accept off,
+  `dedupe-facts` refuses, and vector search and the kNN linker drop out
+  (keyword search answers alone, with a warning) rather than compare two
+  models' vectors. `embed` records the identity before its first vector, so
+  an interrupted re-embed resumes rather than refusing itself.
 - **A passage the embedding server refuses as too long is cut and retried,
   not fatal.** A bidirectional model needs each input whole in one physical
   batch, and llama-server answers HTTP 500 `input (N tokens) is too large
