@@ -285,8 +285,10 @@ impl Embedder {
     /// What `embed_meta` records for vectors this embedder writes to the
     /// searchable tables — see [`PromptStyle::index_identity`].
     ///
-    /// The passage cap is part of it when it is not the 24,000 every store
-    /// was written at before a model could carry its own: another cap is
+    /// The passage cap is part of it when it is not the default 24,000 (a
+    /// store recorded before caps were recorded names none, and reads as
+    /// written at the default; one written with `embed_max_chars` set then is
+    /// refused, with the cap named as the reason). Another cap is
     /// other text for every long episode, so a cap change is refused like a
     /// model change rather than mixed into the store (review of #32).
     pub fn index_identity(&self) -> String {
@@ -1111,7 +1113,38 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             if (m.as_str(), d, i.as_str())
                 != (e.model.as_str(), e.dims, e.index_identity().as_str()) =>
         {
-            Some(format!("were written by '{m}' ({d} dims, '{i}')"))
+            // The same model, width and wording, and only the cap differs:
+            // say so, because "another model" would send the owner looking
+            // for a switch that never happened. A store recorded with no cap
+            // was written before caps were recorded, at 24,000 unless
+            // `embed_max_chars` was set then (review of #32).
+            let style = e.style().index_identity();
+            let cap_of = |id: &str| {
+                id.strip_prefix(style.as_str())
+                    .map(|rest| rest.strip_prefix("|cap=").unwrap_or(rest).to_string())
+            };
+            match (cap_of(&i), cap_of(&e.index_identity())) {
+                (Some(was), Some(now)) if (m.as_str(), d) == (e.model.as_str(), e.dims) => {
+                    let was = if was.is_empty() {
+                        "a passage cap of 24,000 characters (the default; a store written \
+                         before caps were recorded names none, so one written with \
+                         `embed_max_chars` set reads as this)"
+                            .to_string()
+                    } else {
+                        format!("a passage cap of {was} characters")
+                    };
+                    let now = if now.is_empty() {
+                        "24000".to_string()
+                    } else {
+                        now
+                    };
+                    Some(format!(
+                        "were written by '{m}' at {was}, and the cap in force is {now}; set \
+                         [llm] embed_max_chars back to the cap they were written at, or"
+                    ))
+                }
+                _ => Some(format!("were written by '{m}' ({d} dims, '{i}')")),
+            }
         }
         Some(_) => None,
         None if has_stored_vectors(conn)? => Some(
@@ -1299,7 +1332,9 @@ pub fn outstanding_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
 }
 
 /// [`outstanding_cuts`], each with whether it was clipped at the passage
-/// cap (`true`) rather than refused by the server.
+/// cap (`true`) rather than refused by the server. One query per record;
+/// the cap clips are a share of the corpus under a short cap, so a caller
+/// that wants only their number reads [`capped_count`].
 pub fn outstanding_cut_records(conn: &Connection) -> Result<Vec<(String, i64, bool)>> {
     let refs: Vec<(String, Option<String>)> = conn
         .prepare("SELECT ref, payload FROM event_log WHERE kind = ?1 ORDER BY id")?
@@ -1310,25 +1345,61 @@ pub fn outstanding_cut_records(conn: &Connection) -> Result<Vec<(String, i64, bo
         let by_cap = payload
             .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
             .is_some_and(|p| p["by"] == "cap");
-        let Some((table, id)) = r.split_once(':') else {
-            continue;
-        };
-        let col = match table {
-            "vec_episode" => "episode_id",
-            "vec_fact" => "fact_id",
-            "vec_rejected" => "candidate_id",
-            _ => continue,
-        };
-        let Ok(id) = id.parse::<i64>() else {
-            continue;
-        };
-        let present: bool = conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
-            params![id],
-            |r| r.get(0),
-        )?;
-        if present {
-            out.push((table.to_string(), id, by_cap));
+        if let Some((table, id)) = live_vector_ref(conn, &r)? {
+            out.push((table, id, by_cap));
+        }
+    }
+    Ok(out)
+}
+
+/// A cut record's `<vec table>:<row id>`, if that vector is still stored.
+fn live_vector_ref(conn: &Connection, r: &str) -> Result<Option<(String, i64)>> {
+    let Some((table, id)) = r.split_once(':') else {
+        return Ok(None);
+    };
+    let col = match table {
+        "vec_episode" => "episode_id",
+        "vec_fact" => "fact_id",
+        "vec_rejected" => "candidate_id",
+        _ => return Ok(None),
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return Ok(None);
+    };
+    let present: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(present.then(|| (table.to_string(), id)))
+}
+
+/// How many cap-clip records are open, in one query. A record whose vector
+/// is gone is cleared with the vector (`store_vector`, a rebuild, `redact`'s
+/// purge), so the count matches [`outstanding_cut_records`]'s within a run.
+pub fn capped_count(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM event_log WHERE kind = ?1 AND json_extract(payload, '$.by') = 'cap'",
+        params![EMBED_CUT_EVENT],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+/// [`outstanding_cut_records`] of server cuts only: the rows the `EMBED CUT`
+/// ALERT names, without a lookup per cap clip.
+pub fn outstanding_server_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let refs: Vec<String> = conn
+        .prepare(
+            "SELECT ref FROM event_log WHERE kind = ?1 \
+             AND COALESCE(json_extract(payload, '$.by'), '') != 'cap' ORDER BY id",
+        )?
+        .query_map(params![EMBED_CUT_EVENT], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = vec![];
+    for r in refs {
+        if let Some((table, id)) = live_vector_ref(conn, &r)? {
+            out.push((table, id));
         }
     }
     Ok(out)
@@ -2382,10 +2453,12 @@ mod tests {
             set_embed_meta(&conn, &e24.model, e24.dims, &e24.index_identity()).unwrap();
         }
         assert!(capped.index_identity().ends_with("|cap=8000"));
-        assert!(
-            why_not_add_to(&conn, &capped).unwrap().is_some(),
-            "a cap change"
-        );
+        let said = why_not_add_to(&conn, &capped)
+            .unwrap()
+            .expect("a cap change");
+        // Named as a cap change, not as another model's vectors.
+        assert!(said.contains("passage cap of 24,000"), "{said}");
+        assert!(said.contains("the cap in force is 8000"), "{said}");
         capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
         assert_eq!(capped.index_identity(), capped.style().index_identity());
     }
@@ -2507,6 +2580,66 @@ mod tests {
         assert_eq!(cut.len(), 2, "{cut:?}");
         assert!(cut.iter().all(|c| !c.by_cap), "{cut:?}");
         assert_eq!(cut[1].of, 70);
+    }
+
+    /// A cap clip is recorded with its vector and counted apart from the
+    /// server's cuts: one query for the count, and the ALERT's list names
+    /// only what raising the server's batch would repair (review of #32).
+    #[test]
+    fn cap_clips_are_counted_apart_from_server_cuts() {
+        let conn = crate::db::open_memory().unwrap();
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = Embedder {
+            max_chars: 200,
+            ..sized_embedder(url)
+        };
+        rebuild_vec_tables(&conn, e.dims).unwrap();
+        let mut ids = vec![];
+        for (sid, body) in [
+            ("c-1", "a".repeat(80)),
+            ("c-2", "b".repeat(150)),
+            ("c-3", "c".repeat(300)),
+        ] {
+            let ep = crate::episode::Episode {
+                id: 0,
+                uid: String::new(),
+                source: "note".into(),
+                source_id: sid.into(),
+                source_ref: None,
+                body,
+                occurred_at: "2026-08-01 12:00:00".into(),
+                occurred_end: None,
+                ingested_at: String::new(),
+                lat: None,
+                lon: None,
+                location: None,
+                sensitivity: "personal".into(),
+                scope_id: None,
+                meta: None,
+                raw: None,
+            };
+            ids.push(crate::episode::upsert_episode(&conn, &ep).unwrap().0);
+        }
+        // 150 is refused by the server (batch 100); 300 is clipped at the
+        // cap to 200 first, then refused too, so it is the server's cut.
+        let out = embed_pending_episodes(&conn, &e, 10, 8).unwrap();
+        assert_eq!(out.cut, vec![ids[1], ids[2]], "server cuts only");
+        assert_eq!(capped_count(&conn).unwrap(), 0);
+        // A server that takes anything: the 300 is a cap clip alone.
+        let (url, _) = size_limited_server(100_000, 1_000_000, true);
+        let wide = Embedder {
+            max_chars: 200,
+            ..sized_embedder(url)
+        };
+        conn.execute("DELETE FROM vec_episode", []).unwrap();
+        let out = embed_pending_episodes(&conn, &wide, 10, 8).unwrap();
+        assert!(out.cut.is_empty(), "{out:?}");
+        assert_eq!(capped_count(&conn).unwrap(), 1);
+        assert!(outstanding_server_cuts(&conn).unwrap().is_empty());
+        assert_eq!(
+            outstanding_cut_records(&conn).unwrap(),
+            vec![("vec_episode".to_string(), ids[2], true)]
+        );
     }
 
     /// The candidate cache misses on a cap change and stays warm at the

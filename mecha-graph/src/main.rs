@@ -1646,10 +1646,9 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // so the nightly ALERT repeats until the vector is repaired and
             // the record outlives log rotation. Pinned for the ALERT
             // (`EMBED CUT — <n> `).
-            let records = embed::outstanding_cut_records(&conn)?;
             // Clipped at the passage cap: the setting working as set, so a
             // count beside the run, not the ALERT (review of #32).
-            let capped = records.iter().filter(|(.., by_cap)| *by_cap).count();
+            let capped = embed::capped_count(&conn)?;
             if capped > 0 {
                 println!(
                     "embed: {capped} stored vector(s) are of a passage's first {} characters \
@@ -1658,11 +1657,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     embedder.max_chars
                 );
             }
-            let open: Vec<(String, i64)> = records
-                .into_iter()
-                .filter(|(.., by_cap)| !by_cap)
-                .map(|(t, id, _)| (t, id))
-                .collect();
+            let open = embed::outstanding_server_cuts(&conn)?;
             if !open.is_empty() {
                 let new = ep.cut.len() + f.cut.len() + r.cut.len();
                 let list = |table: &str, what: &str| {
@@ -3936,15 +3931,24 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // with the grep.
                 println!("SEMANTIC TIERS OFF — {line}");
             }
-            if r.cut_statements > 0 {
+            let refused = r.cut_statements - r.capped_statements;
+            if refused > 0 {
                 // Its own marker: the nightlies ALERT on it, since these
                 // statements skip every semantic lane and come back each
                 // night until the server takes them whole.
                 println!(
-                    "CUT STATEMENTS — {} too long for the embedding server whole: compared on \
-                     no vector and held for review, never auto-accepted or minted (raise its \
-                     -ub / -c)",
-                    r.cut_statements
+                    "CUT STATEMENTS — {refused} too long for the embedding server whole: \
+                     compared on no vector and held for review, never auto-accepted or minted \
+                     (raise its -ub / -c)"
+                );
+            }
+            if r.capped_statements > 0 {
+                // Past the passage cap: the setting, not a refusal, so no
+                // ALERT marker (review of #32).
+                println!(
+                    "precheck: {} statement(s) longer than the passage cap ([llm] \
+                     embed_max_chars): compared on no vector and held for review",
+                    r.capped_statements
                 );
             }
             if r.semantic_skipped {

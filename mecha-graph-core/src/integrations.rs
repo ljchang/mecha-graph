@@ -97,9 +97,10 @@ pub struct LlmConfig {
     pub embed_dims: Option<usize>,
     /// Per-input character cap. Unset, the model's own: the cap its lines
     /// were measured at (`KnownModel::max_chars`, 8,000 for
-    /// `embeddinggemma-2`, else 24,000). **Any other value switches all five
-    /// of a known model's lines off** (another cap is other vectors), and
-    /// a store written at one cap is refused at another until re-embedded.
+    /// `embeddinggemma-2`, else 24,000). **Any other value switches a known
+    /// model's kNN line off** (another cap is other episode vectors; the
+    /// statement lines compare sentences no cap reaches), and a store
+    /// written at one cap is refused at another until re-embedded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_max_chars: Option<usize>,
 

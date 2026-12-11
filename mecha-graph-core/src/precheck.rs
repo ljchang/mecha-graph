@@ -288,6 +288,10 @@ pub struct PrecheckReport {
     /// a lane that saw a fragment has not cleared the statement (found on
     /// review). Left in the queue for a person.
     pub cut_statements: usize,
+    /// Of those, the ones clipped at the passage cap rather than refused by
+    /// the server: held the same way, reported apart, because raising the
+    /// server's batch does not reach them (review of #32).
+    pub capped_statements: usize,
     /// Triage lane: restatements folded into an existing fact.
     pub restatement_folded: usize,
     /// Triage lane: claims about a subject nothing else knows.
@@ -957,6 +961,7 @@ pub fn precheck_pending_with(
     const EMBED_CHUNK: usize = 256;
     // Candidates whose statement was cut to fit: no vector, no auto-accept.
     let mut cut_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut capped_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let cand_vecs: Vec<Option<Vec<f32>>> = match embedder {
         Some(e) if !fact_vecs.is_empty() || auto_accept_asked => {
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(statements.len());
@@ -969,8 +974,11 @@ pub fn precheck_pending_with(
                     Ok((vs, cut)) => {
                         let base = out.len();
                         for (i, v) in vs.into_iter().enumerate() {
-                            if cut.iter().any(|c| c.index == i) {
+                            if let Some(c) = cut.iter().find(|c| c.index == i) {
                                 cut_cands.insert(base + i);
+                                if c.by_cap {
+                                    capped_cands.insert(base + i);
+                                }
                                 out.push(None);
                             } else {
                                 out.push(Some(v));
@@ -994,6 +1002,7 @@ pub fn precheck_pending_with(
         _ => vec![None; candidates.len()],
     };
     report.cut_statements = cut_cands.len();
+    report.capped_statements = capped_cands.len();
 
     // Triage: how many claims have named each subject.
     // Keyed in Rust, with the SAME key the lookup uses: SQLite's `lower`

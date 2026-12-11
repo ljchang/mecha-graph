@@ -195,15 +195,20 @@ pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
 /// unmeasured, so the instrument that re-opens its stages can see a
 /// compressed scale.
 pub fn calibration_sweep_from_pct(name: &str, dims: usize, max_chars: usize) -> u32 {
-    measured(name, dims, max_chars).map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
+    // The sweep calibrates the statement lines, which no passage cap moves
+    // (`resolve_thresholds`): the width alone decides it.
+    let _ = max_chars;
+    known_model(name)
+        .filter(|m| m.native_dims == dims)
+        .map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
 }
 
-/// The table entry for `name` if its lines hold here: at the width and the
-/// passage cap they were measured at. Either one changed is another set of
-/// vectors (a truncated width another scale; a longer cap other text for
-/// every long episode, and through the kNN centring every centred cosine),
-/// so the model counts as unmeasured and its stages go off loudly rather
-/// than run on lines matched for something else (review of #32).
+/// The table entry for `name` if all its lines hold here: at the width and
+/// the passage cap they were measured at. Another width is another scale
+/// for every line. Another cap reaches only the kNN line: it is other text
+/// for every long episode, and through the centring every centred cosine;
+/// the statement lines compare sentences no cap touches, so
+/// [`resolve_thresholds`] keeps them (review of #32).
 pub fn measured(name: &str, dims: usize, max_chars: usize) -> Option<&'static KnownModel> {
     known_model(name).filter(|m| m.native_dims == dims && m.max_chars == max_chars)
 }
@@ -401,9 +406,15 @@ pub fn resolve_thresholds(
     env: impl Fn(&str) -> Option<String>,
 ) -> CosineThresholds {
     let cap = resolve_max_chars(model, cfg, &env);
-    let mut out = measured(model, dims, cap)
+    let mut out = known_model(model)
+        .filter(|m| m.native_dims == dims)
         .map(|m| m.thresholds)
         .unwrap_or(UNMEASURED);
+    // The one line a passage cap moves: episodes are long, statements are
+    // not (see [`measured`]).
+    if measured(model, dims, cap).is_none() {
+        out.knn = None;
+    }
     for t in Threshold::ALL {
         let from_env = env(t.env_var()).and_then(|raw| match raw.trim().parse::<f64>() {
             Ok(v) if valid(v) => Some(v),
@@ -492,7 +503,7 @@ pub fn unset_message(
                     m.native_dims, m.native_dims
                 ));
             }
-            if m.max_chars != max_chars {
+            if m.max_chars != max_chars && t == Threshold::Knn {
                 off.push(format!(
                     "a {max_chars}-character passage cap (measured at {}: unset [llm] \
                      embed_max_chars and MECHA_GRAPH_EMBED_MAX_CHARS, or set them to {})",
@@ -665,12 +676,18 @@ mod tests {
             embed_max_chars: Some(24_000),
             ..LlmConfig::default()
         };
+        // Only the kNN line reads episode vectors; the statement lines
+        // compare sentences no cap touches, and stay (review of #32).
         let t = resolve_thresholds(EMBEDDINGGEMMA_2, 768, &cfg, no_env);
-        assert_eq!(t, UNMEASURED);
+        assert_eq!(t.knn, None);
+        assert_eq!(t.dup, EMBEDDINGGEMMA_2_THRESHOLDS.dup);
+        assert_eq!(t.global_group, EMBEDDINGGEMMA_2_THRESHOLDS.global_group);
         assert_eq!(
             calibration_sweep_from_pct(EMBEDDINGGEMMA_2, 768, 24_000),
-            UNMEASURED_SWEEP_FROM_PCT
+            80
         );
+        let flag = unset_message(EMBEDDINGGEMMA_2, 768, 24_000, Threshold::Flag, "x");
+        assert!(!flag.contains("passage cap"), "{flag}");
         let env = |k: &str| (k == "MECHA_GRAPH_EMBED_MAX_CHARS").then(|| "8000".to_string());
         assert_eq!(
             resolve_max_chars(EMBEDDINGGEMMA_2, &cfg, env),

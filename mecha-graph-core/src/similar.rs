@@ -433,10 +433,16 @@ pub fn similar_to(
     // fragment: a cut seed refuses the cascade, and a cut member is left
     // out of it, for a person to judge alone (found on review).
     let was_cut = |i: usize| cut.iter().any(|c| c.index == i);
-    if was_cut(seed_idx) {
+    if let Some(c) = cut.iter().find(|c| c.index == seed_idx) {
+        let why = if c.by_cap {
+            "longer than the passage cap ([llm] embed_max_chars). A longer cap takes the \
+             model's kNN line off the table until it is measured there, so judge this one \
+             alone"
+        } else {
+            "too long for the embedding server whole (raise the server's -ub / -c)"
+        };
         return Err(Error::Embed(format!(
-            "candidate {seed_id}'s statement is too long for the embedding server whole — \
-             no --like cascade on a fragment's vector (raise the server's -ub / -c)"
+            "candidate {seed_id}'s statement is {why} — no --like cascade on a fragment's vector"
         )));
     }
     let seed_vec = &vecs[seed_idx];

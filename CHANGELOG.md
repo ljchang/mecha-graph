@@ -208,12 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measured at; a known model at another `embed_dims` counts as
   unmeasured. The same holds for the passage cap: `embed_max_chars` now
   defaults per model (8,000 for `embeddinggemma-2`, 24,000 otherwise), a
-  known model at another cap counts as unmeasured, and a cap other than
+  known model at another cap loses its kNN line (the statement lines
+  compare sentences no cap reaches), and a cap other than
   24,000 is recorded in the store's identity, so a cap change is refused
   like a model change until `embed --rebuild` (and misses the candidate
   vector cache). A passage clipped at the cap is recorded as a cut, like
-  one the server refused, and counted on each `embed` run apart from the
-  `EMBED CUT —` ALERT. A non-numeric or zero cap is ignored with a
+  one the server refused, and counted on each `embed` and `precheck` run
+  apart from the `EMBED CUT —` and `CUT STATEMENTS —` ALERTs. A non-numeric or zero cap is ignored with a
   warning. `mecha-graph eval` refuses to score when the router dropped
   the vector arm, rather than report keyword-only recall as the
   retriever's. A kNN tier that is off reports `knn: OFF` and
