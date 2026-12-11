@@ -844,9 +844,14 @@ fn candidate_key(model: &str, task: EmbedTask, text: &str) -> String {
 /// Embed candidate statements, reusing vectors already stored for them.
 ///
 /// The review queue's grouping calls this instead of [`Embedder::embed`].
-/// One vector per input, in input order, exactly as `embed` returns — the
-/// caller cannot tell a hit from a miss, which is the point: the clustering
-/// downstream is unchanged and its output is identical either way.
+/// One slot per input, in input order — the caller cannot tell a hit from a
+/// miss, which is the point: the clustering downstream is unchanged and its
+/// output is identical either way.
+///
+/// **A statement the server would take only shortened gets `None`**, not
+/// its fragment's vector: the grouping is a bulk-verdict surface, and a
+/// statement grouped on its first few hundred words has a verdict cascade
+/// onto it that nobody compared it for (found on review). It stands alone.
 ///
 /// A pending statement's text is fixed while it waits, so its vector is too,
 /// and the queue turns over slowly — one sweep's new candidates against
@@ -865,7 +870,7 @@ pub fn embed_candidates(
     ids: &[i64],
     texts: &[String],
     task: EmbedTask,
-) -> Result<Vec<Vec<f32>>> {
+) -> Result<Vec<Option<Vec<f32>>>> {
     if ids.len() != texts.len() {
         // The caller zipped two lists that disagree. Position is the only
         // thing tying a vector to its candidate, so this cannot be guessed at.
@@ -909,13 +914,14 @@ pub fn embed_candidates(
         // `embed` already bisects a batch that overflows the server's context,
         // so the misses go through it whole rather than being re-chunked here.
         let (fresh, cut) = embedder.embed_noting_cuts(&batch, task)?;
+        let mut cut_slots: Vec<usize> = Vec::new();
         for (i, (slot, vec)) in misses.iter().zip(fresh).enumerate() {
             // A vector of a shortened statement serves this call, but is
             // not cached: the key does not change when the server's `-ub`
             // is raised, so a cached cut would be the one every later
             // grouping used, with nothing recording it (found on review).
             if cut.iter().any(|c| c.index == i) {
-                cached[*slot] = Some(vec);
+                cut_slots.push(*slot);
                 continue;
             }
             let _ = conn.execute(
@@ -931,12 +937,12 @@ pub fn embed_candidates(
             );
             cached[*slot] = Some(vec);
         }
+        // Every other slot is filled: a miss was either embedded or the `?`
+        // above returned. A cut one is left `None` — no vector, not a
+        // fragment's.
+        debug_assert!(cut_slots.iter().all(|s| cached[*s].is_none()));
     }
-
-    // Every slot is filled: a miss was either embedded or the `?` above
-    // returned. `unwrap_or_default` is unreachable, and an empty vector would
-    // be dropped by the clustering's own width check rather than scored.
-    Ok(cached.into_iter().map(Option::unwrap_or_default).collect())
+    Ok(cached)
 }
 
 /// Drop cached vectors for candidates that have left the queue.
@@ -1425,6 +1431,48 @@ mod cache_tests {
         assert!(pack.vector_search_off.is_none());
     }
 
+    /// A tag-only query has no text, so its recall goes straight to the
+    /// anchored listing with no vector arm — and carries no note about an
+    /// arm it never had (`eval` refuses a pack that does).
+    #[test]
+    fn a_tag_only_query_carries_no_vector_note() {
+        let conn = crate::db::open_memory().unwrap();
+        let e = unreachable_embedder();
+        set_embed_meta(&conn, "some-older-embedder", e.dims, "document").unwrap();
+        let ep = crate::episode::Episode {
+            id: 0,
+            uid: String::new(),
+            source: "note".into(),
+            source_id: "tag-only-1".into(),
+            source_ref: None,
+            body: "A note about the shared kiln.".into(),
+            occurred_at: "2026-08-01 12:00:00".into(),
+            occurred_end: None,
+            ingested_at: String::new(),
+            lat: None,
+            lon: None,
+            location: None,
+            sensitivity: "personal".into(),
+            scope_id: None,
+            meta: None,
+            raw: None,
+        };
+        let id = crate::episode::upsert_episode(&conn, &ep).unwrap().0;
+        crate::episode::annotate_episode(&conn, id, "tag", "pottery").unwrap();
+
+        let pack = crate::router::query(&conn, Some(&e), "#pottery", 5, 2000, true, None).unwrap();
+        assert!(
+            pack.vector_search_off.is_none(),
+            "{:?}",
+            pack.vector_search_off
+        );
+        // With text beside the tag the vector arm would have ranked, so the
+        // note is there.
+        let pack =
+            crate::router::query(&conn, Some(&e), "#pottery kiln", 5, 2000, true, None).unwrap();
+        assert!(pack.vector_search_off.is_some());
+    }
+
     fn store(conn: &Connection, e: &Embedder, id: i64, text: &str, v: &[f32]) {
         conn.execute(
             "INSERT OR REPLACE INTO candidate_embedding
@@ -1467,7 +1515,10 @@ mod cache_tests {
         .expect("a fully cached batch must not reach the embedding server");
         assert_eq!(
             got,
-            vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
+            vec![
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                Some(vec![0.0, 1.0, 0.0, 0.0])
+            ]
         );
     }
 
@@ -2454,8 +2505,9 @@ mod tests {
         assert!(outstanding_cuts(&conn).unwrap().is_empty());
     }
 
-    /// A candidate vector of a shortened statement serves the call but is
-    /// not cached, so raising the server's batch size later gets a whole one.
+    /// A shortened statement gets no vector — not its fragment's — and
+    /// nothing is cached for it, so raising the server's batch size later
+    /// gets a whole one.
     #[test]
     fn a_cut_candidate_vector_is_not_cached() {
         let conn = crate::db::open_memory().unwrap();
@@ -2465,6 +2517,8 @@ mod tests {
         let texts = vec!["a".repeat(80), "b".repeat(300)];
         let v = embed_candidates(&conn, &e, &ids, &texts, EmbedTask::Document).unwrap();
         assert_eq!(v.len(), 2);
+        assert!(v[0].is_some(), "the whole one has its vector");
+        assert!(v[1].is_none(), "the cut one has none, not a fragment's");
         let cached: i64 = conn
             .query_row("SELECT COUNT(*) FROM candidate_embedding", [], |r| r.get(0))
             .unwrap();

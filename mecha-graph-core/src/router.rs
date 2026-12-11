@@ -770,7 +770,12 @@ pub fn query_lens(
         },
         None => None,
     };
+    // Set where a recall runs, and only if it has text to rank: a tag- or
+    // time-only recall goes straight to the anchored listing with no vector
+    // arm, so a note about that arm would be about nothing (found on review;
+    // `eval` refuses a pack that carries one).
     let mut recalled = false;
+    let has_text = !text_query.trim().is_empty();
 
     // Blocked on a "which June?" — return the disambiguation immediately
     // (§11.2: resolve at the point of use).
@@ -832,7 +837,7 @@ pub fn query_lens(
             }
             // Fall through to a small recall supplement if nothing matched.
             if pack.items.is_empty() {
-                recalled = true;
+                recalled = has_text;
                 recall_into(
                     conn,
                     embedder,
@@ -854,7 +859,7 @@ pub fn query_lens(
         }
         _ => {
             // Recall, plus Lookup/Aggregate under evidence_only.
-            recalled = true;
+            recalled = has_text;
             recall_into(
                 conn,
                 embedder,

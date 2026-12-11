@@ -141,11 +141,28 @@ fn seed_class(conn: &Connection, seed_id: i64) -> Result<(String, String, bool)>
 /// be tested without an embedding server. Each vector joins the FIRST
 /// earlier leader within `threshold`, else becomes a leader itself.
 pub fn cluster(vecs: &[Vec<f32>], threshold: f64) -> Vec<(usize, Vec<(usize, f64)>)> {
+    cluster_where(vecs.len(), |i| Some(vecs[i].as_slice()), threshold)
+}
+
+/// [`cluster`] over slots some of which have no vector — a statement the
+/// embedding server would take only shortened. Such a slot stands alone: it
+/// leads no group anyone joins and joins none, because a fragment's
+/// similarity is not the statement's.
+fn cluster_where<'a>(
+    n: usize,
+    vec: impl Fn(usize) -> Option<&'a [f32]>,
+    threshold: f64,
+) -> Vec<(usize, Vec<(usize, f64)>)> {
     let mut groups: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
-    for (i, v) in vecs.iter().enumerate() {
+    for i in 0..n {
+        let Some(v) = vec(i) else {
+            groups.push((i, Vec::new()));
+            continue;
+        };
         let mut placed = false;
         for (leader, members) in groups.iter_mut() {
-            let sim = cosine(&vecs[*leader], v);
+            let Some(lv) = vec(*leader) else { continue };
+            let sim = cosine(lv, v);
             if sim >= threshold {
                 members.push((i, sim));
                 placed = true;
@@ -185,7 +202,7 @@ pub fn groups_for_class(
     let ids: Vec<i64> = pending.iter().map(|(id, _)| *id).collect();
     let texts: Vec<String> = pending.iter().map(|(_, s)| s.clone()).collect();
     let vecs = crate::embed::embed_candidates(conn, embedder, &ids, &texts, EmbedTask::Document)?;
-    let mut out: Vec<SimilarGroup> = cluster(&vecs, threshold)
+    let mut out: Vec<SimilarGroup> = cluster_where(vecs.len(), |i| vecs[i].as_deref(), threshold)
         .into_iter()
         .map(|(leader, members)| SimilarGroup {
             leader_id: pending[leader].0,
@@ -273,10 +290,10 @@ fn all_pending(conn: &Connection, proposer: Option<&str>) -> Result<Vec<(i64, St
 /// queue reads as having covered it.
 fn assemble_global_groups(
     rows: &[(i64, String, String)],
-    vecs: &[Vec<f32>],
+    vecs: &[Option<Vec<f32>>],
     threshold: f64,
 ) -> Vec<GlobalGroup> {
-    let mut out: Vec<GlobalGroup> = cluster(vecs, threshold)
+    let mut out: Vec<GlobalGroup> = cluster_where(vecs.len(), |i| vecs[i].as_deref(), threshold)
         .into_iter()
         .filter(|(_, members)| !members.is_empty())
         .map(|(leader, members)| {
@@ -709,6 +726,22 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_with_no_vector_stands_alone() {
+        // First and in the middle: it leads nothing and joins nothing, while
+        // the two whole statements around it still group.
+        let a = vec![1.0, 0.0];
+        let b = vec![0.99, 0.14];
+        let vecs = [None, Some(a), None, Some(b)];
+        let groups = cluster_where(vecs.len(), |i| vecs[i].as_deref(), 0.9);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0], (0, vec![]), "a cut leader takes no members");
+        assert_eq!(groups[1].0, 1);
+        assert_eq!(groups[1].1.len(), 1, "the whole pair still groups");
+        assert_eq!(groups[1].1[0].0, 3);
+        assert_eq!(groups[2], (2, vec![]), "a cut member joins nothing");
+    }
+
+    #[test]
     fn clustering_is_deterministic_and_greedy() {
         let a = vec![1.0, 0.0];
         let b = vec![0.99, 0.14]; // ~0.99 to a
@@ -935,7 +968,11 @@ mod tests {
                 "llm . uses".to_string(),
             ),
         ];
-        let vecs = vec![vec![1.0, 0.0], vec![0.98, 0.19], vec![0.0, 1.0]];
+        let vecs = vec![
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.98, 0.19]),
+            Some(vec![0.0, 1.0]),
+        ];
         let groups = assemble_global_groups(&rows, &vecs, 0.9);
         assert_eq!(
             groups.len(),
@@ -946,7 +983,10 @@ mod tests {
         assert_eq!(g.leader_id, 1);
         assert_eq!(
             g.members,
-            vec![(2, crate::precheck::cosine(&vecs[0], &vecs[1]))]
+            vec![(
+                2,
+                crate::precheck::cosine(vecs[0].as_ref().unwrap(), vecs[1].as_ref().unwrap())
+            )]
         );
         assert_eq!(g.classes.len(), 2, "both classes are named");
         assert_eq!(g.classes["llm . has"], 1);

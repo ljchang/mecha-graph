@@ -220,8 +220,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A candidate statement the server takes only shortened is never judged
   on its fragment: precheck compares it on no vector and never
   auto-accepts it (counted in its summary), a `--like` cascade refuses a
-  cut seed and leaves out cut members, and calibration and the candidate
-  cache skip it.
+  cut seed and leaves out cut members, the group views show it alone
+  (`embed_candidates` gives it no vector), and calibration and the
+  candidate cache skip it.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could
