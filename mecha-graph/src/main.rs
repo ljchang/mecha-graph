@@ -1615,15 +1615,23 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             embedder.model, embedder.dims, embedder.max_chars
                         )
                     } else {
-                        format!(
-                            "It has no calibrated {} — the stages reading them stay off until \
-                             they are measured and set.",
-                            unset
-                                .iter()
-                                .map(|t| t.config_key())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
+                        // One line per unset threshold, from the message
+                        // every skipped stage prints, so the cure it names
+                        // (a width, a cap, or a measurement) is the same
+                        // here, before the rebuild (review of #32).
+                        unset
+                            .iter()
+                            .map(|t| {
+                                mecha_graph_core::embed_model::unset_message(
+                                    &embedder.model,
+                                    embedder.dims,
+                                    embedder.max_chars,
+                                    *t,
+                                    "its stage is",
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     }
                 );
             }
@@ -3931,7 +3939,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // with the grep.
                 println!("SEMANTIC TIERS OFF — {line}");
             }
-            let refused = r.cut_statements - r.capped_statements;
+            let refused = r.cut_statements.saturating_sub(r.capped_statements);
             if refused > 0 {
                 // Its own marker: the nightlies ALERT on it, since these
                 // statements skip every semantic lane and come back each
@@ -3984,7 +3992,10 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     "cascade agreement with {} human verdicts, by cosine floor:",
                     doc.verdicts
                 );
-                let refused = (doc.cut - doc.capped, ded.cut - ded.capped);
+                let refused = (
+                    doc.cut.saturating_sub(doc.capped),
+                    ded.cut.saturating_sub(ded.capped),
+                );
                 if refused.0 + refused.1 > 0 {
                     println!(
                         "  ({} document / {} dedup statements left off: too long for the \

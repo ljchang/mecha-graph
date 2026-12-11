@@ -403,8 +403,11 @@ impl Embedder {
         first: Error,
     ) -> Result<(Vec<Vec<f32>>, usize, usize)> {
         let chars: Vec<char> = text.chars().take(self.max_chars).collect();
-        let original = chars.len();
-        let mut keep = original;
+        // The whole passage, as `embed_noting_cuts` records it: one number
+        // for one cut in the log and the store (review of #32).
+        let original = text.chars().count();
+        // Cut from what was sent: the capped prefix, never past it.
+        let mut keep = chars.len();
         let mut last = first;
         for cut in 1..=MAX_CUTS {
             let next = next_keep(keep, &last);
@@ -1134,7 +1137,7 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             match (cap_of(&i), cap_of(&e.index_identity())) {
                 (Some(was), Some(now)) if (m.as_str(), d) == (e.model.as_str(), e.dims) => {
                     let now = if now.is_empty() {
-                        "24000".to_string()
+                        crate::embed_model::DEFAULT_MAX_CHARS.to_string()
                     } else {
                         now
                     };

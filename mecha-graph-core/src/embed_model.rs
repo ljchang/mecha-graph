@@ -593,6 +593,14 @@ mod tests {
             assert_eq!(t, CosineThresholds::default(), "{model}");
             assert_eq!(t.unset(), Threshold::ALL.to_vec(), "{model}");
         }
+        for (model, off) in [
+            (HARRIER, 768),
+            (EMBEDDINGGEMMA_2, 512),
+            (WEMM_OMNI_5B, 1024),
+        ] {
+            let t = resolve_thresholds(model, off, &LlmConfig::default(), no_env);
+            assert_eq!(t, CosineThresholds::default(), "{model} at {off}");
+        }
     }
 
     /// Harrier's calibration sweep is the one it always had; a model whose
