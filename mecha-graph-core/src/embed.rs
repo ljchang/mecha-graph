@@ -195,11 +195,18 @@ impl PromptStyle {
     /// instruction, empty for a document — so a harrier store's cached
     /// vectors and its recorded identity still match and nothing is
     /// re-embedded or refused because this table was added. Every other
-    /// style records its template, with the text left as `{text}`.
+    /// style records its template, with the text left as `{text}`, escaped
+    /// to one line: it is a key, and it is quoted into line-oriented output
+    /// the nightlies grep and the TUI's one status line (WeMM's template
+    /// holds a newline; found on review).
     pub fn task_identity(self, task: EmbedTask) -> String {
         match self {
             PromptStyle::Qwen3 => task.default_instruction().unwrap_or("").to_string(),
-            _ => format!("{}:{}", self.tag(), self.format(task, "{text}")),
+            _ => format!(
+                "{}:{}",
+                self.tag(),
+                self.format(task, "{text}").escape_debug()
+            ),
         }
     }
 
@@ -1140,6 +1147,13 @@ pub struct Cut {
 /// rebuild — so the open records are exactly the vectors still cut, and
 /// `embed` re-reports them on every run until they are repaired. Ids and
 /// sizes only, never the passage.
+///
+/// **This makes `embed` the second writer that deletes from `event_log`**,
+/// which is otherwise append-only (`redact` is the first, ARCHITECTURE
+/// §10). Weighed, not overlooked: these rows are a live list of what still
+/// needs repair, not history, and an append-pair (`embed_cut` then
+/// `embed_whole`) would keep a repaired cut's past at the price of a
+/// latest-row-per-ref reader. If that past is wanted, that is the change.
 pub const EMBED_CUT_EVENT: &str = "embed_cut";
 
 /// Store one vector, and keep its cut record true: cleared when the vector
@@ -2038,6 +2052,12 @@ mod tests {
             let per_task: std::collections::HashSet<String> =
                 styles.iter().map(|s| s.task_identity(task)).collect();
             assert_eq!(per_task.len(), 3, "{task:?}: {per_task:?}");
+        }
+        // One line each: identities are quoted into grepped log lines.
+        for s in styles {
+            for id in [s.index_identity(), s.task_identity(EmbedTask::Retrieval)] {
+                assert!(!id.chars().any(char::is_control), "{s:?}: {id:?}");
+            }
         }
     }
 

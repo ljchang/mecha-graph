@@ -1075,6 +1075,7 @@ impl App {
                 "no groups — {}",
                 mecha_graph_core::embed_model::unset_message(
                     &e.model,
+                    e.dims,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "grouping"
                 )

@@ -97,7 +97,7 @@ fn cosine_floor(
     e.thresholds.get(t).ok_or_else(|| {
         mecha_graph_core::Error::Other(format!(
             "{} (or pass --threshold for this run)",
-            mecha_graph_core::embed_model::unset_message(&e.model, t, what)
+            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, t, what)
         ))
     })
 }
@@ -1855,9 +1855,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             let cascade = mecha_graph_core::linkers::run_cascade(&conn, propose)?;
             let people = rollup::rebuild_person_interactions(&conn)?;
             let staged = if propose {
+                let knn = match &cascade.knn_off {
+                    Some(_) => "knn: OFF".to_string(),
+                    None => format!("knn: {} staged", cascade.knn_candidates),
+                };
                 format!(
-                    "knn: {} staged · structural: {} staged · rules: {} staged",
-                    cascade.knn_candidates, cascade.structural_candidates, cascade.rule_candidates
+                    "{knn} · structural: {} staged · rules: {} staged",
+                    cascade.structural_candidates, cascade.rule_candidates
                 )
             } else {
                 "proposing tiers skipped (opt in with --propose)".to_string()
@@ -1866,6 +1870,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 "alias-scan: {linked} mentions · temporal: {} attributed · npmi: {} facts · {staged} · rollup: {people} people",
                 cascade.temporal_mentions, cascade.npmi_facts
             );
+            // Pinned for nightly.sh's ALERT (`KNN TIER OFF — `), like
+            // precheck's `SEMANTIC TIERS OFF — `.
+            if let Some(why) = &cascade.knn_off {
+                println!("KNN TIER OFF — {why}");
+            }
             // Say WHY the temporal join attributed what it did. A small
             // number means either "the wearable was off" or "the join threw
             // the recording away", and those have opposite remedies.
@@ -1961,15 +1970,17 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     return Err(mecha_graph_core::Error::Other("--across-classes has no class: drop --predicate, or drop --across-classes for the class view".into()));
                 }
                 let e = embed::Embedder::default();
-                if !e.available() {
-                    return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
-                }
+                // The threshold first: it needs no server, so a missing one is
+                // refused without waking one (found on review; as the TUI does).
                 let th = cosine_floor(
                     threshold,
                     &e,
                     mecha_graph_core::embed_model::Threshold::GlobalGroup,
                     "cross-class groups",
                 )?;
+                if !e.available() {
+                    return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
+                }
                 let (gs, considered) = mecha_graph_core::similar::groups_across_classes(&conn, &e, th, proposer.as_deref())?;
                 if want_json(cli_json, cli_text) {
                     println!(
@@ -2009,15 +2020,17 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     return Err(mecha_graph_core::Error::Other("--groups needs --proposer and --predicate: a group never crosses a class uninvited (--across-classes is the top layer)".into()));
                 };
                 let e = embed::Embedder::default();
-                if !e.available() {
-                    return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
-                }
+                // The threshold first: it needs no server, so a missing one is
+                // refused without waking one (found on review; as the TUI does).
                 let th = cosine_floor(
                     threshold,
                     &e,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "groups",
                 )?;
+                if !e.available() {
+                    return Err(mecha_graph_core::Error::Other("embedding server not answering — groups need vectors".into()));
+                }
                 let gs = mecha_graph_core::similar::groups_for_class(&conn, &e, p, key, th)?;
                 if want_json(cli_json, cli_text) {
                     // An envelope, not a bare array: the threshold rides back
@@ -2289,15 +2302,17 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     return Err(mecha_graph_core::Error::Other("--like takes exactly one candidate id (the seed)".into()));
                 };
                 let e = embed::Embedder::default();
-                if !e.available() {
-                    return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
-                }
+                // The threshold first: it needs no server, so a missing one is
+                // refused without waking one (found on review; as the TUI does).
                 let threshold = cosine_floor(
                     threshold,
                     &e,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "the --like cascade",
                 )?;
+                if !e.available() {
+                    return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
+                }
                 let similar = mecha_graph_core::similar::similar_to(&conn, &e, seed, threshold)?;
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would accept", similar.len());
@@ -2385,15 +2400,17 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     return Err(mecha_graph_core::Error::Other("--like takes exactly one candidate id (the seed)".into()));
                 };
                 let e = embed::Embedder::default();
-                if !e.available() {
-                    return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
-                }
+                // The threshold first: it needs no server, so a missing one is
+                // refused without waking one (found on review; as the TUI does).
                 let threshold = cosine_floor(
                     threshold,
                     &e,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "the --like cascade",
                 )?;
+                if !e.available() {
+                    return Err(mecha_graph_core::Error::Other("embedding server not answering — --like needs vectors".into()));
+                }
                 let similar = mecha_graph_core::similar::similar_to(&conn, &e, seed, threshold)?;
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would reject", similar.len());

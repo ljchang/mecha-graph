@@ -205,7 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measured at; a known model at another `embed_dims` counts as
   unmeasured. `mecha-graph eval` refuses to score when the router dropped
   the vector arm, rather than report keyword-only recall as the
-  retriever's.
+  retriever's. A kNN tier that is off reports `knn: OFF` and
+  `KNN TIER OFF — <why>` (ALERTed by `nightly.sh`), not `knn: 0 staged`.
 - **A passage the embedding server refuses as too long is cut and retried,
   not fatal.** A bidirectional model needs each input whole in one physical
   batch, and llama-server answers HTTP 500 `input (N tokens) is too large

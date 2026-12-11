@@ -137,6 +137,7 @@ run "$PKG" source sync
 # rate — ~190 unwanted proposals a night. They are opt-in per run now:
 # LINK_PROPOSE=1 in nightly.env turns them back on.
 LINK_PROPOSE="${LINK_PROPOSE:-0}"
+LINK_FROM=$(( $(wc -l <"$LOG") + 1 ))
 if [ "$LINK_PROPOSE" = "1" ]; then
     run "$PKG" link --propose
 else
@@ -336,6 +337,11 @@ case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
 esac
+# The kNN tier asked for but switched off (no calibrated kNN line, or a
+# stale index) prints `knn: OFF` and this pinned line, never a bare 0.
+if tail -n +"${LINK_FROM:-1}" "$LOG" | grep -q "^KNN TIER OFF —"; then
+    STALE="${STALE:+$STALE; }link's kNN tier OFF (the \`KNN TIER OFF —\` line in the log says why: an uncalibrated embed_knn_threshold or a stale index)"
+fi
 if [ -n "${EMBED_CUT:-}" ]; then
     STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
 fi

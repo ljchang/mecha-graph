@@ -29,6 +29,12 @@ pub struct LinkReport {
     pub npmi_facts: usize,
     pub temporal_mentions: usize,
     pub knn_candidates: usize,
+    /// Why the kNN tier did not run, when it was asked to: no calibrated kNN
+    /// line for the embedding model, or stored vectors of another (or no
+    /// recorded) identity. A tier that never looked must not report the
+    /// same `0` as one that looked and found nothing (found on review).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knn_off: Option<String>,
     pub structural_candidates: usize,
     pub rule_candidates: usize,
     /// Why the temporal join attributed as little as it did.
@@ -381,26 +387,35 @@ fn parse_embedding(raw: rusqlite::types::ValueRef<'_>) -> Option<Vec<f32>> {
     }
 }
 
-/// The kNN tier at the configured embedding model's threshold — skipped,
-/// with a warning naming the setting, when that model has none, and skipped
-/// when the stored episode vectors are another model's (the configured
-/// floor on another geometry is a line nobody drew).
-pub fn link_knn(conn: &Connection) -> Result<usize> {
-    let e = crate::embed::Embedder::default();
-    if crate::embed::for_stored_vectors(conn, Some(&e)).is_none() {
-        return Ok(0);
+/// The kNN tier at the configured embedding model's threshold.
+pub fn link_knn(conn: &Connection) -> Result<(usize, Option<String>)> {
+    link_knn_with(conn, &crate::embed::Embedder::default())
+}
+
+/// The kNN tier at `e`'s threshold — or, with the reason, not at all: when
+/// the model has no kNN line, or the stored episode vectors are another
+/// model's or carry no recorded identity (a floor on another geometry is a
+/// line nobody drew). The reason goes back to the caller's report, never
+/// only to stderr, so `0 staged` always means the tier looked.
+pub fn link_knn_with(
+    conn: &Connection,
+    e: &crate::embed::Embedder,
+) -> Result<(usize, Option<String>)> {
+    if let Some(note) = crate::embed::stored_vectors_note(conn, e) {
+        return Ok((0, Some(note)));
     }
-    if e.thresholds.knn.is_none() {
-        eprintln!(
-            "link: {}",
-            crate::embed_model::unset_message(
+    let Some(floor) = e.thresholds.knn else {
+        return Ok((
+            0,
+            Some(crate::embed_model::unset_message(
                 &e.model,
+                e.dims,
                 crate::embed_model::Threshold::Knn,
-                "the kNN linker"
-            )
-        );
-    }
-    link_knn_at(conn, e.thresholds.knn)
+                "the kNN linker",
+            )),
+        ));
+    };
+    Ok((link_knn_at(conn, Some(floor))?, None))
 }
 
 /// The kNN tier at an explicit floor. `None` stages nothing: a floor from
@@ -1041,7 +1056,7 @@ pub fn run_cascade(conn: &Connection, propose: bool) -> Result<LinkReport> {
     report.temporal = trep;
     report.npmi_facts = link_npmi(conn)?;
     if propose {
-        report.knn_candidates = link_knn(conn)?;
+        (report.knn_candidates, report.knn_off) = link_knn(conn)?;
         report.structural_candidates = link_structural(conn)?;
         report.rule_candidates = crate::rules::run_rules(conn)?.iter().map(|(_, n)| n).sum();
     }
@@ -1531,6 +1546,42 @@ mod tests {
             !linker_pair_asked(&conn, "person-june-2", "topic-kappa", "June", "Kappa").unwrap(),
             "a DIFFERENT node with the same display name is a different question"
         );
+    }
+
+    /// A kNN tier that did not run says why in the report — never the bare
+    /// `0` of a tier that looked and found nothing.
+    #[test]
+    fn a_knn_tier_that_is_off_says_why() {
+        let conn = open_memory().unwrap();
+        seed_named(
+            &conn,
+            "topic-1f0a",
+            "Hyperalignment",
+            "topic",
+            4,
+            &[(0, 1.0)],
+        );
+        seed_named(&conn, "topic-5e21", "Gardening", "topic", 4, &[(5, 1.0)]);
+        let mut e = crate::embed::Embedder::default();
+        e.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
+        e.dims = 768;
+        e.thresholds = Default::default();
+
+        // Vectors with no recorded identity: off, and it says so.
+        let (n, why) = link_knn_with(&conn, &e).unwrap();
+        assert_eq!(n, 0);
+        let why = why.expect("an off tier names its reason");
+        assert!(why.contains("no recorded identity"), "{why}");
+
+        // Its own vectors, no kNN line: off, naming the key.
+        crate::embed::set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
+        let (_, why) = link_knn_with(&conn, &e).unwrap();
+        let why = why.expect("uncalibrated is off");
+        assert!(why.contains("embed_knn_threshold"), "{why}");
+
+        // Calibrated: it runs, and a zero is now a real zero.
+        e.thresholds.knn = Some(KNN_SIM_THRESHOLD);
+        assert_eq!(link_knn_with(&conn, &e).unwrap().1, None);
     }
 
     #[test]

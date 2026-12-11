@@ -218,7 +218,9 @@ isolated.
   that reads it is **skipped, never run on harrier's number**: precheck
   drops the lanes that need it (and auto-accept, when the dup or flag line is
   missing) and prints `SEMANTIC TIERS OFF — …` naming the model and the key —
-  nightly.sh raises an ALERT on it; the kNN linker stages nothing; the CLI's
+  nightly.sh raises an ALERT on it; the kNN linker stages nothing and
+  `link --propose` reports `knn: OFF` with a `KNN TIER OFF — …` line
+  (also an ALERT), never a bare `0 staged`; the CLI's
   grouping and `--like` verbs refuse unless given `--threshold`; the TUI's
   group view says which key to set. A value outside [-1, 1] is ignored with
   a warning, and so is a flag or restatement line at or above the dup line

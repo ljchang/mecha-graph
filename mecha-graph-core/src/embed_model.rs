@@ -370,10 +370,21 @@ fn valid(v: f64) -> bool {
 }
 
 /// The one message every skipped stage prints: which model, which
-/// threshold, what was skipped, and exactly what to set.
-pub fn unset_message(model: &str, t: Threshold, skipped: &str) -> String {
+/// threshold, what was skipped, and exactly what to set — and, for a known
+/// model at a width its lines were not measured at, that the width is why
+/// (found on review: the docs give harrier a dup line, and a message that
+/// says it has none at 512 dims hides the cure).
+pub fn unset_message(model: &str, dims: usize, t: Threshold, skipped: &str) -> String {
+    let width = match known_model(model) {
+        Some(m) if m.native_dims != dims => format!(
+            " at {dims} dims (its lines were measured at {}: set [llm] embed_dims = {} to use \
+             them, or measure this width)",
+            m.native_dims, m.native_dims
+        ),
+        _ => String::new(),
+    };
     format!(
-        "embedding model '{model}' has no calibrated {} — {skipped} skipped rather than \
+        "embedding model '{model}' has no calibrated {}{width} — {skipped} skipped rather than \
          run on another model's cosine scale. Measure it on this store, then set \
          [llm] {} in ~/.mecha-graph/config.toml (or {})",
         t.what(),
@@ -555,11 +566,26 @@ mod tests {
 
     #[test]
     fn the_unset_message_names_the_model_and_both_ways_to_set_it() {
-        let m = unset_message(EMBEDDINGGEMMA_2, Threshold::Restatement, "the fold lane");
+        let m = unset_message(
+            EMBEDDINGGEMMA_2,
+            768,
+            Threshold::Restatement,
+            "the fold lane",
+        );
         assert!(m.contains("embeddinggemma-2"));
         assert!(m.contains("embed_restatement_threshold"));
         assert!(m.contains("MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD"));
         assert!(m.contains("the fold lane"));
+        assert!(
+            !m.contains("dims"),
+            "at its native width the width is not the cause"
+        );
+        // A known model at another width is told the width is why.
+        let m = unset_message(HARRIER, 512, Threshold::Dup, "semantic dedup");
+        assert!(
+            m.contains("at 512 dims") && m.contains("embed_dims = 1024"),
+            "{m}"
+        );
     }
 
     /// Every threshold has its own config key and env var, and the config
