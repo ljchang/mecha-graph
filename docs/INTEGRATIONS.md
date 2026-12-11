@@ -173,8 +173,9 @@ isolated.
   rebuilding them — destructive by necessity, since vectors of a different
   width or model are not convertible — and `embed_meta` records
   (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
-  to tables holding another identity at the same width (`embed --rebuild`
-  re-embeds everything); `precheck` turns its semantic tiers (and
+  to tables holding another identity at the same width, or vectors with no
+  recorded identity at all (a snapshot older than `embed_meta`) —
+  `embed --rebuild` re-embeds everything; `precheck` turns its semantic tiers (and
   auto-accept) off, `dedupe-facts` refuses, and vector search and the kNN
   linker drop out — keyword search answers alone, with a warning, and the
   context pack carries `vector_search_off: "<why>"` — rather than compare

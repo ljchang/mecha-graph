@@ -1004,6 +1004,30 @@ pub fn index_identity_mismatch(
     Ok(get_embed_meta(conn)?.filter(|stored| *stored != current))
 }
 
+/// Why `embed` must not ADD `e`'s vectors beside the stored ones, if it
+/// must not — the stored vectors were written by another model, width or
+/// wording, or carry no recorded identity at all. Stricter than the readers'
+/// check ([`stored_vectors_note`]) on the unrecorded case, because a writer
+/// then stamps its own identity over them and every check downstream is
+/// satisfied by a claim nobody made: a snapshot older than `embed_meta`
+/// copies vectors and leaves the table empty, and so did an `embed`
+/// interrupted under the old write-at-the-end order. `None` when there is
+/// nothing stored, or what is stored is `e`'s own.
+pub fn why_not_add_to(conn: &Connection, e: &Embedder) -> Result<Option<String>> {
+    if !has_stored_vectors(conn)? {
+        return Ok(None);
+    }
+    Ok(match get_embed_meta(conn)? {
+        None => Some(
+            "carry no recorded identity (a snapshot older than `embed_meta`, or an embed \
+             interrupted before it was written)"
+                .to_string(),
+        ),
+        Some(_) => index_identity_mismatch(conn, e)?
+            .map(|(m, d, i)| format!("were written by '{m}' ({d} dims, '{i}')")),
+    })
+}
+
 /// Why `e` must not be used against the stored vectors, if it must not:
 /// they were written by another model, width or wording. `None` when they
 /// are its own (or nothing is recorded).
@@ -1921,6 +1945,42 @@ mod tests {
             !has_stored_vectors(&conn).unwrap(),
             "a rebuild empties all three"
         );
+    }
+
+    /// `embed` adds to nothing it cannot name: stored vectors with no
+    /// recorded identity are refused like another model's, never adopted —
+    /// while the readers keep treating "nothing recorded" as usable.
+    #[test]
+    fn embed_refuses_to_add_beside_unrecorded_vectors() {
+        let conn = crate::db::open_memory().unwrap();
+        let e = Embedder {
+            model: crate::embed_model::EMBEDDINGGEMMA_2.into(),
+            dims: 768,
+            ..Embedder::default()
+        };
+        assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "an empty store");
+        // Meta written, no vectors yet: the first embed after a rebuild.
+        set_embed_meta(&conn, "some-older-embedder", 768, "document").unwrap();
+        assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "nothing stored");
+
+        conn.execute(
+            "INSERT INTO vec_episode (episode_id, embedding) VALUES (1, ?1)",
+            params![vec_to_json(&[0.5f32; 768])],
+        )
+        .unwrap();
+        let other = why_not_add_to(&conn, &e).unwrap().expect("another model's");
+        assert!(other.contains("some-older-embedder"), "{other}");
+
+        conn.execute("DELETE FROM embed_meta", []).unwrap();
+        let unknown = why_not_add_to(&conn, &e).unwrap().expect("unrecorded");
+        assert!(unknown.contains("no recorded identity"), "{unknown}");
+        assert!(
+            stored_vectors_note(&conn, &e).is_none(),
+            "readers: unrecorded stays usable"
+        );
+
+        set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
+        assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "its own");
     }
 
     // ── Shortening a refused input ─────────────────────────────────────────

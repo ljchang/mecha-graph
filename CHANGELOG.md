@@ -187,7 +187,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`embed_meta` is checked, not only written.** Its `instruction` column
   now records the prompt style's document wording (harrier's stays
   `document`), and `mecha-graph embed` refuses to add vectors to tables of
-  another identity at the same width — `embed --rebuild` drops and re-embeds
+  another identity at the same width, or of none recorded (a pre-`embed_meta`
+  snapshot) — `embed --rebuild` drops and re-embeds
   — while precheck turns its semantic tiers and auto-accept off,
   `dedupe-facts` refuses, and vector search and the kNN linker drop out
   (keyword search answers alone, with a warning, and the context pack

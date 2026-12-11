@@ -1565,12 +1565,19 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // this wording's) vectors beside the stored ones would make
                 // one table of two geometries, and every cosine across them
                 // meaningless. Refused, never mixed.
-                if let Some((m, d, i)) = embed::index_identity_mismatch(&conn, &embedder)? {
+                //
+                // An UNRECORDED identity is refused too, never adopted: a
+                // snapshot older than `embed_meta` copies its vectors and
+                // leaves the table empty, and an `embed` interrupted under
+                // the old write-at-the-end order left the same state.
+                // Stamping this model's name on them would satisfy every
+                // check downstream on a claim nobody made (found on review).
+                if let Some(said) = embed::why_not_add_to(&conn, &embedder)? {
                     return Err(mecha_graph_core::Error::Embed(format!(
-                        "the stored vectors were written by '{m}' ({d} dims, '{i}'), but the \
-                         configured embedder is '{}' ({} dims, '{}') — refusing to mix them. \
-                         Re-embed everything with `mecha-graph embed --rebuild`, or put the \
-                         old model back in [llm] embed_model",
+                        "the stored vectors {said}, but the configured embedder is \
+                         '{}' ({} dims, '{}') — refusing to mix them. Re-embed everything \
+                         with `mecha-graph embed --rebuild`, or put the old model back in \
+                         [llm] embed_model",
                         embedder.model,
                         embedder.dims,
                         embedder.index_identity()
@@ -1597,8 +1604,14 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     embedder.dims,
                     embedder.model,
                     if unset.is_empty() {
-                        "Its cosine thresholds come from the model table or [llm] embed_*_threshold; \
-                         check they were measured on this model before `precheck --auto-accept`."
+                        // A rebuild is a scale change by definition, and the
+                        // table keys thresholds on the model's name only — a
+                        // harrier truncated to another width keeps harrier's
+                        // lines. So the imperative stays (found on review).
+                        "Its cosine thresholds were set for this model's name, not for this \
+                         rebuild: do not run `precheck --auto-accept` until they are \
+                         re-derived on the new vectors (dedupe-facts --threshold, \
+                         calibrate-groups)."
                             .to_string()
                     } else {
                         format!(

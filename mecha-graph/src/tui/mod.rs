@@ -1046,6 +1046,24 @@ impl App {
             return Ok(());
         };
         let e = mecha_graph_core::embed::Embedder::default();
+        // The model's own similar line, never harrier's on another scale:
+        // with none calibrated there are no groups, and the status says
+        // which setting would bring them. Checked before the probe — it
+        // needs no server, so an uncalibrated model never pays a cold start
+        // to be told so (found on review).
+        let Some(threshold) = e.thresholds.flag else {
+            self.review.group_view = false;
+            self.review.cluster_view = true;
+            self.status = format!(
+                "no groups — {}",
+                mecha_graph_core::embed_model::unset_message(
+                    &e.model,
+                    mecha_graph_core::embed_model::Threshold::Flag,
+                    "grouping"
+                )
+            );
+            return Ok(());
+        };
         // The key handler's budget, not the 20 s one — this runs after every
         // verdict while group view is on, and the server sleeps (found on
         // review). A sleeping server is woken by the probe and ready for the
@@ -1062,22 +1080,6 @@ impl App {
         // The probe said ready, but the server can stop between it and the
         // embed: an embedding failure is a status line here too, never an
         // error out of the event loop (found on review).
-        // The model's own similar line, never harrier's on another scale:
-        // with none calibrated there are no groups, and the status says
-        // which setting would bring them.
-        let Some(threshold) = e.thresholds.flag else {
-            self.review.group_view = false;
-            self.review.cluster_view = true;
-            self.status = format!(
-                "no groups — {}",
-                mecha_graph_core::embed_model::unset_message(
-                    &e.model,
-                    mecha_graph_core::embed_model::Threshold::Flag,
-                    "grouping"
-                )
-            );
-            return Ok(());
-        };
         self.review.groups = match mecha_graph_core::similar::groups_for_class(
             &self.conn, &e, &proposer, &predicate, threshold,
         ) {
