@@ -188,7 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column now records the prompt style's document wording (harrier's stays
   `document`), and `mecha-graph embed` refuses to add vectors to tables of
   another identity at the same width, or of none recorded (a
-  pre-`embed_meta` snapshot) — `embed --rebuild` drops and re-embeds —
+  pre-`embed_meta` snapshot; every reader treats that state the same
+  way) — `embed --rebuild` drops and re-embeds —
   while precheck turns its semantic tiers and auto-accept off,
   `dedupe-facts` refuses, and vector search and the kNN linker drop out
   (keyword search answers alone, with a warning, and a recall's context
@@ -200,7 +201,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report; `nightly-mecha.sh` raises the same ALERT as `nightly.sh` on
   `SEMANTIC TIERS OFF —`. A flag or restatement line set at or above the
   dup line could never fire, so it is refused back to unset, with a
-  warning.
+  warning. A model's table lines apply only at the width they were
+  measured at; a known model at another `embed_dims` counts as
+  unmeasured. `mecha-graph eval` refuses to score when the router dropped
+  the vector arm, rather than report keyword-only recall as the
+  retriever's.
 - **A passage the embedding server refuses as too long is cut and retried,
   not fatal.** A bidirectional model needs each input whole in one physical
   batch, and llama-server answers HTTP 500 `input (N tokens) is too large

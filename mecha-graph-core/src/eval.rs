@@ -127,6 +127,18 @@ pub fn run(
             None
         };
         let pack = router::query(conn, emb, &g.query, 10, 8000, true, None)?;
+        // The router drops the vector arm over another model's (or no
+        // recorded model's) stored vectors and answers by keywords alone.
+        // Scored as the full retriever, that reads as a router regression
+        // and sends the hunt to the wrong diff — so the guard refuses to
+        // run rather than measure a path that is not the one asked about
+        // (found on review).
+        if let Some(note) = &pack.vector_search_off {
+            return Err(crate::error::Error::Embed(format!(
+                "eval refused: {note}. Scoring now would measure keyword-only retrieval as \
+                 the full retriever"
+            )));
+        }
         let expected: Vec<String> = g
             .expect_ids
             .iter()
@@ -177,6 +189,36 @@ pub fn run(
         .collect();
 
     Ok(EvalReport { per_job, results })
+}
+
+#[cfg(test)]
+mod stale_index_tests {
+    use super::*;
+
+    /// Over another model's stored vectors the eval stops instead of
+    /// scoring the keyword-only path as the full retriever.
+    #[test]
+    fn the_guard_refuses_to_score_a_dropped_vector_arm() {
+        let conn = crate::db::open_memory().unwrap();
+        let mut e = Embedder::default();
+        e.model = crate::embed_model::HARRIER.into();
+        e.dims = 768;
+        crate::embed::set_embed_meta(&conn, "some-older-embedder", 768, "document").unwrap();
+        let gold = vec![GoldQuery {
+            query: "what happened at the kiln".into(),
+            job: "memory".into(),
+            expect_ids: vec![],
+            expect_contains: Some("kiln".into()),
+            note: None,
+        }];
+        let err = run(&conn, Some(&e), &gold).unwrap_err().to_string();
+        assert!(
+            err.contains("eval refused") && err.contains("some-older-embedder"),
+            "{err}"
+        );
+        // With no embedder there is no vector arm to drop: it scores.
+        assert!(run(&conn, None, &gold).is_ok());
+    }
 }
 
 #[cfg(test)]

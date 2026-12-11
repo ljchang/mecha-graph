@@ -171,6 +171,10 @@ pub struct KnownModel {
     /// the instrument that re-opens a stage switched off for want of a
     /// threshold must be able to see where this model puts near-repeats.
     pub sweep_from_pct: u32,
+    /// The width the thresholds were measured at. A truncated (Matryoshka)
+    /// width is another cosine scale, so at any other `embed_dims` the
+    /// table's lines do not apply and the model counts as unmeasured.
+    pub native_dims: usize,
 }
 
 /// The sweep start for a model whose scale has not been measured: low
@@ -212,15 +216,18 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         style: PromptStyle::Qwen3,
         thresholds: HARRIER_THRESHOLDS,
         sweep_from_pct: 80,
+        native_dims: 1024,
     },
     KnownModel {
         name: EMBEDDINGGEMMA_2,
+        native_dims: 768,
         style: PromptStyle::EmbeddingGemma,
         thresholds: UNMEASURED,
         sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
     },
     KnownModel {
         name: WEMM_OMNI_5B,
+        native_dims: 2560,
         style: PromptStyle::Wemm,
         thresholds: UNMEASURED,
         sweep_from_pct: UNMEASURED_SWEEP_FROM_PCT,
@@ -280,20 +287,24 @@ pub fn configured_model(cfg: &LlmConfig) -> String {
         .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string())
 }
 
-/// The thresholds in force for `model`: per threshold, the environment
-/// variable, else the config file's `[llm]` key, else the table — and an
-/// unknown model's table entry is all `None`. `env` is a parameter so tests
-/// do not have to mutate the process environment.
+/// The thresholds in force for `model` at `dims`: per threshold, the
+/// environment variable, else the config file's `[llm]` key, else the
+/// table — and an unknown model's table entry is all `None`, as is a known
+/// model's at any width but the one its lines were measured at (a
+/// truncated width is another scale; found on review). `env` is a
+/// parameter so tests do not have to mutate the process environment.
 ///
 /// A value that is not a number in `[-1, 1]` is refused with a warning and
 /// treated as absent, so it falls through to the next source rather than
 /// becoming a threshold nothing can reach (or everything can).
 pub fn resolve_thresholds(
     model: &str,
+    dims: usize,
     cfg: &LlmConfig,
     env: impl Fn(&str) -> Option<String>,
 ) -> CosineThresholds {
     let mut out = known_model(model)
+        .filter(|m| m.native_dims == dims)
         .map(|m| m.thresholds)
         .unwrap_or(UNMEASURED);
     for t in Threshold::ALL {
@@ -402,7 +413,7 @@ mod tests {
     /// harrier store behaves as it did before thresholds followed the model.
     #[test]
     fn harrier_keeps_todays_numbers() {
-        let t = resolve_thresholds(HARRIER, &LlmConfig::default(), no_env);
+        let t = resolve_thresholds(HARRIER, native(HARRIER), &LlmConfig::default(), no_env);
         assert_eq!(t.dup, Some(0.97));
         assert_eq!(t.flag, Some(0.83));
         assert_eq!(t.restatement, Some(0.90));
@@ -421,7 +432,7 @@ mod tests {
             "embed",
             "Harrier-OSS-v1-0.6B",
         ] {
-            let t = resolve_thresholds(model, &LlmConfig::default(), no_env);
+            let t = resolve_thresholds(model, native(model), &LlmConfig::default(), no_env);
             assert_eq!(t, CosineThresholds::default(), "{model}");
             assert_eq!(t.unset(), Threshold::ALL.to_vec(), "{model}");
         }
@@ -439,6 +450,34 @@ mod tests {
 
     /// A flag or restatement line at or above the dup line could never
     /// fire; it is refused back to unset, so its lane goes off loudly.
+    /// The width a model's lines were measured at, or the default for an
+    /// unknown name.
+    fn native(model: &str) -> usize {
+        known_model(model).map_or(768, |m| m.native_dims)
+    }
+
+    /// A known model at a width its lines were not measured at is
+    /// unmeasured: a truncated width is another cosine scale.
+    #[test]
+    fn another_width_is_another_scale() {
+        let no_env = |_: &str| None;
+        assert_eq!(
+            resolve_thresholds(HARRIER, 1024, &LlmConfig::default(), no_env),
+            HARRIER_THRESHOLDS
+        );
+        let t = resolve_thresholds(HARRIER, 512, &LlmConfig::default(), no_env);
+        assert_eq!(t.unset().len(), Threshold::ALL.len(), "{t:?}");
+        // An owner's measured override still applies at that width.
+        let cfg = LlmConfig {
+            embed_dup_threshold: Some(0.95),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_thresholds(HARRIER, 512, &cfg, no_env).dup,
+            Some(0.95)
+        );
+    }
+
     #[test]
     fn an_inverted_line_is_refused_to_unset() {
         let cfg = LlmConfig {
@@ -447,7 +486,7 @@ mod tests {
             embed_restatement_threshold: Some(0.88),
             ..Default::default()
         };
-        let t = resolve_thresholds(EMBEDDINGGEMMA_2, &cfg, |_| None);
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, native(EMBEDDINGGEMMA_2), &cfg, |_| None);
         assert_eq!((t.dup, t.flag, t.restatement), (Some(0.88), None, None));
         let ordered = LlmConfig {
             embed_dup_threshold: Some(0.88),
@@ -455,14 +494,16 @@ mod tests {
             embed_restatement_threshold: Some(0.80),
             ..Default::default()
         };
-        let t = resolve_thresholds(EMBEDDINGGEMMA_2, &ordered, |_| None);
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, native(EMBEDDINGGEMMA_2), &ordered, |_| {
+            None
+        });
         assert_eq!(
             (t.dup, t.flag, t.restatement),
             (Some(0.88), Some(0.70), Some(0.80))
         );
         // Harrier's own lines pass their own check.
         assert_eq!(
-            resolve_thresholds(HARRIER, &LlmConfig::default(), |_| None),
+            resolve_thresholds(HARRIER, native(HARRIER), &LlmConfig::default(), |_| None),
             HARRIER_THRESHOLDS
         );
     }
@@ -481,7 +522,7 @@ mod tests {
             embed_flag_threshold: Some(0.70),
             ..LlmConfig::default()
         };
-        let t = resolve_thresholds(EMBEDDINGGEMMA_2, &cfg, |k| {
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, native(EMBEDDINGGEMMA_2), &cfg, |k| {
             (k == "MECHA_GRAPH_EMBED_FLAG_THRESHOLD").then(|| "0.72".to_string())
         });
         assert_eq!(t.dup, Some(0.91), "from the config file");
@@ -491,7 +532,7 @@ mod tests {
         assert_eq!(t.knn, None);
 
         // An override on harrier moves only that one number.
-        let h = resolve_thresholds(HARRIER, &cfg, no_env);
+        let h = resolve_thresholds(HARRIER, native(HARRIER), &cfg, no_env);
         assert_eq!(h.dup, Some(0.91));
         assert_eq!(h.restatement, Some(0.90));
     }
@@ -505,7 +546,7 @@ mod tests {
             embed_knn_threshold: Some(0.2),
             ..LlmConfig::default()
         };
-        let t = resolve_thresholds(HARRIER, &cfg, |k| {
+        let t = resolve_thresholds(HARRIER, native(HARRIER), &cfg, |k| {
             (k == "MECHA_GRAPH_EMBED_KNN_THRESHOLD").then(|| "high".to_string())
         });
         assert_eq!(t.dup, Some(0.97), "1.5 refused, table value kept");

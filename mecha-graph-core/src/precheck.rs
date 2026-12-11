@@ -693,11 +693,11 @@ pub fn precheck_pending_with(
     let (mut dup_th, mut flag_th, mut rest_th) = (None, None, None);
     if let Some(e) = embedder {
         let model = e.model.as_str();
-        if let Some((m, d, i)) = crate::embed::index_identity_mismatch(conn, e)? {
+        if let Some(said) = crate::embed::stored_identity_problem(conn, e)? {
             report.semantic_off.push(format!(
-                "the stored vectors were written by '{m}' ({d} dims, '{i}') but the configured \
-                 embedder is '{model}' ({} dims, '{}') — every semantic tier is off until \
-                 `mecha-graph embed` rebuilds the index (`--rebuild` when the width matches)",
+                "the stored vectors {said}, but the configured embedder is '{model}' ({} dims, \
+                 '{}') — every semantic tier is off until `mecha-graph embed` rebuilds the \
+                 index (`--rebuild` when the width matches)",
                 e.dims,
                 e.index_identity()
             ));
@@ -2210,6 +2210,13 @@ mod tests {
             params![id, serde_json::to_string(&padded(&v)).unwrap()],
         )
         .unwrap();
+        // The stub's identity, unless the test recorded another: vectors
+        // with no recorded identity are unknown, and unknown is not clean.
+        conn.execute(
+            "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, 'document')",
+            params![crate::embed_model::HARRIER, TEST_DIMS as i64],
+        )
+        .unwrap();
         id
     }
 
@@ -2377,6 +2384,10 @@ mod tests {
         let mut gemma = stub_embedder(TWIN_VECS);
         gemma.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
         gemma.thresholds = Default::default();
+        // The fixture's vectors now count as gemma's, so this isolates the
+        // threshold gate from the identity one.
+        crate::embed::set_embed_meta(&conn, &gemma.model, gemma.dims, &gemma.index_identity())
+            .unwrap();
         let r = precheck_pending_with(&conn, Some(&gemma), DRY_TRIAGE_AUTO).unwrap();
         assert_eq!(r.semantic_dup, 0, "no dup line, no semantic dedup");
         assert_eq!(r.restatement_folded, 0, "no fold band, no fold");
@@ -2482,6 +2493,13 @@ mod tests {
             conn.execute(
                 "INSERT INTO vec_fact (fact_id, embedding) VALUES (?1, ?2)",
                 params![fid, serde_json::to_string(&padded(&v)).unwrap()],
+            )
+            .unwrap();
+            // The stub's identity, unless the test recorded another: vectors
+            // with no recorded identity are unknown, and unknown is not clean.
+            conn.execute(
+                "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, 'document')",
+                params![crate::embed_model::HARRIER, TEST_DIMS as i64],
             )
             .unwrap();
         };

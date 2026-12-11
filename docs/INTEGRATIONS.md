@@ -174,7 +174,8 @@ isolated.
   width or model are not convertible — and `embed_meta` records
   (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
   to tables holding another identity at the same width, or vectors with no
-  recorded identity at all (a snapshot older than `embed_meta`) —
+  recorded identity at all (a snapshot older than `embed_meta`; readers
+  treat that state the same way) —
   `embed --rebuild` re-embeds everything; `precheck` turns its semantic tiers (and
   auto-accept) off, `dedupe-facts` refuses, and vector search and the kNN
   linker drop out — keyword search answers alone, with a warning, and the
@@ -208,7 +209,10 @@ isolated.
   | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 |
   | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 |
 
-  The harrier column is harrier's calibration and nothing else's.
+  The harrier column is harrier's calibration at its native 1024 dims and
+  nothing else's: a known model at any other `embed_dims` (a truncated
+  width is another scale) counts as unmeasured, as below, unless you set
+  the keys yourself.
   `embeddinggemma-2` and `wemm-embedding-omni-5b` ship with all five
   **unset**, as does any unknown name. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck

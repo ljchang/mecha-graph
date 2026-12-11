@@ -1604,15 +1604,16 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     embedder.dims,
                     embedder.model,
                     if unset.is_empty() {
-                        // A rebuild is a scale change by definition, and the
-                        // table keys thresholds on the model's name only — a
-                        // harrier truncated to another width keeps harrier's
-                        // lines. So the imperative stays (found on review).
-                        "Its cosine thresholds were set for this model's name, not for this \
-                         rebuild: do not run `precheck --auto-accept` until they are \
-                         re-derived on the new vectors (dedupe-facts --threshold, \
-                         calibrate-groups)."
-                            .to_string()
+                        // Table lines apply only at the width they were
+                        // measured at (`KnownModel::native_dims`), so a set
+                        // line here is either that, or the owner's own
+                        // override — never a borrowed scale (found on review).
+                        format!(
+                            "Its cosine thresholds are the ones measured for '{}' at {} dims, or \
+                             your [llm] / env overrides — if an override was measured on other \
+                             vectors, re-derive it before `precheck --auto-accept`.",
+                            embedder.model, embedder.dims
+                        )
                     } else {
                         format!(
                             "It has no calibrated {} — the stages reading them stay off until \
@@ -4475,11 +4476,10 @@ reject: it was never true (retracted; the class learns)"
                 // Compares STORED vectors, so they must be the configured
                 // model's for its dup line to mean anything.
                 let e = embed::Embedder::default();
-                if let Some((m, d, i)) = embed::index_identity_mismatch(&conn, &e)? {
+                if let Some(said) = embed::stored_identity_problem(&conn, &e)? {
                     return Err(mecha_graph_core::Error::Embed(format!(
-                        "the stored vectors were written by '{m}' ({d} dims, '{i}'), not the \
-                         configured '{}' — re-embed (`mecha-graph embed --rebuild`) before \
-                         comparing them, or use --exact",
+                        "the stored vectors {said}, not the configured '{}' — re-embed \
+                         (`mecha-graph embed --rebuild`) before comparing them, or use --exact",
                         e.model
                     )));
                 }

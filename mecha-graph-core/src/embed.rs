@@ -243,8 +243,13 @@ impl Default for Embedder {
             .map(|c| c.llm)
             .unwrap_or_default();
         let model = crate::embed_model::configured_model(&cfg);
+        let dims = std::env::var("MECHA_GRAPH_EMBED_DIMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or(cfg.embed_dims)
+            .unwrap_or(DEFAULT_EMBED_DIMS);
         let thresholds =
-            crate::embed_model::resolve_thresholds(&model, &cfg, |k| std::env::var(k).ok());
+            crate::embed_model::resolve_thresholds(&model, dims, &cfg, |k| std::env::var(k).ok());
         Embedder {
             base_url: std::env::var("MECHA_GRAPH_EMBED_URL")
                 .ok()
@@ -252,11 +257,7 @@ impl Default for Embedder {
                 .unwrap_or_else(|| DEFAULT_EMBED_URL.to_string()),
             model,
             thresholds,
-            dims: std::env::var("MECHA_GRAPH_EMBED_DIMS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .or(cfg.embed_dims)
-                .unwrap_or(DEFAULT_EMBED_DIMS),
+            dims,
             max_chars: std::env::var("MECHA_GRAPH_EMBED_MAX_CHARS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -685,7 +686,11 @@ pub fn ensure_vec_dims(conn: &Connection, dims: usize) -> Result<bool> {
 /// Drop and recreate the three searchable vector tables, empty, at `dims`.
 /// What [`ensure_vec_dims`] does on a width change, and what
 /// `mecha-graph embed --rebuild` does when the width matches but the model
-/// or its prompt wording does not.
+/// or its prompt wording does not. Also clears the open cut records
+/// ([`EMBED_CUT_EVENT`]) in `event_log`, since the vectors they described
+/// are gone — reachable from `copy_all_tables` via `ensure_vec_dims`, where
+/// it runs on a fresh destination before the copy, so nothing copied is
+/// lost; keep that ordering.
 pub fn rebuild_vec_tables(conn: &Connection, dims: usize) -> Result<()> {
     conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS vec_episode;
@@ -1022,39 +1027,60 @@ pub fn index_identity_mismatch(
     Ok(get_embed_meta(conn)?.filter(|stored| *stored != current))
 }
 
-/// Why `embed` must not ADD `e`'s vectors beside the stored ones, if it
-/// must not — the stored vectors were written by another model, width or
-/// wording, or carry no recorded identity at all. Stricter than the readers'
-/// check ([`stored_vectors_note`]) on the unrecorded case, because a writer
-/// then stamps its own identity over them and every check downstream is
-/// satisfied by a claim nobody made: a snapshot older than `embed_meta`
-/// copies vectors and leaves the table empty, and so did an `embed`
-/// interrupted under the old write-at-the-end order. `None` when there is
-/// nothing stored, or what is stored is `e`'s own.
-pub fn why_not_add_to(conn: &Connection, e: &Embedder) -> Result<Option<String>> {
-    if !has_stored_vectors(conn)? {
-        return Ok(None);
-    }
+/// What is wrong with the stored vectors for `e`, as the tail of a
+/// sentence about them ("were written by …" / "carry no recorded
+/// identity …"), or `None` when they are `e`'s own or there are none.
+///
+/// **Unknown is not clean, for readers or writers.** Vectors with no
+/// recorded identity — a snapshot older than `embed_meta`, which
+/// `fork_db`/`decrypt` copy with the table empty, or an `embed` interrupted
+/// under the old write-at-the-end order — cannot be shown to share `e`'s
+/// geometry, so every reader and the writer treat them as another
+/// identity's (found on review). A recorded identity that differs is a
+/// problem even over empty tables, since the next vector would join it.
+pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option<String>> {
     Ok(match get_embed_meta(conn)? {
-        None => Some(
+        Some((m, d, i))
+            if (m.as_str(), d, i.as_str())
+                != (e.model.as_str(), e.dims, e.index_identity().as_str()) =>
+        {
+            Some(format!("were written by '{m}' ({d} dims, '{i}')"))
+        }
+        Some(_) => None,
+        None if has_stored_vectors(conn)? => Some(
             "carry no recorded identity (a snapshot older than `embed_meta`, or an embed \
              interrupted before it was written)"
                 .to_string(),
         ),
-        Some(_) => index_identity_mismatch(conn, e)?
-            .map(|(m, d, i)| format!("were written by '{m}' ({d} dims, '{i}')")),
+        None => None,
     })
 }
 
-/// Why `e` must not be used against the stored vectors, if it must not:
-/// they were written by another model, width or wording. `None` when they
-/// are its own (or nothing is recorded).
+/// Why `embed` must not ADD `e`'s vectors beside the stored ones, if it
+/// must not: [`stored_identity_problem`], over tables that hold something
+/// (an empty index cannot disagree with anything — `embed` then records
+/// `e`'s identity before its first vector).
+pub fn why_not_add_to(conn: &Connection, e: &Embedder) -> Result<Option<String>> {
+    if !has_stored_vectors(conn)? {
+        return Ok(None);
+    }
+    stored_identity_problem(conn, e)
+}
+
+/// Why `e` must not be used against the stored vectors, if it must not —
+/// [`stored_identity_problem`] as a reader's sentence. A store whose
+/// identity cannot be READ is a note too, never a pass: a check that could
+/// not run is not a check that passed.
 pub fn stored_vectors_note(conn: &Connection, e: &Embedder) -> Option<String> {
-    let (m, d, i) = index_identity_mismatch(conn, e).ok().flatten()?;
+    let said = match stored_identity_problem(conn, e) {
+        Ok(None) => return None,
+        Ok(Some(said)) => said,
+        Err(err) => format!("have an identity that could not be read ({err})"),
+    };
     Some(format!(
-        "the stored vectors were written by '{m}' ({d} dims, '{i}') but the configured \
-         embedder is '{}' ({} dims, '{}') — vector search and the kNN linker are off until \
-         `mecha-graph embed --rebuild` re-embeds them",
+        "the stored vectors {said}, but the configured embedder is '{}' ({} dims, '{}') — \
+         vector search and the kNN linker are off until `mecha-graph embed --rebuild` \
+         re-embeds them",
         e.model,
         e.dims,
         e.index_identity()
@@ -2080,7 +2106,7 @@ mod tests {
 
     /// `embed` adds to nothing it cannot name: stored vectors with no
     /// recorded identity are refused like another model's, never adopted —
-    /// while the readers keep treating "nothing recorded" as usable.
+    /// and the readers drop them the same way.
     #[test]
     fn embed_refuses_to_add_beside_unrecorded_vectors() {
         let conn = crate::db::open_memory().unwrap();
@@ -2105,10 +2131,10 @@ mod tests {
         conn.execute("DELETE FROM embed_meta", []).unwrap();
         let unknown = why_not_add_to(&conn, &e).unwrap().expect("unrecorded");
         assert!(unknown.contains("no recorded identity"), "{unknown}");
-        assert!(
-            stored_vectors_note(&conn, &e).is_none(),
-            "readers: unrecorded stays usable"
-        );
+        // Readers too: unknown is not clean.
+        let note = stored_vectors_note(&conn, &e).expect("readers refuse it as well");
+        assert!(note.contains("no recorded identity"), "{note}");
+        assert!(for_stored_vectors(&conn, Some(&e)).is_none());
 
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
         assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "its own");
