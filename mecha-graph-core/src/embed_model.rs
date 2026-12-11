@@ -189,15 +189,13 @@ pub struct KnownModel {
 /// unrelated ~0.28), where harrier's 0.80 would show nothing at all.
 pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
 
-/// Where calibration sweeps start for `name`, in hundredths.
-/// Keyed on (model, width, cap) like [`resolve_thresholds`]: a known model
-/// at a width or passage cap its lines were not measured at is swept as
-/// unmeasured, so the instrument that re-opens its stages can see a
-/// compressed scale.
-pub fn calibration_sweep_from_pct(name: &str, dims: usize, max_chars: usize) -> u32 {
-    // The sweep calibrates the statement lines, which no passage cap moves
-    // (`resolve_thresholds`): the width alone decides it.
-    let _ = max_chars;
+/// Where calibration sweeps start for `name`, in hundredths. Keyed on
+/// (model, width) like the statement lines it calibrates: a known model at
+/// a width its lines were not measured at is swept as unmeasured, so the
+/// instrument that re-opens its stages can see a compressed scale. The
+/// passage cap is not in the key: it moves only the kNN line, which the
+/// sweep does not calibrate.
+pub fn calibration_sweep_from_pct(name: &str, dims: usize) -> u32 {
     known_model(name)
         .filter(|m| m.native_dims == dims)
         .map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
@@ -598,24 +596,20 @@ mod tests {
     /// scale is unknown is swept from low enough to see its near-repeats.
     #[test]
     fn the_calibration_sweep_follows_the_model() {
-        assert_eq!(calibration_sweep_from_pct(HARRIER, 1024, 24_000), 80);
+        assert_eq!(calibration_sweep_from_pct(HARRIER, 1024), 80);
         assert_eq!(
-            calibration_sweep_from_pct(HARRIER, 512, 24_000),
+            calibration_sweep_from_pct(HARRIER, 512),
             50,
             "another width"
         );
         for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B] {
             assert_eq!(
-                calibration_sweep_from_pct(model, native(model), cap(model)),
+                calibration_sweep_from_pct(model, native(model)),
                 80,
                 "{model}"
             );
         }
-        assert_eq!(
-            calibration_sweep_from_pct("embed", 768, 24_000),
-            50,
-            "unknown"
-        );
+        assert_eq!(calibration_sweep_from_pct("embed", 768), 50, "unknown");
     }
 
     /// The other two carry their own measured lines at their own width —
@@ -662,10 +656,6 @@ mod tests {
         assert_eq!(resolve_max_chars(EMBEDDINGGEMMA_2, &zero, no_env), 8_000);
     }
 
-    fn cap(model: &str) -> usize {
-        known_model(model).map_or(24_000, |m| m.max_chars)
-    }
-
     /// A known model at a passage cap its lines were not measured at is
     /// unmeasured, exactly as at another width, and the message names the
     /// cap as the reason (review of #32). Its own cap, set explicitly, is
@@ -682,10 +672,7 @@ mod tests {
         assert_eq!(t.knn, None);
         assert_eq!(t.dup, EMBEDDINGGEMMA_2_THRESHOLDS.dup);
         assert_eq!(t.global_group, EMBEDDINGGEMMA_2_THRESHOLDS.global_group);
-        assert_eq!(
-            calibration_sweep_from_pct(EMBEDDINGGEMMA_2, 768, 24_000),
-            80
-        );
+        assert_eq!(calibration_sweep_from_pct(EMBEDDINGGEMMA_2, 768), 80);
         let flag = unset_message(EMBEDDINGGEMMA_2, 768, 24_000, Threshold::Flag, "x");
         assert!(!flag.contains("passage cap"), "{flag}");
         let env = |k: &str| (k == "MECHA_GRAPH_EMBED_MAX_CHARS").then(|| "8000".to_string());

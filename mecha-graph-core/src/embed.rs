@@ -1139,8 +1139,9 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
                         now
                     };
                     Some(format!(
-                        "were written by '{m}' at {was}, and the cap in force is {now}; set \
-                         [llm] embed_max_chars back to the cap they were written at, or"
+                        "were written by '{m}' at {was}, and the cap in force is {now} \
+                         (setting [llm] embed_max_chars back to the cap they were written at \
+                         would match them again)"
                     ))
                 }
                 _ => Some(format!("were written by '{m}' ({d} dims, '{i}')")),
@@ -1374,12 +1375,19 @@ fn live_vector_ref(conn: &Connection, r: &str) -> Result<Option<(String, i64)>> 
     Ok(present.then(|| (table.to_string(), id)))
 }
 
-/// How many cap-clip records are open, in one query. A record whose vector
-/// is gone is cleared with the vector (`store_vector`, a rebuild, `redact`'s
-/// purge), so the count matches [`outstanding_cut_records`]'s within a run.
+/// How many cap-clip records are open and still have their vector, in one
+/// query: the same live-vector check [`live_vector_ref`] makes per row, so a
+/// record whose vector was deleted and not yet re-embedded is not counted.
 pub fn capped_count(conn: &Connection) -> Result<usize> {
     let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM event_log WHERE kind = ?1 AND json_extract(payload, '$.by') = 'cap'",
+        "SELECT COUNT(*) FROM event_log e WHERE e.kind = ?1 \
+           AND json_extract(e.payload, '$.by') = 'cap' \
+           AND ((e.ref LIKE 'vec_episode:%' AND EXISTS (SELECT 1 FROM vec_episode \
+                   WHERE episode_id = CAST(substr(e.ref, 13) AS INTEGER))) \
+             OR (e.ref LIKE 'vec_fact:%' AND EXISTS (SELECT 1 FROM vec_fact \
+                   WHERE fact_id = CAST(substr(e.ref, 10) AS INTEGER))) \
+             OR (e.ref LIKE 'vec_rejected:%' AND EXISTS (SELECT 1 FROM vec_rejected \
+                   WHERE candidate_id = CAST(substr(e.ref, 14) AS INTEGER))))",
         params![EMBED_CUT_EVENT],
         |r| r.get(0),
     )?;
@@ -2459,6 +2467,13 @@ mod tests {
         // Named as a cap change, not as another model's vectors.
         assert!(said.contains("passage cap of 24,000"), "{said}");
         assert!(said.contains("the cap in force is 8000"), "{said}");
+        // Composed as a caller composes it: one well-formed sentence.
+        let note = stored_vectors_note(&conn, &capped).expect("a reader's note");
+        assert!(
+            !note.contains(", or,") && !note.contains("or, but"),
+            "{note}"
+        );
+        assert!(note.contains("would match them again), but"), "{note}");
         capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
         assert_eq!(capped.index_identity(), capped.style().index_identity());
     }
@@ -2636,6 +2651,12 @@ mod tests {
         assert!(out.cut.is_empty(), "{out:?}");
         assert_eq!(capped_count(&conn).unwrap(), 1);
         assert!(outstanding_server_cuts(&conn).unwrap().is_empty());
+        // A vector deleted and not yet re-embedded is not counted.
+        conn.execute("DELETE FROM vec_episode WHERE episode_id = ?1", [ids[2]])
+            .unwrap();
+        assert_eq!(capped_count(&conn).unwrap(), 0);
+        conn.execute("DELETE FROM vec_episode", []).unwrap();
+        embed_pending_episodes(&conn, &wide, 10, 8).unwrap();
         assert_eq!(
             outstanding_cut_records(&conn).unwrap(),
             vec![("vec_episode".to_string(), ids[2], true)]

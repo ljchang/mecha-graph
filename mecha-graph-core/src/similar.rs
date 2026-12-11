@@ -435,9 +435,9 @@ pub fn similar_to(
     let was_cut = |i: usize| cut.iter().any(|c| c.index == i);
     if let Some(c) = cut.iter().find(|c| c.index == seed_idx) {
         let why = if c.by_cap {
-            "longer than the passage cap ([llm] embed_max_chars). A longer cap takes the \
-             model's kNN line off the table until it is measured there, so judge this one \
-             alone"
+            "longer than the passage cap ([llm] embed_max_chars), so only its first \
+             characters were embedded (judge this one alone; a longer cap changes the \
+             store's identity, so it means `embed --rebuild`)"
         } else {
             "too long for the embedding server whole (raise the server's -ub / -c)"
         };
@@ -552,6 +552,9 @@ pub struct CalibrationReport {
     /// statement only shortened — the long ones, so a curve with many of
     /// these under-measures long statements.
     pub cut: usize,
+    /// Of `cut`, the ones clipped at the passage cap rather than refused by
+    /// the server: raising the server's batch does not reach them.
+    pub capped: usize,
     pub points: Vec<CalibrationPoint>,
     /// The same curve over pairs that share a (proposer, predicate) class
     /// — the within-class cascade's floor is judged by THESE, because in
@@ -638,11 +641,7 @@ pub fn calibrate_global_threshold(
     // The sweep follows the model: harrier's from 0.80, as it always was;
     // a model whose scale is not yet measured from lower, so the curve that
     // is meant to calibrate it can see where it puts near-repeats.
-    let from_pct = crate::embed_model::calibration_sweep_from_pct(
-        &embedder.model,
-        embedder.dims,
-        embedder.max_chars,
-    );
+    let from_pct = crate::embed_model::calibration_sweep_from_pct(&embedder.model, embedder.dims);
     let from = from_pct as f64 / 100.0;
 
     let mut sims: Vec<(f64, bool)> = Vec::new();
@@ -669,6 +668,7 @@ pub fn calibrate_global_threshold(
         sweep_from: from,
         verdicts: rows.len() - cut.len(),
         cut: cut.len(),
+        capped: cut.iter().filter(|c| c.by_cap).count(),
         points: calibration_points(&sims, from_pct),
         same_class_points: calibration_points(&same_class, from_pct),
         cross_class_points: calibration_points(&cross_class, from_pct),

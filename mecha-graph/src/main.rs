@@ -3984,11 +3984,19 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     "cascade agreement with {} human verdicts, by cosine floor:",
                     doc.verdicts
                 );
-                if doc.cut + ded.cut > 0 {
+                let refused = (doc.cut - doc.capped, ded.cut - ded.capped);
+                if refused.0 + refused.1 > 0 {
                     println!(
                         "  ({} document / {} dedup statements left off: too long for the \
                          embedding server whole)",
-                        doc.cut, ded.cut
+                        refused.0, refused.1
+                    );
+                }
+                if doc.capped + ded.capped > 0 {
+                    println!(
+                        "  ({} document / {} dedup statements left off: longer than the \
+                         passage cap, [llm] embed_max_chars)",
+                        doc.capped, ded.capped
                     );
                 }
                 let fmt = |p: &mecha_graph_core::similar::CalibrationPoint| match p.agreement {
