@@ -1640,30 +1640,37 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 ep.n, f.n, r.n
             );
             // A cut vector is stored as its passage's and the row is no
-            // longer pending, so this line is the cut's only record — loud,
-            // with the ids and the repair, and pinned for the nightly ALERT
+            // longer pending. Every cut still standing is re-reported on
+            // every run (`event_log`, kind `embed_cut`), not only tonight's,
+            // so the nightly ALERT repeats until the vector is repaired and
+            // the record outlives log rotation. Pinned for the ALERT
             // (`EMBED CUT — <n> `).
-            let n_cut = ep.cut.len() + f.cut.len() + r.cut.len();
-            if n_cut > 0 {
-                let ids = |what: &str, v: &[i64]| {
-                    (!v.is_empty()).then(|| {
-                        let list: Vec<String> = v.iter().map(|i| i.to_string()).collect();
-                        format!("{what} {}", list.join(", "))
-                    })
+            let open = embed::outstanding_cuts(&conn)?;
+            if !open.is_empty() {
+                let new = ep.cut.len() + f.cut.len() + r.cut.len();
+                let list = |table: &str, what: &str| {
+                    let ids: Vec<String> = open
+                        .iter()
+                        .filter(|(t, _)| t == table)
+                        .map(|(_, id)| id.to_string())
+                        .collect();
+                    (!ids.is_empty()).then(|| format!("{what} {}", ids.join(", ")))
                 };
                 let named: Vec<String> = [
-                    ids("episode", &ep.cut),
-                    ids("fact", &f.cut),
-                    ids("rejected candidate", &r.cut),
+                    list("vec_episode", "episode"),
+                    list("vec_fact", "fact"),
+                    list("vec_rejected", "rejected candidate"),
                 ]
                 .into_iter()
                 .flatten()
                 .collect();
                 println!(
-                    "EMBED CUT — {n_cut} vector(s) stored from a passage the server refused \
-                     whole and took only shortened ({}). To re-embed one whole, raise the \
-                     embedding server's -ub / -c, delete its row from vec_episode / vec_fact \
-                     / vec_rejected, and run `mecha-graph embed` again.",
+                    "EMBED CUT — {} stored vector(s) are of a passage the server refused whole \
+                     and took only shortened ({new} new this run): {}. To re-embed one whole, \
+                     raise the embedding server's -ub / -c, delete its row from vec_episode / \
+                     vec_fact / vec_rejected, and run `mecha-graph embed` again; the record \
+                     clears itself.",
+                    open.len(),
                     named.join("; ")
                 );
             }

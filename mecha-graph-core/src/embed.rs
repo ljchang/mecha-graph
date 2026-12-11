@@ -312,7 +312,7 @@ impl Embedder {
         &self,
         texts: &[String],
         task: EmbedTask,
-    ) -> Result<(Vec<Vec<f32>>, Vec<usize>)> {
+    ) -> Result<(Vec<Vec<f32>>, Vec<Cut>)> {
         let mut cut = vec![];
         let v = self.embed_at(texts, task, 0, texts.len(), &mut cut)?;
         Ok((v, cut))
@@ -326,7 +326,7 @@ impl Embedder {
         task: EmbedTask,
         offset: usize,
         total: usize,
-        cut: &mut Vec<usize>,
+        cut: &mut Vec<Cut>,
     ) -> Result<Vec<Vec<f32>>> {
         match self.embed_once(texts, task) {
             Ok(v) => Ok(v),
@@ -337,8 +337,12 @@ impl Embedder {
                 Ok(out)
             }
             Err(e) if texts.len() == 1 && is_too_long(&e) => {
-                let v = self.embed_shortened(&texts[0], task, offset, total, e)?;
-                cut.push(offset);
+                let (v, kept, of) = self.embed_shortened(&texts[0], task, offset, total, e)?;
+                cut.push(Cut {
+                    index: offset,
+                    kept,
+                    of,
+                });
                 Ok(v)
             }
             Err(e) => Err(e),
@@ -356,7 +360,7 @@ impl Embedder {
         index: usize,
         total: usize,
         first: Error,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<(Vec<Vec<f32>>, usize, usize)> {
         let chars: Vec<char> = text.chars().take(self.max_chars).collect();
         let original = chars.len();
         let mut keep = original;
@@ -378,7 +382,7 @@ impl Embedder {
                         index + 1,
                         keep as f64 * 100.0 / original.max(1) as f64,
                     );
-                    return Ok(v);
+                    return Ok((v, keep, original));
                 }
                 Err(e) if is_too_long(&e) => last = e,
                 Err(e) => return Err(e),
@@ -689,7 +693,8 @@ pub fn rebuild_vec_tables(conn: &Connection, dims: usize) -> Result<()> {
          DROP TABLE IF EXISTS vec_rejected;
          CREATE VIRTUAL TABLE vec_episode USING vec0(episode_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
          CREATE VIRTUAL TABLE vec_fact    USING vec0(fact_id    INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
-         CREATE VIRTUAL TABLE vec_rejected USING vec0(candidate_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);"
+         CREATE VIRTUAL TABLE vec_rejected USING vec0(candidate_id INTEGER PRIMARY KEY, embedding FLOAT[{dims}]);
+         DELETE FROM event_log WHERE kind = '{EMBED_CUT_EVENT}';"
     ))?;
     Ok(())
 }
@@ -779,12 +784,20 @@ pub fn embed_pending_rejects(
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
         let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
-        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
-        for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
-            conn.execute(
-                "INSERT OR REPLACE INTO vec_rejected (candidate_id, embedding) VALUES (?1, ?2)",
-                params![id, vec_to_json(vec)],
+        for (i, ((id, _), vec)) in chunk.iter().zip(vecs.iter()).enumerate() {
+            let c = cut.iter().find(|c| c.index == i);
+            store_vector(
+                conn,
+                "vec_rejected",
+                "candidate_id",
+                *id,
+                vec,
+                c,
+                &embedder.model,
             )?;
+            if c.is_some() {
+                out.cut.push(*id);
+            }
             out.n += 1;
         }
     }
@@ -1077,14 +1090,96 @@ fn vec_to_json(v: &[f32]) -> String {
 
 /// What a pass of `embed_pending_*` stored: how many vectors, and the row
 /// ids among them whose passage the server refused whole and took only
-/// after a cut ([`Embedder::embed_noting_cuts`]). Those rows are no longer
-/// pending, so this list is their only record: deleting one's vector row
-/// and re-running `embed` (after raising the server's `-ub` / `-c`) re-embeds
-/// it whole.
+/// after a cut ([`Embedder::embed_noting_cuts`]). Each cut is also recorded
+/// durably ([`EMBED_CUT_EVENT`]), because the row is no longer pending and
+/// a log line ages out; see [`outstanding_cuts`].
 #[derive(Debug, Default, PartialEq)]
 pub struct Embedded {
     pub n: usize,
     pub cut: Vec<i64>,
+}
+
+/// One input stored from a shortened passage: its position in the batch,
+/// and how many of its characters the server finally took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    pub index: usize,
+    pub kept: usize,
+    pub of: usize,
+}
+
+/// The `event_log` kind recording a stored vector that is of a shortened
+/// passage, `ref` = `<vec table>:<row id>`. It lives as long as that vector
+/// does: storing a whole vector for the row clears it, and so does a
+/// rebuild — so the open records are exactly the vectors still cut, and
+/// `embed` re-reports them on every run until they are repaired. Ids and
+/// sizes only, never the passage.
+pub const EMBED_CUT_EVENT: &str = "embed_cut";
+
+/// Store one vector, and keep its cut record true: cleared when the vector
+/// is whole, written when it is of a shortened passage.
+fn store_vector(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    id: i64,
+    vec: &[f32],
+    cut: Option<&Cut>,
+    model: &str,
+) -> Result<()> {
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO {table} ({col}, embedding) VALUES (?1, ?2)"),
+        params![id, vec_to_json(vec)],
+    )?;
+    let r#ref = format!("{table}:{id}");
+    conn.execute(
+        "DELETE FROM event_log WHERE kind = ?1 AND ref = ?2",
+        params![EMBED_CUT_EVENT, r#ref],
+    )?;
+    if let Some(c) = cut {
+        let payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+        crate::ledger::log_event(
+            conn,
+            EMBED_CUT_EVENT,
+            Some(&r#ref),
+            Some(&payload.to_string()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Every stored vector that is still of a shortened passage, as
+/// (`vec_episode` | `vec_fact` | `vec_rejected`, row id) — a record whose
+/// vector is gone (deleted for repair, redacted) no longer counts.
+pub fn outstanding_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let refs: Vec<String> = conn
+        .prepare("SELECT ref FROM event_log WHERE kind = ?1 ORDER BY id")?
+        .query_map(params![EMBED_CUT_EVENT], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = vec![];
+    for r in refs {
+        let Some((table, id)) = r.split_once(':') else {
+            continue;
+        };
+        let col = match table {
+            "vec_episode" => "episode_id",
+            "vec_fact" => "fact_id",
+            "vec_rejected" => "candidate_id",
+            _ => continue,
+        };
+        let Ok(id) = id.parse::<i64>() else {
+            continue;
+        };
+        let present: bool = conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
+            params![id],
+            |r| r.get(0),
+        )?;
+        if present {
+            out.push((table.to_string(), id));
+        }
+    }
+    Ok(out)
 }
 
 /// Embed episodes that don't yet have a vector.
@@ -1107,12 +1202,20 @@ pub fn embed_pending_episodes(
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, b)| b.clone()).collect();
         let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
-        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
-        for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
-            conn.execute(
-                "INSERT OR REPLACE INTO vec_episode (episode_id, embedding) VALUES (?1, ?2)",
-                params![id, vec_to_json(vec)],
+        for (i, ((id, _), vec)) in chunk.iter().zip(vecs.iter()).enumerate() {
+            let c = cut.iter().find(|c| c.index == i);
+            store_vector(
+                conn,
+                "vec_episode",
+                "episode_id",
+                *id,
+                vec,
+                c,
+                &embedder.model,
             )?;
+            if c.is_some() {
+                out.cut.push(*id);
+            }
             out.n += 1;
         }
     }
@@ -1139,12 +1242,12 @@ pub fn embed_pending_facts(
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
         let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
-        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
-        for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
-            conn.execute(
-                "INSERT OR REPLACE INTO vec_fact (fact_id, embedding) VALUES (?1, ?2)",
-                params![id, vec_to_json(vec)],
-            )?;
+        for (i, ((id, _), vec)) in chunk.iter().zip(vecs.iter()).enumerate() {
+            let c = cut.iter().find(|c| c.index == i);
+            store_vector(conn, "vec_fact", "fact_id", *id, vec, c, &embedder.model)?;
+            if c.is_some() {
+                out.cut.push(*id);
+            }
             out.n += 1;
         }
     }
@@ -2179,7 +2282,9 @@ mod tests {
         let e = sized_embedder(url);
         let texts = vec!["a".repeat(80), "b".repeat(300), "c".repeat(80)];
         let (v, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
-        assert_eq!((v.len(), cut), (3, vec![1]));
+        assert_eq!(v.len(), 3);
+        assert_eq!(cut.iter().map(|c| c.index).collect::<Vec<_>>(), vec![1]);
+        assert!(cut[0].kept < cut[0].of && cut[0].of == 300, "{cut:?}");
         let fits = vec!["a".repeat(80), "c".repeat(80)];
         let (_, cut) = e.embed_noting_cuts(&fits, EmbedTask::Document).unwrap();
         assert!(cut.is_empty());
@@ -2227,8 +2332,45 @@ mod tests {
                 cut: vec![ids[1]]
             }
         );
-        // And the row is stored, so it is not pending any more.
+        // And the row is stored, so it is not pending any more — which is
+        // why the cut is recorded where it outlives tonight's log.
         assert_eq!(embed_pending_episodes(&conn, &e, 10, 8).unwrap().n, 0);
+        let open = vec![("vec_episode".to_string(), ids[1])];
+        assert_eq!(outstanding_cuts(&conn).unwrap(), open);
+
+        // The repair: delete its vector and embed again against a server
+        // that takes it whole — the record clears itself.
+        conn.execute(
+            "DELETE FROM vec_episode WHERE episode_id = ?1",
+            params![ids[1]],
+        )
+        .unwrap();
+        assert!(
+            outstanding_cuts(&conn).unwrap().is_empty(),
+            "no vector, no open cut"
+        );
+        let (whole, _) = size_limited_server(100_000, 100_000, true);
+        let e2 = sized_embedder(whole);
+        assert_eq!(
+            embed_pending_episodes(&conn, &e2, 10, 8).unwrap(),
+            Embedded { n: 1, cut: vec![] }
+        );
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_log WHERE kind = ?1",
+                params![EMBED_CUT_EVENT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "a whole vector clears its cut record");
+
+        // And a rebuild clears every record with the vectors they described.
+        let (url, _) = size_limited_server(100, 100_000, true);
+        conn.execute("DELETE FROM vec_episode", []).unwrap();
+        embed_pending_episodes(&conn, &sized_embedder(url), 10, 8).unwrap();
+        assert_eq!(outstanding_cuts(&conn).unwrap().len(), 1);
+        rebuild_vec_tables(&conn, 4).unwrap();
+        assert!(outstanding_cuts(&conn).unwrap().is_empty());
     }
 
     /// A single input past the context is cut too — the same cure.

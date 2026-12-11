@@ -662,6 +662,11 @@ pub fn precheck_pending_with(
         triage,
     } = opts;
     let mut auto_accept = auto_accept;
+    // What the caller asked for, before the gate below may turn it off:
+    // whether candidates are embedded at all follows the request, so a
+    // missing flag line does not also silence the dup lanes that ARE
+    // calibrated (found on review).
+    let auto_accept_asked = auto_accept;
     let mut report = PrecheckReport::default();
 
     // The semantic tiers read cosines on the configured model's scale, so
@@ -940,7 +945,7 @@ pub fn precheck_pending_with(
     // and stops asking (one timeout, not one per remaining chunk).
     const EMBED_CHUNK: usize = 256;
     let cand_vecs: Vec<Option<Vec<f32>>> = match embedder {
-        Some(e) if !fact_vecs.is_empty() || auto_accept => {
+        Some(e) if !fact_vecs.is_empty() || auto_accept_asked => {
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(statements.len());
             for chunk in statements.chunks(EMBED_CHUNK) {
                 if report.semantic_skipped {

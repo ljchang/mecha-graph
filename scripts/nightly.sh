@@ -234,8 +234,9 @@ if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
     EMBED_FROM=$(( $(wc -l <"$LOG") + 1 ))
     run "$PKG" embed
     # A passage the server refused whole is cut and its vector stored as the
-    # passage's; the row is no longer pending, so tonight's line is the only
-    # record of which ones. Pinned to main.rs's `EMBED CUT — <n> ` line.
+    # passage's; the row is no longer pending. embed re-reports every cut
+    # still standing (recorded in event_log) on every run, so this ALERT
+    # repeats until they are repaired. Pinned to main.rs's `EMBED CUT — <n> `.
     EMBED_CUT="$(tail -n +"$EMBED_FROM" "$LOG" \
         | sed -n 's/^EMBED CUT — \([0-9]*\) .*/\1/p' | tail -n 1)"
     EXTRACT_ARGS=(--limit "$EXTRACT_LIMIT" --model "$EXTRACT_MODEL")
@@ -336,7 +337,7 @@ case "$NIGHTLY_ENV_STATUS" in
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
 esac
 if [ -n "${EMBED_CUT:-}" ]; then
-    STALE="${STALE:+$STALE; }embed stored ${EMBED_CUT} vector(s) from shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
+    STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
 fi
 case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;

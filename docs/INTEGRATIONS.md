@@ -237,10 +237,13 @@ isolated.
   and retried — in proportion to the sizes the refusal states, else by
   half, at most six times — and the cut is logged with the input's position
   and sizes (never its text); a multi-input batch splits first. A cut
-  vector is stored as the passage's, so the row is no longer pending:
-  `embed` ends with `EMBED CUT — <n> …` naming the rows, and `nightly.sh`
-  raises an ALERT on it. To re-embed one whole, raise `-ub` / `-c`, delete
-  its row from `vec_episode` / `vec_fact` / `vec_rejected`, and run `embed`.
+  vector is stored as the passage's, so the row is no longer pending; the
+  cut is recorded in `event_log` (kind `embed_cut`, ids and sizes only)
+  for as long as that vector stands, and every `embed` ends with
+  `EMBED CUT — <n> …` naming every such row — `nightly.sh` raises an ALERT
+  on it each night until they are repaired. To re-embed one whole, raise
+  `-ub` / `-c`, delete its row from `vec_episode` / `vec_fact` /
+  `vec_rejected`, and run `embed`; the record clears itself.
 
 mecha's `docs/LLAMA-SERVER.md` is the full operational reference: slot
 geometry, KV arithmetic, the measured `-np` table, and the request contract.

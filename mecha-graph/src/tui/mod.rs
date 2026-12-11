@@ -939,15 +939,21 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
         Err(e) => return Err(e),
     };
     // "semantic" only when a vector arm actually ran — never over keyword
-    // results, which would be a claim, not just silence.
-    app.search.mode = if embedder.is_some() && semantic_failed.is_none() {
-        "semantic"
-    } else {
-        "live"
-    };
+    // results, which would be a claim, not just silence. The router drops
+    // the arm itself over another model's stored vectors and says so in
+    // the pack; its warning goes to a stderr the alternate screen hides,
+    // so the status line is the only place the owner can see it (found on
+    // review).
+    let stale = pack.vector_search_off.clone();
+    app.search.mode = search_mode(embedder.is_some(), semantic_failed.is_some(), &pack);
     app.status = match (&semantic_failed, unavailable) {
         (Some(e), _) => format!(
             "semantic search failed ({e}) — showing {} keyword items instead",
+            pack.items.len()
+        ),
+        (None, false) if stale.is_some() => format!(
+            "keyword only — {}; showing {} keyword items",
+            stale.as_deref().unwrap_or_default(),
             pack.items.len()
         ),
         (None, true) => format!("{why}; showing {} keyword items", pack.items.len()),
@@ -967,6 +973,17 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
     });
     app.search.pack = Some(pack);
     Ok(())
+}
+
+/// The search view's mode word: `semantic` only when a vector arm ran —
+/// an embedder was asked, did not fail, and the pack does not say the
+/// router dropped the arm over another model's vectors.
+fn search_mode(asked: bool, failed: bool, pack: &router::ContextPack) -> &'static str {
+    if asked && !failed && pack.vector_search_off.is_none() {
+        "semantic"
+    } else {
+        "live"
+    }
 }
 
 // ─── Data plumbing ───────────────────────────────────────────────────────────
@@ -4468,4 +4485,40 @@ fn draw_stats(f: &mut Frame, app: &mut App, area: Rect) {
     .wrap(Wrap { trim: false })
     .block(Block::default().borders(Borders::ALL).title(" health "));
     f.render_widget(para, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(off: Option<&str>) -> router::ContextPack {
+        router::ContextPack {
+            v: 1,
+            query: "q".into(),
+            intent: router::Intent::Recall,
+            entities: vec![],
+            tags: vec![],
+            ambiguous: vec![],
+            items: vec![],
+            truncated: false,
+            budget_tokens: 0,
+            generated_at: mecha_graph_core::ids::now(),
+            scope: router::Scope::Both,
+            sources: vec![],
+            window: None,
+            flags: vec![],
+            vector_search_off: off.map(str::to_string),
+        }
+    }
+
+    /// A pack ranked by keywords alone is never called semantic: not when
+    /// the embed failed, and not when the router dropped the vector arm
+    /// over another model's stored vectors.
+    #[test]
+    fn a_keyword_only_pack_is_never_called_semantic() {
+        assert_eq!(search_mode(true, false, &pack(None)), "semantic");
+        assert_eq!(search_mode(false, false, &pack(None)), "live");
+        assert_eq!(search_mode(true, true, &pack(None)), "live");
+        assert_eq!(search_mode(true, false, &pack(Some("stale index"))), "live");
+    }
 }

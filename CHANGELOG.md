@@ -207,9 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to process`; that, and a single input past the context, now cut the input
   (in proportion to the stated sizes, else by half; at most six times) and
   log which input and how far. A multi-input batch still splits first. A
-  cut vector is stored as its passage's, so `embed` ends with an
-  `EMBED CUT — <n>` line naming the rows and the repair, and `nightly.sh`
-  raises an ALERT on it.
+  cut vector is stored as its passage's, so the cut is recorded in
+  `event_log` (`embed_cut`) for as long as that vector stands, every
+  `embed` ends with an `EMBED CUT — <n>` line naming each such row and the
+  repair, and `nightly.sh` raises an ALERT on it until they are repaired.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could
