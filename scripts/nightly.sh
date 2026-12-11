@@ -230,7 +230,14 @@ done
     log "GPU free after ${waited}m wait (${GPU_UTIL}%) — proceeding"
 
 if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
+    # Where embed's output starts, for the cut alarm below.
+    EMBED_FROM=$(( $(wc -l <"$LOG") + 1 ))
     run "$PKG" embed
+    # A passage the server refused whole is cut and its vector stored as the
+    # passage's; the row is no longer pending, so tonight's line is the only
+    # record of which ones. Pinned to main.rs's `EMBED CUT — <n> ` line.
+    EMBED_CUT="$(tail -n +"$EMBED_FROM" "$LOG" \
+        | sed -n 's/^EMBED CUT — \([0-9]*\) .*/\1/p' | tail -n 1)"
     EXTRACT_ARGS=(--limit "$EXTRACT_LIMIT" --model "$EXTRACT_MODEL")
     for src in $EXTRACT_EXCLUDE; do EXTRACT_ARGS+=(--exclude-source "$src"); done
     EXTRACT_FROM=$(( $(wc -l <"$LOG") + 1 ))
@@ -328,6 +335,9 @@ case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
 esac
+if [ -n "${EMBED_CUT:-}" ]; then
+    STALE="${STALE:+$STALE; }embed stored ${EMBED_CUT} vector(s) from shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
+fi
 case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;
     *) STALE="${STALE:+$STALE; }extract charged $EXTRACT_CHARGED episode(s) as their own failure (\`mecha-graph extract --charged\` lists them with why; \`extract --episode <id>\` re-runs one)" ;;

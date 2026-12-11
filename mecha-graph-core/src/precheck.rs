@@ -670,8 +670,20 @@ pub fn precheck_pending_with(
     // different identity switch off all of them. Auto-accept rests on the
     // dup and flag tiers having found nothing, so it goes too when either
     // cannot run: "nothing similar" from a tier that never looked is not a
-    // finding. (With no embedder at all, nothing here changes: that case
-    // has its own marker, and its own message in the CLI.)
+    // finding.
+    //
+    // **No embedder at all (server down), or a mid-run embed failure
+    // (`semantic_skipped`), is deliberately NOT folded in here**, though it
+    // is just as blind: that behaviour predates this gate and is left as it
+    // was. The difference that kept it apart is durability — an outage is
+    // transient and loud (its own marker, `SEMANTIC TIERS SKIPPED` /
+    // `embedding server unreachable`, which both nightlies ALERT on),
+    // while an unset threshold or a stale index is permanent until someone
+    // acts, and would bank blind every night. Whether an outage night
+    // should also stop banking (and so lose that night's vet verdicts,
+    // which nothing else consumes) is the owner's call, not a side effect
+    // of this change. The exact-text lanes and the ladder rungs still guard
+    // that night.
     let mut embedder = embedder;
     let (mut dup_th, mut flag_th, mut rest_th) = (None, None, None);
     if let Some(e) = embedder {

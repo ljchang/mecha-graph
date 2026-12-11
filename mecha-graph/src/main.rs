@@ -1626,16 +1626,47 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     }
                 );
             }
-            let n_ep = embed::embed_pending_episodes(&conn, &embedder, limit, batch)?;
-            let n_f = embed::embed_pending_facts(&conn, &embedder, limit, batch)?;
-            let n_r = embed::embed_pending_rejects(&conn, &embedder, limit, batch)?;
+            let ep = embed::embed_pending_episodes(&conn, &embedder, limit, batch)?;
+            let f = embed::embed_pending_facts(&conn, &embedder, limit, batch)?;
+            let r = embed::embed_pending_rejects(&conn, &embedder, limit, batch)?;
             embed::set_embed_meta(
                 &conn,
                 &embedder.model,
                 embedder.dims,
                 &embedder.index_identity(),
             )?;
-            println!("embedded {n_ep} episodes, {n_f} facts, {n_r} rejected statements");
+            println!(
+                "embedded {} episodes, {} facts, {} rejected statements",
+                ep.n, f.n, r.n
+            );
+            // A cut vector is stored as its passage's and the row is no
+            // longer pending, so this line is the cut's only record — loud,
+            // with the ids and the repair, and pinned for the nightly ALERT
+            // (`EMBED CUT — <n> `).
+            let n_cut = ep.cut.len() + f.cut.len() + r.cut.len();
+            if n_cut > 0 {
+                let ids = |what: &str, v: &[i64]| {
+                    (!v.is_empty()).then(|| {
+                        let list: Vec<String> = v.iter().map(|i| i.to_string()).collect();
+                        format!("{what} {}", list.join(", "))
+                    })
+                };
+                let named: Vec<String> = [
+                    ids("episode", &ep.cut),
+                    ids("fact", &f.cut),
+                    ids("rejected candidate", &r.cut),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                println!(
+                    "EMBED CUT — {n_cut} vector(s) stored from a passage the server refused \
+                     whole and took only shortened ({}). To re-embed one whole, raise the \
+                     embedding server's -ub / -c, delete its row from vec_episode / vec_fact \
+                     / vec_rejected, and run `mecha-graph embed` again.",
+                    named.join("; ")
+                );
+            }
         }
 
         Command::Query { query, k, budget, private, as_of, scope, sources, since, until } => {

@@ -184,26 +184,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the kNN tier; and the grouping and `--like` verbs, which ask for
   `--threshold`. Behaviour on harrier is unchanged, including its recorded
   index identity and its candidate-vector cache keys.
-- **`embed_meta` is checked, not only written.** Its `instruction` column
-  now records the prompt style's document wording (harrier's stays
+- **`embed_meta` is checked, not only written.** Its `instruction`
+  column now records the prompt style's document wording (harrier's stays
   `document`), and `mecha-graph embed` refuses to add vectors to tables of
-  another identity at the same width, or of none recorded (a pre-`embed_meta`
-  snapshot) — `embed --rebuild` drops and re-embeds
-  — while precheck turns its semantic tiers and auto-accept off,
+  another identity at the same width, or of none recorded (a
+  pre-`embed_meta` snapshot) — `embed --rebuild` drops and re-embeds —
+  while precheck turns its semantic tiers and auto-accept off,
   `dedupe-facts` refuses, and vector search and the kNN linker drop out
-  (keyword search answers alone, with a warning, and the context pack
-  carries `vector_search_off`) rather than compare two models' vectors.
+  (keyword search answers alone, with a warning, and a recall's context
+  pack carries `vector_search_off`) rather than compare two models'
+  vectors. `embed` records the identity before its first vector, so an
+  interrupted re-embed resumes rather than refusing itself.
   `calibrate-groups` sweeps from 0.50 for a model not yet measured (0.80
-  for harrier, as before), so the tool meant to calibrate it can see where
-  it puts near-repeats; `nightly-mecha.sh` raises the same ALERT as
-  `nightly.sh` on `SEMANTIC TIERS OFF —`. `embed` records the identity before its first vector, so
-  an interrupted re-embed resumes rather than refusing itself.
+  for harrier, as before) and records the model and sweep start in its
+  report; `nightly-mecha.sh` raises the same ALERT as `nightly.sh` on
+  `SEMANTIC TIERS OFF —`. A flag or restatement line set at or above the
+  dup line could never fire, so it is refused back to unset, with a
+  warning.
 - **A passage the embedding server refuses as too long is cut and retried,
   not fatal.** A bidirectional model needs each input whole in one physical
   batch, and llama-server answers HTTP 500 `input (N tokens) is too large
   to process`; that, and a single input past the context, now cut the input
   (in proportion to the stated sizes, else by half; at most six times) and
-  log which input and how far. A multi-input batch still splits first.
+  log which input and how far. A multi-input batch still splits first. A
+  cut vector is stored as its passage's, so `embed` ends with an
+  `EMBED CUT — <n>` line naming the rows and the repair, and `nightly.sh`
+  raises an ALERT on it.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could

@@ -328,6 +328,29 @@ pub fn resolve_thresholds(
             *out.slot(t) = Some(v);
         }
     }
+    // The lines precheck reads are an ORDER, not five numbers: the dup arm
+    // is tested first, so a flag line at or above the dup line is never
+    // reached, and a restatement band [restatement, dup) at or above it is
+    // empty. Either way a lane reports zeros forever while looking
+    // configured — so an inverted line is refused back to unset, which
+    // turns the lane off loudly (and auto-accept with it) instead.
+    // Harrier's constants were ordered by their literals; five hand-set
+    // keys on a new scale are not (found on review).
+    if let Some(dup) = out.dup {
+        for t in [Threshold::Flag, Threshold::Restatement] {
+            if let Some(v) = out.get(t).filter(|v| *v >= dup) {
+                warn_once(&format!("order:{}={v}>={dup}", t.config_key()), || {
+                    format!(
+                        "mecha-graph: {} {v} is not below {} {dup} — the lane could never \
+                             fire, so it is treated as unset (check [llm] / the env vars)",
+                        t.config_key(),
+                        Threshold::Dup.config_key()
+                    )
+                });
+                *out.slot(t) = None;
+            }
+        }
+    }
     out
 }
 
@@ -412,6 +435,36 @@ mod tests {
         for model in [EMBEDDINGGEMMA_2, WEMM_OMNI_5B, "embed"] {
             assert_eq!(calibration_sweep_from_pct(model), 50, "{model}");
         }
+    }
+
+    /// A flag or restatement line at or above the dup line could never
+    /// fire; it is refused back to unset, so its lane goes off loudly.
+    #[test]
+    fn an_inverted_line_is_refused_to_unset() {
+        let cfg = LlmConfig {
+            embed_dup_threshold: Some(0.88),
+            embed_flag_threshold: Some(0.90),
+            embed_restatement_threshold: Some(0.88),
+            ..Default::default()
+        };
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, &cfg, |_| None);
+        assert_eq!((t.dup, t.flag, t.restatement), (Some(0.88), None, None));
+        let ordered = LlmConfig {
+            embed_dup_threshold: Some(0.88),
+            embed_flag_threshold: Some(0.70),
+            embed_restatement_threshold: Some(0.80),
+            ..Default::default()
+        };
+        let t = resolve_thresholds(EMBEDDINGGEMMA_2, &ordered, |_| None);
+        assert_eq!(
+            (t.dup, t.flag, t.restatement),
+            (Some(0.88), Some(0.70), Some(0.80))
+        );
+        // Harrier's own lines pass their own check.
+        assert_eq!(
+            resolve_thresholds(HARRIER, &LlmConfig::default(), |_| None),
+            HARRIER_THRESHOLDS
+        );
     }
 
     #[test]

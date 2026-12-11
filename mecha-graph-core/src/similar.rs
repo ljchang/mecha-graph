@@ -504,6 +504,11 @@ pub struct CalibrationPoint {
 pub struct CalibrationReport {
     /// Which embedding space produced the vectors ("document" | "dedup").
     pub task: String,
+    /// The embedding model whose cosines these are, and where its sweep
+    /// starts: a saved curve is only comparable with another of the same
+    /// model, and a 0.50 start is a model not yet measured.
+    pub model: String,
+    pub sweep_from: f64,
     /// Decided human verdicts the curve rests on (after the cap).
     pub verdicts: usize,
     pub points: Vec<CalibrationPoint>,
@@ -612,6 +617,8 @@ pub fn calibrate_global_threshold(
 
     Ok(CalibrationReport {
         task: task.tag().to_string(),
+        model: embedder.model.clone(),
+        sweep_from: from,
         verdicts: rows.len(),
         points: calibration_points(&sims, from_pct),
         same_class_points: calibration_points(&same_class, from_pct),

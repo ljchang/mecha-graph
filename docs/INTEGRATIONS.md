@@ -217,11 +217,16 @@ isolated.
   nightly.sh raises an ALERT on it; the kNN linker stages nothing; the CLI's
   grouping and `--like` verbs refuse unless given `--threshold`; the TUI's
   group view says which key to set. A value outside [-1, 1] is ignored with
-  a warning. Measure on your own store (`dedupe-facts --threshold`,
+  a warning, and so is a flag or restatement line at or above the dup line
+  (the dup arm is tested first, so such a lane could never fire). Measure on your own store (`dedupe-facts --threshold`,
   `calibrate-groups`, whose sweep starts at 0.80 for harrier and at 0.50 for
   a model not yet measured) before setting one, and before
   `precheck --auto-accept`. `nightly.sh` and `nightly-mecha.sh` both raise an
-  ALERT on `SEMANTIC TIERS OFF —`.
+  ALERT on `SEMANTIC TIERS OFF —`. An install that never set `embed_model`
+  recorded its index as the placeholder `embed`; writing the real name in
+  to get its thresholds costs one `embed --rebuild` (the placeholder could
+  have been any model), and "put the old model back" means unsetting the
+  key again.
 - Serve an embedder with
   `llama-server -m <gguf> --port 8081 --embeddings --pooling last --embd-normalize 2`.
   `--pooling last` is for the causal (decoder-only) embedders — harrier and
@@ -231,7 +236,11 @@ isolated.
   (`too large to process … physical batch size`, or past the context) is cut
   and retried — in proportion to the sizes the refusal states, else by
   half, at most six times — and the cut is logged with the input's position
-  and opening words; a multi-input batch splits first.
+  and sizes (never its text); a multi-input batch splits first. A cut
+  vector is stored as the passage's, so the row is no longer pending:
+  `embed` ends with `EMBED CUT — <n> …` naming the rows, and `nightly.sh`
+  raises an ALERT on it. To re-embed one whole, raise `-ub` / `-c`, delete
+  its row from `vec_episode` / `vec_fact` / `vec_rejected`, and run `embed`.
 
 mecha's `docs/LLAMA-SERVER.md` is the full operational reference: slot
 geometry, KV arithmetic, the measured `-np` table, and the request contract.

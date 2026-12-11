@@ -300,7 +300,22 @@ impl Embedder {
     /// part is a worse vector of that passage; aborting a corpus-wide embed
     /// over it left a half-written index that still answered queries.
     pub fn embed(&self, texts: &[String], task: EmbedTask) -> Result<Vec<Vec<f32>>> {
-        self.embed_at(texts, task, 0, texts.len())
+        self.embed_noting_cuts(texts, task).map(|(v, _)| v)
+    }
+
+    /// [`Embedder::embed`], also saying which inputs (by position in
+    /// `texts`) were cut to fit. For the writers that store vectors: a cut
+    /// passage's vector is stored as the passage's, and the row is then no
+    /// longer pending — so the cut must leave a record the caller can
+    /// report, or raising the server's batch size later never repairs it.
+    pub fn embed_noting_cuts(
+        &self,
+        texts: &[String],
+        task: EmbedTask,
+    ) -> Result<(Vec<Vec<f32>>, Vec<usize>)> {
+        let mut cut = vec![];
+        let v = self.embed_at(texts, task, 0, texts.len(), &mut cut)?;
+        Ok((v, cut))
     }
 
     /// `embed`, knowing where `texts` sits in the caller's batch so a cut
@@ -311,17 +326,20 @@ impl Embedder {
         task: EmbedTask,
         offset: usize,
         total: usize,
+        cut: &mut Vec<usize>,
     ) -> Result<Vec<Vec<f32>>> {
         match self.embed_once(texts, task) {
             Ok(v) => Ok(v),
             Err(e) if texts.len() > 1 && is_too_long(&e) => {
                 let mid = texts.len() / 2;
-                let mut out = self.embed_at(&texts[..mid], task, offset, total)?;
-                out.extend(self.embed_at(&texts[mid..], task, offset + mid, total)?);
+                let mut out = self.embed_at(&texts[..mid], task, offset, total, cut)?;
+                out.extend(self.embed_at(&texts[mid..], task, offset + mid, total, cut)?);
                 Ok(out)
             }
             Err(e) if texts.len() == 1 && is_too_long(&e) => {
-                self.embed_shortened(&texts[0], task, offset, total, e)
+                let v = self.embed_shortened(&texts[0], task, offset, total, e)?;
+                cut.push(offset);
+                Ok(v)
             }
             Err(e) => Err(e),
         }
@@ -352,12 +370,13 @@ impl Embedder {
             let shortened: String = chars[..keep].iter().collect();
             match self.embed_once(std::slice::from_ref(&shortened), task) {
                 Ok(v) => {
+                    // Position and sizes only, never the passage: this lands
+                    // in the nightly log, and the writer reports the row id.
                     eprintln!(
                         "embed: input {} of {total} refused as too long; kept its first {keep} \
-                         of {original} chars ({:.0}%) after {cut} cut(s) — «{}»",
+                         of {original} chars ({:.0}%) after {cut} cut(s)",
                         index + 1,
                         keep as f64 * 100.0 / original.max(1) as f64,
-                        preview(text)
                     );
                     return Ok(v);
                 }
@@ -612,21 +631,6 @@ fn next_keep(keep: usize, refusal: &Error) -> usize {
     }
 }
 
-/// The start of an input, one line, for a log that has to say which input
-/// was cut.
-fn preview(text: &str) -> String {
-    let one_line: String = text
-        .chars()
-        .take(60)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if text.chars().count() > 60 {
-        format!("{one_line}…")
-    } else {
-        one_line
-    }
-}
-
 /// The declared width of the vector tables, read back out of the schema. The
 /// table is the source of truth: a constant beside it can be, and was, wrong.
 pub fn declared_vec_dims(conn: &Connection) -> Result<Option<usize>> {
@@ -755,7 +759,7 @@ pub fn embed_pending_rejects(
     embedder: &Embedder,
     limit: usize,
     batch_size: usize,
-) -> Result<usize> {
+) -> Result<Embedded> {
     ensure_vec_rejected(conn)?;
     let mut stmt = conn.prepare(&format!(
         "SELECT c.id, json_extract(c.payload, '$.statement') AS stmt
@@ -771,19 +775,20 @@ pub fn embed_pending_rejects(
         .query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get("stmt")?)))?
         .collect::<std::result::Result<_, _>>()?;
 
-    let mut total = 0;
+    let mut out = Embedded::default();
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
-        let vecs = embedder.embed(&texts, EmbedTask::Document)?;
+        let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
+        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
         for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
             conn.execute(
                 "INSERT OR REPLACE INTO vec_rejected (candidate_id, embedding) VALUES (?1, ?2)",
                 params![id, vec_to_json(vec)],
             )?;
-            total += 1;
+            out.n += 1;
         }
     }
-    Ok(total)
+    Ok(out)
 }
 
 /// What a cached candidate vector is keyed on: everything that decides what
@@ -1070,13 +1075,25 @@ fn vec_to_json(v: &[f32]) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Embed episodes that don't yet have a vector. Returns count embedded.
+/// What a pass of `embed_pending_*` stored: how many vectors, and the row
+/// ids among them whose passage the server refused whole and took only
+/// after a cut ([`Embedder::embed_noting_cuts`]). Those rows are no longer
+/// pending, so this list is their only record: deleting one's vector row
+/// and re-running `embed` (after raising the server's `-ub` / `-c`) re-embeds
+/// it whole.
+#[derive(Debug, Default, PartialEq)]
+pub struct Embedded {
+    pub n: usize,
+    pub cut: Vec<i64>,
+}
+
+/// Embed episodes that don't yet have a vector.
 pub fn embed_pending_episodes(
     conn: &Connection,
     embedder: &Embedder,
     limit: usize,
     batch_size: usize,
-) -> Result<usize> {
+) -> Result<Embedded> {
     let mut stmt = conn.prepare(
         "SELECT e.id, e.body FROM episode e
          WHERE e.id NOT IN (SELECT episode_id FROM vec_episode)
@@ -1086,19 +1103,20 @@ pub fn embed_pending_episodes(
         .query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
 
-    let mut total = 0;
+    let mut out = Embedded::default();
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, b)| b.clone()).collect();
-        let vecs = embedder.embed(&texts, EmbedTask::Document)?;
+        let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
+        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
         for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
             conn.execute(
                 "INSERT OR REPLACE INTO vec_episode (episode_id, embedding) VALUES (?1, ?2)",
                 params![id, vec_to_json(vec)],
             )?;
-            total += 1;
+            out.n += 1;
         }
     }
-    Ok(total)
+    Ok(out)
 }
 
 /// Embed facts (their NL `statement` — the embed target, §4.3) lacking vectors.
@@ -1107,7 +1125,7 @@ pub fn embed_pending_facts(
     embedder: &Embedder,
     limit: usize,
     batch_size: usize,
-) -> Result<usize> {
+) -> Result<Embedded> {
     let mut stmt = conn.prepare(
         "SELECT f.id, f.statement FROM fact f
          WHERE f.id NOT IN (SELECT fact_id FROM vec_fact)
@@ -1117,19 +1135,20 @@ pub fn embed_pending_facts(
         .query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
 
-    let mut total = 0;
+    let mut out = Embedded::default();
     for chunk in rows.chunks(batch_size.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
-        let vecs = embedder.embed(&texts, EmbedTask::Document)?;
+        let (vecs, cut) = embedder.embed_noting_cuts(&texts, EmbedTask::Document)?;
+        out.cut.extend(cut.iter().map(|&i| chunk[i].0));
         for ((id, _), vec) in chunk.iter().zip(vecs.iter()) {
             conn.execute(
                 "INSERT OR REPLACE INTO vec_fact (fact_id, embedding) VALUES (?1, ?2)",
                 params![id, vec_to_json(vec)],
             )?;
-            total += 1;
+            out.n += 1;
         }
     }
-    Ok(total)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1208,6 +1227,15 @@ mod cache_tests {
         assert!(
             note.contains("some-older-embedder") && note.contains("--rebuild"),
             "{note}"
+        );
+        // An aggregate never had a vector arm, so it carries no such note.
+        let agg = crate::router::query(&conn, Some(&e), "how many meetings", 5, 2000, true, None)
+            .unwrap();
+        assert_eq!(agg.intent, crate::router::Intent::Aggregate);
+        assert!(
+            agg.vector_search_off.is_none(),
+            "{:?}",
+            agg.vector_search_off
         );
 
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
@@ -2141,6 +2169,66 @@ mod tests {
                 "an input that fits alone is never cut"
             );
         }
+    }
+
+    /// A cut is reported by position, so a writer can name the row it
+    /// stored a shortened vector for — and only a cut is reported.
+    #[test]
+    fn the_inputs_that_were_cut_are_named() {
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = sized_embedder(url);
+        let texts = vec!["a".repeat(80), "b".repeat(300), "c".repeat(80)];
+        let (v, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
+        assert_eq!((v.len(), cut), (3, vec![1]));
+        let fits = vec!["a".repeat(80), "c".repeat(80)];
+        let (_, cut) = e.embed_noting_cuts(&fits, EmbedTask::Document).unwrap();
+        assert!(cut.is_empty());
+    }
+
+    /// The writer turns the position into the row's id: the cut episode is
+    /// no longer pending, so this is its only record.
+    #[test]
+    fn a_stored_cut_vector_names_its_row() {
+        let conn = crate::db::open_memory().unwrap();
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = sized_embedder(url);
+        rebuild_vec_tables(&conn, e.dims).unwrap();
+        let mut ids = vec![];
+        for (sid, body) in [
+            ("n-1", "a".repeat(80)),
+            ("n-2", "b".repeat(300)),
+            ("n-3", "c".repeat(80)),
+        ] {
+            let ep = crate::episode::Episode {
+                id: 0,
+                uid: String::new(),
+                source: "note".into(),
+                source_id: sid.into(),
+                source_ref: None,
+                body,
+                occurred_at: "2026-08-01 12:00:00".into(),
+                occurred_end: None,
+                ingested_at: String::new(),
+                lat: None,
+                lon: None,
+                location: None,
+                sensitivity: "personal".into(),
+                scope_id: None,
+                meta: None,
+                raw: None,
+            };
+            ids.push(crate::episode::upsert_episode(&conn, &ep).unwrap().0);
+        }
+        let out = embed_pending_episodes(&conn, &e, 10, 8).unwrap();
+        assert_eq!(
+            out,
+            Embedded {
+                n: 3,
+                cut: vec![ids[1]]
+            }
+        );
+        // And the row is stored, so it is not pending any more.
+        assert_eq!(embed_pending_episodes(&conn, &e, 10, 8).unwrap().n, 0);
     }
 
     /// A single input past the context is cut too — the same cure.

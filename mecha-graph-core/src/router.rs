@@ -754,17 +754,23 @@ pub fn query_lens(
         vector_search_off: None,
     };
     // Stored vectors of another identity are not ranked against this
-    // model's query: drop the embedder for the whole pack and say so in it.
+    // model's query: drop the embedder for the whole pack, before dispatch.
+    // The pack says so only if a recall — the one path with a vector arm —
+    // then runs: a rollup LOOKUP, an AGGREGATE or a "which June?" never
+    // used vectors, and a note there would name the wrong reason (found
+    // on review).
+    let mut vector_note = None;
     let embedder = match embedder {
         Some(e) => match crate::embed::stored_vectors_note(conn, e) {
             Some(note) => {
-                pack.vector_search_off = Some(note);
+                vector_note = Some(note);
                 None
             }
             None => Some(e),
         },
         None => None,
     };
+    let mut recalled = false;
 
     // Blocked on a "which June?" — return the disambiguation immediately
     // (§11.2: resolve at the point of use).
@@ -826,6 +832,7 @@ pub fn query_lens(
             }
             // Fall through to a small recall supplement if nothing matched.
             if pack.items.is_empty() {
+                recalled = true;
                 recall_into(
                     conn,
                     embedder,
@@ -847,6 +854,7 @@ pub fn query_lens(
         }
         _ => {
             // Recall, plus Lookup/Aggregate under evidence_only.
+            recalled = true;
             recall_into(
                 conn,
                 embedder,
@@ -861,6 +869,10 @@ pub fn query_lens(
                 &mut pack,
             )?;
         }
+    }
+
+    if recalled {
+        pack.vector_search_off = vector_note;
     }
 
     // Rank across kinds: facts and episodes carry the same RRF scale, so a
