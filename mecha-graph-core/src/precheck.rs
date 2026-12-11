@@ -1636,6 +1636,12 @@ pub fn precheck_pending_with(
             // is reviewed as a task, deliberately — not discovered
             // mid-retrieval after the due date passed.
             report.left_for_review += 1;
+        } else if cut_cands.contains(&ci) {
+            // "Clean and novel" is what a shadow mint rests on, and a
+            // statement the dup lane could not compare whole is neither
+            // known clean nor known novel: held for a person, not minted
+            // (found on review — its fragment matched a live fact).
+            report.left_for_review += 1;
         } else if dry_run {
             report.shadow_minted += 1; // resolvable would mint
         } else {
@@ -2433,6 +2439,31 @@ mod tests {
             "its fragment's vector matched the fact; it is not used"
         );
         assert!(!r.semantic_skipped, "a cut is not a failed embed");
+    }
+
+    /// And on a real run it is held for a person: not rejected on its
+    /// fragment, not auto-accepted, and not shadow-minted either — a mint
+    /// rests on "clean and novel", which nobody established.
+    #[test]
+    fn a_cut_statement_is_held_for_a_person() {
+        let conn = open_memory().unwrap();
+        twin_and_restatement(&conn);
+        let e = stub_embedder_refusing(CUT_VECS, Some(("twin", 20)));
+        let opts = PrecheckOpts {
+            dry_run: false,
+            ..DRY_TRIAGE_AUTO
+        };
+        let r = precheck_pending_with(&conn, Some(&e), opts).unwrap();
+        assert_eq!(r.cut_statements, 1);
+        assert_eq!(r.shadow_minted, 0, "{r:?}");
+        let twin: String = conn
+            .query_row(
+                "SELECT status FROM fact_candidate WHERE json_extract(payload, '$.statement') LIKE '%twin%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(twin, "proposed", "still in the queue");
     }
 
     const DRY_TRIAGE_AUTO: PrecheckOpts = PrecheckOpts {

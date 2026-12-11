@@ -3960,6 +3960,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     "cascade agreement with {} human verdicts, by cosine floor:",
                     doc.verdicts
                 );
+                if doc.cut + ded.cut > 0 {
+                    println!(
+                        "  ({} document / {} dedup statements left off: too long for the \
+                         embedding server whole)",
+                        doc.cut, ded.cut
+                    );
+                }
                 let fmt = |p: &mecha_graph_core::similar::CalibrationPoint| match p.agreement {
                     Some(a) => format!("{:>5.1}% ({:>6})", a * 100.0, p.pairs),
                     None => format!("    - ({:>6})", p.pairs),

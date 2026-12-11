@@ -539,8 +539,13 @@ pub struct CalibrationReport {
     /// model, and a 0.50 start is a model not yet measured.
     pub model: String,
     pub sweep_from: f64,
-    /// Decided human verdicts the curve rests on (after the cap).
+    /// Decided human verdicts the curve rests on (after the cap, and
+    /// without `cut`).
     pub verdicts: usize,
+    /// Verdicts left off the curve because the server would take their
+    /// statement only shortened — the long ones, so a curve with many of
+    /// these under-measures long statements.
+    pub cut: usize,
     pub points: Vec<CalibrationPoint>,
     /// The same curve over pairs that share a (proposer, predicate) class
     /// — the within-class cascade's floor is judged by THESE, because in
@@ -652,7 +657,8 @@ pub fn calibrate_global_threshold(
         task: task.tag().to_string(),
         model: embedder.model.clone(),
         sweep_from: from,
-        verdicts: rows.len(),
+        verdicts: rows.len() - cut.len(),
+        cut: cut.len(),
         points: calibration_points(&sims, from_pct),
         same_class_points: calibration_points(&same_class, from_pct),
         cross_class_points: calibration_points(&cross_class, from_pct),

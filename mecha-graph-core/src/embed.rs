@@ -1183,25 +1183,30 @@ fn store_vector(
     cut: Option<&Cut>,
     model: &str,
 ) -> Result<()> {
-    conn.execute(
-        &format!("INSERT OR REPLACE INTO {table} ({col}, embedding) VALUES (?1, ?2)"),
-        params![id, vec_to_json(vec)],
-    )?;
-    let r#ref = format!("{table}:{id}");
-    conn.execute(
-        "DELETE FROM event_log WHERE kind = ?1 AND ref = ?2",
-        params![EMBED_CUT_EVENT, r#ref],
-    )?;
-    if let Some(c) = cut {
-        let payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
-        crate::ledger::log_event(
-            conn,
-            EMBED_CUT_EVENT,
-            Some(&r#ref),
-            Some(&payload.to_string()),
+    // One unit: a cut vector committed without its record is no longer
+    // pending and invisible to `outstanding_cuts` — the silent state the
+    // record exists to prevent (found on review).
+    crate::redact::in_savepoint(conn, "store_vector", || {
+        conn.execute(
+            &format!("INSERT OR REPLACE INTO {table} ({col}, embedding) VALUES (?1, ?2)"),
+            params![id, vec_to_json(vec)],
         )?;
-    }
-    Ok(())
+        let r#ref = format!("{table}:{id}");
+        conn.execute(
+            "DELETE FROM event_log WHERE kind = ?1 AND ref = ?2",
+            params![EMBED_CUT_EVENT, r#ref],
+        )?;
+        if let Some(c) = cut {
+            let payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+            crate::ledger::log_event(
+                conn,
+                EMBED_CUT_EVENT,
+                Some(&r#ref),
+                Some(&payload.to_string()),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Delete the cut records whose vector is gone — what `redact` calls after
