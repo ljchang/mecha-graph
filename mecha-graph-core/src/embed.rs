@@ -1196,6 +1196,31 @@ fn store_vector(
     Ok(())
 }
 
+/// Delete the cut records whose vector is gone — what `redact` calls after
+/// removing a redacted item's vectors. The records are keyed on the vector
+/// table's row id, not the item's uid, so redaction's uid and payload
+/// matching never reaches them; without this, an episode's row id and its
+/// passage's size would outlive the episode (found on review). Returns the
+/// rows deleted.
+pub fn purge_orphan_cuts(conn: &Connection) -> Result<usize> {
+    let all: Vec<String> = conn
+        .prepare("SELECT ref FROM event_log WHERE kind = ?1")?
+        .query_map(params![EMBED_CUT_EVENT], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let live: std::collections::HashSet<String> = outstanding_cuts(conn)?
+        .into_iter()
+        .map(|(t, id)| format!("{t}:{id}"))
+        .collect();
+    let mut n = 0;
+    for r in all.iter().filter(|r| !live.contains(*r)) {
+        n += conn.execute(
+            "DELETE FROM event_log WHERE kind = ?1 AND ref = ?2",
+            params![EMBED_CUT_EVENT, r],
+        )?;
+    }
+    Ok(n)
+}
+
 /// Every stored vector that is still of a shortened passage, as
 /// (`vec_episode` | `vec_fact` | `vec_rejected`, row id) — a record whose
 /// vector is gone (deleted for repair, redacted) no longer counts.
