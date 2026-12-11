@@ -319,9 +319,12 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         sweep_from_pct: 80,
         // A choice, not a limit: 24,000 characters would fit the server's
         // 8,192-token batch too. 8,000 mirrors mecha's own passage clip and
-        // is what the bake-off and the calibration ran at; raising it means
-        // measuring these lines again. A passage past it is recorded as a
-        // cap clip, never silently partial.
+        // is what the bake-off and the calibration ran at; the owner kept it
+        // on 2026-12-11, having weighed it: 112 of 22,666 episodes (0.5%)
+        // run past it, and one vector of a 24,000-character episode is a
+        // blur of it anyway — splitting long episodes is the fix for them,
+        // not a longer cap. Raising it means measuring these lines again. A
+        // passage past it is recorded as a cap clip, never silently partial.
         max_chars: 8_000,
     },
     KnownModel {

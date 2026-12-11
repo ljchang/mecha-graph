@@ -1118,31 +1118,42 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             // for a switch that never happened. A store recorded with no cap
             // was written before caps were recorded, at 24,000 unless
             // `embed_max_chars` was set then (review of #32).
+            // A cap is read only from the exact suffix this module writes:
+            // nothing after the wording is no recorded cap; `|cap=<digits>`
+            // is one; anything else is another wording, and takes the
+            // generic arm below (review of #32).
             let style = e.style().index_identity();
-            let cap_of = |id: &str| {
-                id.strip_prefix(style.as_str())
-                    .map(|rest| rest.strip_prefix("|cap=").unwrap_or(rest).to_string())
+            let cap_of = |id: &str| -> Option<String> {
+                let rest = id.strip_prefix(style.as_str())?;
+                if rest.is_empty() {
+                    return Some(String::new());
+                }
+                let n = rest.strip_prefix("|cap=")?;
+                (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
             };
             match (cap_of(&i), cap_of(&e.index_identity())) {
                 (Some(was), Some(now)) if (m.as_str(), d) == (e.model.as_str(), e.dims) => {
-                    let was = if was.is_empty() {
-                        "a passage cap of 24,000 characters (the default; a store written \
-                         before caps were recorded names none, so one written with \
-                         `embed_max_chars` set reads as this)"
-                            .to_string()
-                    } else {
-                        format!("a passage cap of {was} characters")
-                    };
                     let now = if now.is_empty() {
                         "24000".to_string()
                     } else {
                         now
                     };
-                    Some(format!(
-                        "were written by '{m}' at {was}, and the cap in force is {now} \
-                         (setting [llm] embed_max_chars back to the cap they were written at \
-                         would match them again)"
-                    ))
+                    // A store that records no cap cannot say which it was
+                    // written at, so setting one back is no cure: it would
+                    // match the identity and not the vectors (review of #32).
+                    Some(if was.is_empty() {
+                        format!(
+                            "were written by '{m}' before the passage cap was recorded, so the \
+                             cap they were written at is not known, and the cap in force is \
+                             {now} (only a rebuild records it)"
+                        )
+                    } else {
+                        format!(
+                            "were written by '{m}' at a passage cap of {was} characters, and \
+                             the cap in force is {now} (setting [llm] embed_max_chars back to \
+                             {was} would match them again)"
+                        )
+                    })
                 }
                 _ => Some(format!("were written by '{m}' ({d} dims, '{i}')")),
             }
@@ -2465,15 +2476,22 @@ mod tests {
             .unwrap()
             .expect("a cap change");
         // Named as a cap change, not as another model's vectors.
-        assert!(said.contains("passage cap of 24,000"), "{said}");
+        assert!(
+            said.contains("before the passage cap was recorded"),
+            "{said}"
+        );
         assert!(said.contains("the cap in force is 8000"), "{said}");
+        assert!(
+            !said.contains("would match them again"),
+            "no unsound cure: {said}"
+        );
         // Composed as a caller composes it: one well-formed sentence.
         let note = stored_vectors_note(&conn, &capped).expect("a reader's note");
         assert!(
             !note.contains(", or,") && !note.contains("or, but"),
             "{note}"
         );
-        assert!(note.contains("would match them again), but"), "{note}");
+        assert!(note.contains("(only a rebuild records it), but"), "{note}");
         capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
         assert_eq!(capped.index_identity(), capped.style().index_identity());
     }
