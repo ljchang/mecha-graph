@@ -1417,6 +1417,23 @@ mod cache_tests {
             note.contains("some-older-embedder") && note.contains("--rebuild"),
             "{note}"
         );
+        // Nor does it vote in the demand ledger: its winners are the
+        // keyword arm's alone.
+        let pack = crate::router::query(
+            &conn,
+            Some(&e),
+            "what happened",
+            5,
+            2000,
+            true,
+            Some("cli.query"),
+        )
+        .unwrap();
+        assert!(pack.vector_search_off.is_some());
+        let logged: i64 = conn
+            .query_row("SELECT COUNT(*) FROM query_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(logged, 0, "a degraded pack is not demand");
         // An aggregate never had a vector arm, so it carries no such note.
         let agg = crate::router::query(&conn, Some(&e), "how many meetings", 5, 2000, true, None)
             .unwrap();
@@ -1434,6 +1451,22 @@ mod cache_tests {
         );
         let pack = crate::router::query(&conn, None, "what happened", 5, 2000, true, None).unwrap();
         assert!(pack.vector_search_off.is_none());
+        // The same query with the arm intact is demand, and is logged —
+        // so the zero above is the guard, not a ledger that never writes.
+        crate::router::query(
+            &conn,
+            None,
+            "what happened",
+            5,
+            2000,
+            true,
+            Some("cli.query"),
+        )
+        .unwrap();
+        let logged: i64 = conn
+            .query_row("SELECT COUNT(*) FROM query_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(logged, 1);
     }
 
     /// A tag-only query has no text, so its recall goes straight to the

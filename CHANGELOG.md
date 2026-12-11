@@ -225,6 +225,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vector); calibration leaves it off the curve and says how many; and
   the candidate cache skips it. A cut vector and its record are written
   as one unit.
+- **A pack whose vector arm was dropped is not demand.** Over another
+  model's vectors, a query's winners are the keyword arm's alone; it no
+  longer writes `query_log` or bumps `retrieval_touch`, so a stale index
+  cannot starve `utility`'s demand signal or bank "gap" rows for a
+  degraded search. The flags it showed are still logged.
 - **`nightly.sh` resolves its precheck toggles before it sources
   `nightly.env`, not after.** The live source could reach the helper's
   "clean" environment in that half only (a `HOME=` line), and could

@@ -617,7 +617,8 @@ pub fn link_knn_at(conn: &Connection, threshold: Option<f64>) -> Result<usize> {
                 "{na} and {nb} appear in semantically similar contexts (centered cosine {sim:.2}) — likely related"
             ),
             valid_from: None,
-            // 0.80..1.0 similarity → 0.4..0.7: speculative territory, always.
+            // The floor maps to 0.4, rising 1.5 per unit of cosine above it
+            // and capped at 0.7: speculative territory, always.
             confidence: Some((0.4 + (sim - knn_floor) * 1.5).clamp(0.4, 0.7)),
             tags: None,
             subject_node: Some(a.clone()),

@@ -915,7 +915,15 @@ pub fn query_lens(
     // Ledger + demand bump (V009). Best-effort: telemetry must never break
     // retrieval, so the Result is deliberately dropped.
     if let Some(t) = tool {
-        let _ = crate::ledger::record(conn, t, &pack);
+        // Not a pack whose vector arm was dropped over another model's
+        // vectors: its winners are the keyword arm's alone, so its touches
+        // would credit them and starve everything else in `utility`'s
+        // demand signal, and its thin result would bank a "gap" for what
+        // is a degraded index — for as many nights as the index stays
+        // stale (found on review). The flags it showed still count.
+        if pack.vector_search_off.is_none() {
+            let _ = crate::ledger::record(conn, t, &pack);
+        }
         // flag_shown events: the denominator of the flag-actioned ratio
         // (RESEARCH_LOOP observability) — event_log's first real writer.
         for f in &pack.flags {
@@ -941,8 +949,8 @@ pub fn query_lens(
 /// (±[-2,4] in `ledger::activation`) bounds any item to a few ranks either
 /// way — a tie-break, never a takeover. Deliberately low: the rich-get-
 /// richer feedback loop is real (ACT-R itself adds noise for this reason),
-/// and the write side is already guarded (eval and scoped probes never
-/// bump touches).
+/// and the write side is already guarded (eval, scoped probes and a pack
+/// whose vector arm was dropped never bump touches).
 const ACT_WEIGHT: f64 = 0.0004;
 
 fn touch_nudge(conn: &Connection, kind: &str, uid: &str) -> f64 {

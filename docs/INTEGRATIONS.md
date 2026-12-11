@@ -212,7 +212,8 @@ isolated.
   The harrier column is harrier's calibration at its native 1024 dims and
   nothing else's: a known model at any other `embed_dims` (a truncated
   width is another scale) counts as unmeasured, as below, unless you set
-  the keys yourself.
+  the keys yourself. `embed_dims` defaults to 768, so a config naming
+  harrier needs `embed_dims = 1024` beside it to keep its thresholds.
   `embeddinggemma-2` and `wemm-embedding-omni-5b` ship with all five
   **unset**, as does any unknown name. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck
