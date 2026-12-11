@@ -1076,6 +1076,7 @@ impl App {
                 mecha_graph_core::embed_model::unset_message(
                     &e.model,
                     e.dims,
+                    e.max_chars,
                     mecha_graph_core::embed_model::Threshold::Flag,
                     "grouping"
                 )
@@ -3525,7 +3526,7 @@ fn draw_review_groups(f: &mut Frame, app: &mut App, area: Rect) {
                         ));
                         for (s, (_, sim)) in g.sample.iter().zip(g.members.iter()) {
                             text.push_str(&format!(
-                                "• {} (cosine {sim:.2})\n",
+                                "• {} (cosine {sim:.3})\n",
                                 s.chars().take(70).collect::<String>()
                             ));
                         }

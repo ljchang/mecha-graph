@@ -198,13 +198,60 @@ pre-migration backup and once against the re-embedded store.
 These are **harrier's** numbers. Since 2026-12 the thresholds and the prompt
 wording follow the configured model (`embed_model::KNOWN_MODELS`; keys in
 docs/INTEGRATIONS.md): harrier's entry carries the values above, and a model
-not yet measured — `embeddinggemma-2`, `wemm-embedding-omni-5b` — has every
-threshold unset, which switches off the stages that read them rather than
-lending them harrier's scale.
+not yet measured has every threshold unset, which switches off the stages
+that read them rather than lending them harrier's scale.
 
 **This preserves the rate, not the accuracy.** If 0.93 was mis-set for nomic,
 0.97 is mis-set identically. Validating it needs labelled pairs, which
 attempt 2 established this corpus cannot supply.
+
+### Other models: EmbeddingGemma 2 and WeMM-Omni-5B (2026-12-11)
+
+The same rate matching, done again from harrier to the two models mecha's
+catalog keeps beside it, on the owner's graph. Two populations, one per kind
+of line:
+
+- **Statement lines** (dup, restatement, flag; `global_group` takes
+  restatement's value). 4,000 candidate statements drawn at random from the
+  review queue, each embedded with the Document wording, as precheck embeds
+  them (not the Dedup wording, which one CLI path uses). For each statement,
+  the cosine to its nearest other statement. A line's rate is the share of
+  statements whose nearest neighbour clears it. Harrier passes **1.4%** at
+  0.97, **8.8%** at 0.90 and **27.7%** at 0.83. Each new model's line is
+  the cosine that passes the same share.
+- **kNN line**. Node centroids built exactly as `link_knn_at` builds them:
+  `KNN_TYPES` only (persons excluded), nodes with at least
+  `KNN_MIN_MENTIONS` (3) episodes, each episode embedded at the model's own
+  passage cap (`KnownModel::max_chars`: 8,000 characters for
+  EmbeddingGemma 2, 24,000 for the others), then mean-centred over that
+  retained set. 362 nodes from 22,649 episodes, and every same-type pair.
+  Either restriction, or another cap, changes every centred cosine, so the
+  line holds only for this construction. Harrier passes **25.8%** of pairs
+  at 0.15.
+
+| line | harrier | embeddinggemma-2 | wemm-embedding-omni-5b |
+|---|---|---|---|
+| dup | 0.97 | 0.975 | 0.976 |
+| restatement, global_group | 0.90 | 0.921 | 0.921 |
+| flag | 0.83 | 0.875 | 0.858 |
+| knn (centred) | 0.15 | 0.146 | 0.123 |
+
+The two models' restatement lines agree by measurement (0.9214 each), not
+by copy. Matching each line separately also reproduces the bands between them:
+harrier holds 7.4% of statements in [restatement, dup) and 26.3% in
+[flag, dup), and so does each new model.
+
+**The volume carries over; the choices do not.** At matched rates the
+statements each model passes overlap harrier's set by a Jaccard of only
+0.4–0.55, so a switch keeps how many duplicates, restatements and links are
+proposed, not which ones. Which model's choices are the better ones is the
+same question as above, and needs the same labelled pairs. The open check is
+`calibrate-groups` against the owner's own verdicts once a store has been
+re-embedded, good to ±0.01 because it sweeps in hundredths.
+
+The harness ran outside both repositories, and its inputs (the owner's
+statements and their vectors) were deleted after the run. This section
+keeps the method and the numbers.
 
 ## What is written down where
 

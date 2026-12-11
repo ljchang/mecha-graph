@@ -288,6 +288,10 @@ pub struct PrecheckReport {
     /// a lane that saw a fragment has not cleared the statement (found on
     /// review). Left in the queue for a person.
     pub cut_statements: usize,
+    /// Of those, the ones clipped at the passage cap rather than refused by
+    /// the server: held the same way, reported apart, because raising the
+    /// server's batch does not reach them (review of #32).
+    pub capped_statements: usize,
     /// Triage lane: restatements folded into an existing fact.
     pub restatement_folded: usize,
     /// Triage lane: claims about a subject nothing else knows.
@@ -724,6 +728,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     Threshold::Dup,
                     "semantic dedup (and the rejection memory's paraphrase match)",
                 ));
@@ -732,6 +737,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     Threshold::Flag,
                     "the similar-statement flag",
                 ));
@@ -745,6 +751,7 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
+                    e.max_chars,
                     missing,
                     "the restatement fold lane",
                 ));
@@ -954,6 +961,7 @@ pub fn precheck_pending_with(
     const EMBED_CHUNK: usize = 256;
     // Candidates whose statement was cut to fit: no vector, no auto-accept.
     let mut cut_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut capped_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let cand_vecs: Vec<Option<Vec<f32>>> = match embedder {
         Some(e) if !fact_vecs.is_empty() || auto_accept_asked => {
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(statements.len());
@@ -966,8 +974,11 @@ pub fn precheck_pending_with(
                     Ok((vs, cut)) => {
                         let base = out.len();
                         for (i, v) in vs.into_iter().enumerate() {
-                            if cut.iter().any(|c| c.index == i) {
+                            if let Some(c) = cut.iter().find(|c| c.index == i) {
                                 cut_cands.insert(base + i);
+                                if c.by_cap {
+                                    capped_cands.insert(base + i);
+                                }
                                 out.push(None);
                             } else {
                                 out.push(Some(v));
@@ -991,6 +1002,7 @@ pub fn precheck_pending_with(
         _ => vec![None; candidates.len()],
     };
     report.cut_statements = cut_cands.len();
+    report.capped_statements = capped_cands.len();
 
     // Triage: how many claims have named each subject.
     // Keyed in Rust, with the SAME key the lookup uses: SQLite's `lower`
@@ -1166,7 +1178,7 @@ pub fn precheck_pending_with(
                             conn,
                             c.id,
                             &format!(
-                                "precheck: paraphrase of a claim the review already                                  rejected (cosine {sim:.2} to '{what}')"
+                                "precheck: paraphrase of a claim the review already rejected (cosine {sim:.3} to '{what}')"
                             ),
                             false,
                         )?;
@@ -1397,7 +1409,7 @@ pub fn precheck_pending_with(
                         fact::reject_candidate_opts(
                             conn,
                             c.id,
-                            &format!("precheck: semantic duplicate of {what} (cosine {sim:.2})"),
+                            &format!("precheck: semantic duplicate of {what} (cosine {sim:.3})"),
                             false,
                         )?;
                     }
@@ -1461,7 +1473,7 @@ pub fn precheck_pending_with(
                     if let serde_json::Value::Object(map) = &mut live_payload {
                         map.insert(
                             "precheck_similar_to".into(),
-                            serde_json::Value::String(format!("{what} (cosine {sim:.2})")),
+                            serde_json::Value::String(format!("{what} (cosine {sim:.3})")),
                         );
                     }
                     fact::update_candidate_payload(conn, c.id, &live_payload)?;
@@ -1532,7 +1544,7 @@ pub fn precheck_pending_with(
                 if let Some((sim, what)) = &flagged_similar {
                     map.insert(
                         "precheck_similar_to".into(),
-                        serde_json::Value::String(format!("{what} (cosine {sim:.2})")),
+                        serde_json::Value::String(format!("{what} (cosine {sim:.3})")),
                     );
                 }
                 if let Some(existing) = &contradiction {
@@ -2270,8 +2282,12 @@ mod tests {
         // The stub's identity, unless the test recorded another: vectors
         // with no recorded identity are unknown, and unknown is not clean.
         conn.execute(
-            "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, 'document')",
-            params![crate::embed_model::HARRIER, TEST_DIMS as i64],
+            "INSERT OR IGNORE INTO embed_meta (id, model, dims, instruction) VALUES (1, ?1, ?2, ?3)",
+            params![
+                crate::embed_model::HARRIER,
+                TEST_DIMS as i64,
+                format!("document|cap={}", crate::embed_model::DEFAULT_MAX_CHARS)
+            ],
         )
         .unwrap();
         id
@@ -2477,7 +2493,7 @@ mod tests {
     /// harrier's thresholds dedups the twin and folds the restatement,
     /// which is what makes the zeros below a finding and not a dead stub.
     #[test]
-    fn an_uncalibrated_model_runs_no_semantic_lane() {
+    fn a_model_with_its_lines_unset_runs_no_semantic_lane() {
         let conn = open_memory().unwrap();
         twin_and_restatement(&conn);
 
@@ -2559,10 +2575,28 @@ mod tests {
             r.semantic_off
         );
 
-        // The identity harrier writes is the one it always wrote: a store
-        // embedded before styles existed still matches.
+        // harrier's own wording, written before the cap was recorded: its cap
+        // is unknown, so it is refused until a rebuild (the owner's ruling,
+        // review of #32) ...
         crate::embed::set_embed_meta(&conn, crate::embed_model::HARRIER, TEST_DIMS, "document")
             .unwrap();
+        let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
+        assert_eq!(r.semantic_dup, 0, "{:?}", r.semantic_off);
+        assert!(
+            r.semantic_off
+                .iter()
+                .any(|l| l.contains("before the passage cap was recorded")),
+            "{:?}",
+            r.semantic_off
+        );
+        // ... and the identity a rebuild records matches.
+        crate::embed::set_embed_meta(
+            &conn,
+            crate::embed_model::HARRIER,
+            TEST_DIMS,
+            &e.index_identity(),
+        )
+        .unwrap();
         let r = precheck_pending_with(&conn, Some(&e), DRY_TRIAGE_AUTO).unwrap();
         assert_eq!(r.semantic_dup, 1, "{:?}", r.semantic_off);
     }

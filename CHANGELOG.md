@@ -176,7 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (0.90) and the kNN linker's centered-cosine floor (0.15), harrier's values
   in brackets — each overridable as `[llm] embed_{dup,flag,restatement,
   global_group,knn}_threshold` or `MECHA_GRAPH_EMBED_*_THRESHOLD`. The two
-  new models ship with all five unset, as does an unknown name (which keeps
+  new models carry their own five, rate-matched to harrier's on the
+  owner's graph (dup 0.975 / 0.976, flag 0.875 / 0.858, restatement and
+  group 0.921, kNN 0.146 / 0.123, EmbeddingGemma 2 / WeMM). An unknown
+  name has all five unset (which keeps
   harrier's wording and warns once): **never filled in from harrier's
   scale**. An unset one skips what reads it — precheck's lanes (and
   auto-accept when the dup or flag line is missing), with
@@ -197,13 +200,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectors. `embed` records the identity before its first vector, so an
   interrupted re-embed resumes rather than refusing itself.
   `calibrate-groups` sweeps from 0.50 for a model not yet measured (0.80
-  for harrier, as before) and records the model and sweep start in its
+  for harrier, as before, and for the two rate-matched since) and records the model and sweep start in its
   report; `nightly-mecha.sh` raises the same ALERT as `nightly.sh` on
   `SEMANTIC TIERS OFF —`. A flag or restatement line set at or above the
   dup line could never fire, so it is refused back to unset, with a
   warning. A model's table lines apply only at the width they were
   measured at; a known model at another `embed_dims` counts as
-  unmeasured. `mecha-graph eval` refuses to score when the router dropped
+  unmeasured. The same holds for the passage cap: `embed_max_chars` now
+  defaults per model (8,000 for `embeddinggemma-2`, 24,000 otherwise), a
+  known model at another cap loses its kNN line (the statement lines
+  compare sentences no cap reaches), and the cap is recorded in the
+  store's identity, so a cap change is refused like a model change until
+  `embed --rebuild` (and misses the candidate vector cache). **Upgrading
+  needs one `embed --rebuild`**: a store recorded before the cap was has
+  an unknown cap, and is refused rather than read as the default. A passage clipped at the cap is recorded as a cut, like
+  one the server refused, and counted on each `embed` and `precheck` run
+  apart from the `EMBED CUT —` and `CUT STATEMENTS —` ALERTs. A non-numeric or zero cap is ignored with a
+  warning. `mecha-graph eval` refuses to score when the router dropped
   the vector arm, rather than report keyword-only recall as the
   retriever's. A kNN tier that is off reports `knn: OFF` and
   `KNN TIER OFF — <why>` (ALERTed by `nightly.sh`), not `knn: 0 staged`.

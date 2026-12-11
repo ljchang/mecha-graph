@@ -234,10 +234,10 @@ pub struct Embedder {
     pub base_url: String,
     pub model: String,
     pub dims: usize,
-    /// Characters kept per input. Generous by default: the models in play carry
-    /// 32k-token windows, where nomic's 8k was the reason for the old
-    /// 8,000-char clip. Still bounded, because one pathological episode should
-    /// not become one pathological request.
+    /// Characters kept per input: the configured cap, else the model's own
+    /// (`KnownModel::max_chars`, the cap its lines were measured at), else
+    /// 24,000. Part of what a vector is, so the stored identity names it
+    /// ([`Embedder::index_identity`]).
     pub max_chars: usize,
     /// The cosine thresholds for `model`, resolved once at construction
     /// (env var, then `[llm]` key, then the model table). `None` means the
@@ -259,6 +259,8 @@ impl Default for Embedder {
             .unwrap_or(DEFAULT_EMBED_DIMS);
         let thresholds =
             crate::embed_model::resolve_thresholds(&model, dims, &cfg, |k| std::env::var(k).ok());
+        let max_chars =
+            crate::embed_model::resolve_max_chars(&model, &cfg, |k| std::env::var(k).ok());
         Embedder {
             base_url: std::env::var("MECHA_GRAPH_EMBED_URL")
                 .ok()
@@ -267,11 +269,7 @@ impl Default for Embedder {
             model,
             thresholds,
             dims,
-            max_chars: std::env::var("MECHA_GRAPH_EMBED_MAX_CHARS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .or(cfg.embed_max_chars)
-                .unwrap_or(24_000),
+            max_chars,
             timeout: Duration::from_secs(300),
         }
     }
@@ -286,8 +284,16 @@ impl Embedder {
 
     /// What `embed_meta` records for vectors this embedder writes to the
     /// searchable tables — see [`PromptStyle::index_identity`].
+    ///
+    /// The passage cap is always part of it. Another cap is other text for
+    /// every long episode, so a cap change is refused like a model change
+    /// rather than mixed into the store. A store recorded before caps were
+    /// names none, and its cap is unknown, not assumed: it is refused until
+    /// `embed --rebuild` records one (the owner's ruling on review of #32 —
+    /// one rebuild on upgrade, rather than read a missing cap as the default
+    /// and miss a store once embedded at another).
     pub fn index_identity(&self) -> String {
-        self.style().index_identity()
+        format!("{}|cap={}", self.style().index_identity(), self.max_chars)
     }
 
     /// Embed a batch. Returns one vector per input, in order.
@@ -325,6 +331,26 @@ impl Embedder {
     ) -> Result<(Vec<Vec<f32>>, Vec<Cut>)> {
         let mut cut = vec![];
         let v = self.embed_at(texts, task, 0, texts.len(), &mut cut)?;
+        // A server cut's `of` is the whole passage, not the capped prefix it
+        // was cut from; and a passage past the cap is clipped before the
+        // server sees it, which is a cut too — recorded, so a vector of a
+        // passage's first third is never indistinguishable from a whole one
+        // (review of #32).
+        for c in cut.iter_mut() {
+            c.of = texts[c.index].chars().count();
+        }
+        for (index, t) in texts.iter().enumerate() {
+            let of = t.chars().count();
+            if of > self.max_chars && !cut.iter().any(|c| c.index == index) {
+                cut.push(Cut {
+                    index,
+                    kept: self.max_chars,
+                    of,
+                    by_cap: true,
+                });
+            }
+        }
+        cut.sort_by_key(|c| c.index);
         Ok((v, cut))
     }
 
@@ -352,6 +378,7 @@ impl Embedder {
                     index: offset,
                     kept,
                     of,
+                    by_cap: false,
                 });
                 Ok(v)
             }
@@ -372,8 +399,11 @@ impl Embedder {
         first: Error,
     ) -> Result<(Vec<Vec<f32>>, usize, usize)> {
         let chars: Vec<char> = text.chars().take(self.max_chars).collect();
-        let original = chars.len();
-        let mut keep = original;
+        // The whole passage, as `embed_noting_cuts` records it: one number
+        // for one cut in the log and the store (review of #32).
+        let original = text.chars().count();
+        // Cut from what was sent: the capped prefix, never past it.
+        let mut keep = chars.len();
         let mut last = first;
         for cut in 1..=MAX_CUTS {
             let next = next_keep(keep, &last);
@@ -809,7 +839,8 @@ pub fn embed_pending_rejects(
                 c,
                 &embedder.model,
             )?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -829,12 +860,24 @@ pub fn embed_pending_rejects(
 /// no reader has to know the list. Adding a dimension to the identity later
 /// means adding it here, and every existing row becomes a miss on its own —
 /// which is the correct behaviour, and needs no migration to get it.
-fn candidate_key(model: &str, task: EmbedTask, text: &str) -> String {
+///
+/// The passage cap rides in it, so a cap change misses, and so does every
+/// row written before the cap did (review of #32).
+fn candidate_key(model: &str, max_chars: usize, task: EmbedTask, text: &str) -> String {
     let mut hasher = Sha256::new();
     // Length-prefixed: a statement is arbitrary text and may contain whatever
     // byte a delimiter would use, so fields are framed rather than joined.
     let wording = crate::embed_model::style_for(model).task_identity(task);
-    for part in [model, wording.as_str(), text] {
+    let cap = Some(format!("cap={max_chars}"));
+    for part in [
+        Some(model),
+        Some(wording.as_str()),
+        cap.as_deref(),
+        Some(text),
+    ]
+    .into_iter()
+    .flatten()
+    {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
@@ -885,7 +928,7 @@ pub fn embed_candidates(
     }
     let keys: Vec<String> = texts
         .iter()
-        .map(|t| candidate_key(&embedder.model, task, t))
+        .map(|t| candidate_key(&embedder.model, embedder.max_chars, task, t))
         .collect();
 
     // Hits, by position. A row whose key has moved on is simply absent here,
@@ -1067,7 +1110,43 @@ pub fn stored_identity_problem(conn: &Connection, e: &Embedder) -> Result<Option
             if (m.as_str(), d, i.as_str())
                 != (e.model.as_str(), e.dims, e.index_identity().as_str()) =>
         {
-            Some(format!("were written by '{m}' ({d} dims, '{i}')"))
+            // The same model, width and wording, and only the cap differs (or
+            // the store records none): say so, because "another model" would
+            // send the owner looking for a switch that never happened.
+            // A cap is read only from the exact suffix this module writes:
+            // nothing after the wording is no recorded cap; `|cap=<digits>`
+            // is one; anything else is another wording, and takes the
+            // generic arm below (review of #32).
+            let style = e.style().index_identity();
+            let cap_of = |id: &str| -> Option<String> {
+                let rest = id.strip_prefix(style.as_str())?;
+                if rest.is_empty() {
+                    return Some(String::new());
+                }
+                let n = rest.strip_prefix("|cap=")?;
+                (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
+            };
+            match (cap_of(&i), cap_of(&e.index_identity())) {
+                (Some(was), Some(now)) if (m.as_str(), d) == (e.model.as_str(), e.dims) => {
+                    // A store that records no cap cannot say which it was
+                    // written at, so setting one back is no cure: it would
+                    // match the identity and not the vectors (review of #32).
+                    Some(if was.is_empty() {
+                        format!(
+                            "were written by '{m}' before the passage cap was recorded, so the \
+                             cap they were written at is not known, and the cap in force is \
+                             {now} (only a rebuild records it)"
+                        )
+                    } else {
+                        format!(
+                            "were written by '{m}' at a passage cap of {was} characters, and \
+                             the cap in force is {now} (setting [llm] embed_max_chars back to \
+                             {was} would match them again)"
+                        )
+                    })
+                }
+                _ => Some(format!("were written by '{m}' ({d} dims, '{i}')")),
+            }
         }
         Some(_) => None,
         None if has_stored_vectors(conn)? => Some(
@@ -1155,6 +1234,11 @@ pub struct Cut {
     pub index: usize,
     pub kept: usize,
     pub of: usize,
+    /// Clipped at the passage cap (`max_chars`) rather than refused by the
+    /// server. Recorded on the same path, so it lives and dies with its
+    /// vector; reported apart, because it is the setting working as set,
+    /// not a refusal to repair, and an ALERT that never clears is noise.
+    pub by_cap: bool,
 }
 
 /// The `event_log` kind recording a stored vector that is of a shortened
@@ -1197,7 +1281,10 @@ fn store_vector(
             params![EMBED_CUT_EVENT, r#ref],
         )?;
         if let Some(c) = cut {
-            let payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+            let mut payload = serde_json::json!({ "kept": c.kept, "of": c.of, "model": model });
+            if c.by_cap {
+                payload["by"] = "cap".into();
+            }
             crate::ledger::log_event(
                 conn,
                 EMBED_CUT_EVENT,
@@ -1236,33 +1323,92 @@ pub fn purge_orphan_cuts(conn: &Connection) -> Result<usize> {
 
 /// Every stored vector that is still of a shortened passage, as
 /// (`vec_episode` | `vec_fact` | `vec_rejected`, row id) — a record whose
-/// vector is gone (deleted for repair, redacted) no longer counts.
+/// vector is gone (deleted for repair, redacted) no longer counts. Server
+/// cuts and cap clips both: see [`outstanding_cut_records`] to tell them
+/// apart.
 pub fn outstanding_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    Ok(outstanding_cut_records(conn)?
+        .into_iter()
+        .map(|(t, id, _)| (t, id))
+        .collect())
+}
+
+/// [`outstanding_cuts`], each with whether it was clipped at the passage
+/// cap (`true`) rather than refused by the server. One query per record;
+/// the cap clips are a share of the corpus under a short cap, so a caller
+/// that wants only their number reads [`capped_count`].
+pub fn outstanding_cut_records(conn: &Connection) -> Result<Vec<(String, i64, bool)>> {
+    let refs: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT ref, payload FROM event_log WHERE kind = ?1 ORDER BY id")?
+        .query_map(params![EMBED_CUT_EVENT], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = vec![];
+    for (r, payload) in refs {
+        let by_cap = payload
+            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+            .is_some_and(|p| p["by"] == "cap");
+        if let Some((table, id)) = live_vector_ref(conn, &r)? {
+            out.push((table, id, by_cap));
+        }
+    }
+    Ok(out)
+}
+
+/// A cut record's `<vec table>:<row id>`, if that vector is still stored.
+fn live_vector_ref(conn: &Connection, r: &str) -> Result<Option<(String, i64)>> {
+    let Some((table, id)) = r.split_once(':') else {
+        return Ok(None);
+    };
+    let col = match table {
+        "vec_episode" => "episode_id",
+        "vec_fact" => "fact_id",
+        "vec_rejected" => "candidate_id",
+        _ => return Ok(None),
+    };
+    let Ok(id) = id.parse::<i64>() else {
+        return Ok(None);
+    };
+    let present: bool = conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(present.then(|| (table.to_string(), id)))
+}
+
+/// How many cap-clip records are open and still have their vector, in one
+/// query: the same live-vector check [`live_vector_ref`] makes per row, so a
+/// record whose vector was deleted and not yet re-embedded is not counted.
+pub fn capped_count(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM event_log e WHERE e.kind = ?1 \
+           AND json_extract(e.payload, '$.by') = 'cap' \
+           AND ((e.ref LIKE 'vec_episode:%' AND EXISTS (SELECT 1 FROM vec_episode \
+                   WHERE episode_id = CAST(substr(e.ref, 13) AS INTEGER))) \
+             OR (e.ref LIKE 'vec_fact:%' AND EXISTS (SELECT 1 FROM vec_fact \
+                   WHERE fact_id = CAST(substr(e.ref, 10) AS INTEGER))) \
+             OR (e.ref LIKE 'vec_rejected:%' AND EXISTS (SELECT 1 FROM vec_rejected \
+                   WHERE candidate_id = CAST(substr(e.ref, 14) AS INTEGER))))",
+        params![EMBED_CUT_EVENT],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
+}
+
+/// [`outstanding_cut_records`] of server cuts only: the rows the `EMBED CUT`
+/// ALERT names, without a lookup per cap clip.
+pub fn outstanding_server_cuts(conn: &Connection) -> Result<Vec<(String, i64)>> {
     let refs: Vec<String> = conn
-        .prepare("SELECT ref FROM event_log WHERE kind = ?1 ORDER BY id")?
+        .prepare(
+            "SELECT ref FROM event_log WHERE kind = ?1 \
+             AND COALESCE(json_extract(payload, '$.by'), '') != 'cap' ORDER BY id",
+        )?
         .query_map(params![EMBED_CUT_EVENT], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out = vec![];
     for r in refs {
-        let Some((table, id)) = r.split_once(':') else {
-            continue;
-        };
-        let col = match table {
-            "vec_episode" => "episode_id",
-            "vec_fact" => "fact_id",
-            "vec_rejected" => "candidate_id",
-            _ => continue,
-        };
-        let Ok(id) = id.parse::<i64>() else {
-            continue;
-        };
-        let present: bool = conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = ?1)"),
-            params![id],
-            |r| r.get(0),
-        )?;
-        if present {
-            out.push((table.to_string(), id));
+        if let Some((table, id)) = live_vector_ref(conn, &r)? {
+            out.push((table, id));
         }
     }
     Ok(out)
@@ -1299,7 +1445,8 @@ pub fn embed_pending_episodes(
                 c,
                 &embedder.model,
             )?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -1331,7 +1478,8 @@ pub fn embed_pending_facts(
         for (i, ((id, _), vec)) in chunk.iter().zip(vecs.iter()).enumerate() {
             let c = cut.iter().find(|c| c.index == i);
             store_vector(conn, "vec_fact", "fact_id", *id, vec, c, &embedder.model)?;
-            if c.is_some() {
+            // Server cuts only: a cap clip is recorded, reported apart.
+            if c.is_some_and(|c| !c.by_cap) {
                 out.cut.push(*id);
             }
             out.n += 1;
@@ -1518,7 +1666,7 @@ mod cache_tests {
              VALUES (?1, ?2, ?3, ?4, datetime('now'))",
             params![
                 id,
-                candidate_key(&e.model, EmbedTask::Document, text),
+                candidate_key(&e.model, e.max_chars, EmbedTask::Document, text),
                 e.dims as i64,
                 vec_to_bytes(v)
             ],
@@ -1630,7 +1778,12 @@ mod cache_tests {
             "INSERT INTO candidate_embedding (candidate_id, text_hash, dims, embedding)
              VALUES (1, ?1, 4, ?2)",
             params![
-                candidate_key(&e.model, EmbedTask::Document, "Sage plays the cello"),
+                candidate_key(
+                    &e.model,
+                    e.max_chars,
+                    EmbedTask::Document,
+                    "Sage plays the cello"
+                ),
                 // Two floats where the row claims four — a truncated write.
                 vec_to_bytes(&[1.0, 0.0])
             ],
@@ -2151,9 +2304,17 @@ mod tests {
             }
             format!("{:x}", h.finalize())
         };
+        // The cap now rides in every key, so each row written before it
+        // misses once and is re-embedded: the cost of recording the cap
+        // always (the owner's ruling, review of #32).
         for task in [EmbedTask::Document, EmbedTask::Dedup] {
-            assert_eq!(
-                candidate_key(crate::embed_model::HARRIER, task, "Rowan keeps bees."),
+            assert_ne!(
+                candidate_key(
+                    crate::embed_model::HARRIER,
+                    crate::embed_model::DEFAULT_MAX_CHARS,
+                    task,
+                    "Rowan keeps bees."
+                ),
                 old_key(crate::embed_model::HARRIER, task, "Rowan keeps bees.")
             );
         }
@@ -2199,7 +2360,16 @@ mod tests {
             "nothing recorded"
         );
 
+        // harrier's wording with no cap: written before caps were recorded,
+        // so a mismatch even for harrier (review of #32) ...
         set_embed_meta(&conn, crate::embed_model::HARRIER, 1024, "document").unwrap();
+        assert!(
+            index_identity_mismatch(&conn, &e).unwrap().is_some(),
+            "an unrecorded cap is unknown"
+        );
+        // ... and what harrier writes now matches.
+        let harrier_now = e.index_identity();
+        set_embed_meta(&conn, crate::embed_model::HARRIER, 1024, &harrier_now).unwrap();
         assert_eq!(
             index_identity_mismatch(&conn, &e).unwrap(),
             None,
@@ -2207,9 +2377,10 @@ mod tests {
         );
 
         e.model = crate::embed_model::EMBEDDINGGEMMA_2.into();
+        e.max_chars = 8_000;
         assert_eq!(
             index_identity_mismatch(&conn, &e).unwrap(),
-            Some((crate::embed_model::HARRIER.into(), 1024, "document".into()))
+            Some((crate::embed_model::HARRIER.into(), 1024, harrier_now))
         );
         // Same name, same width, the wording recorded by another style.
         set_embed_meta(
@@ -2282,6 +2453,65 @@ mod tests {
 
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
         assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "its own");
+
+        // A store recorded before caps were (the wording alone): its cap
+        // is unknown, so it is refused at every cap, the default included,
+        // and only a rebuild is offered (the owner's ruling, review of #32).
+        let style = e.style().index_identity();
+        set_embed_meta(&conn, &e.model, e.dims, &style).unwrap();
+        let at_default = Embedder {
+            model: e.model.clone(),
+            dims: e.dims,
+            max_chars: crate::embed_model::DEFAULT_MAX_CHARS,
+            ..Embedder::default()
+        };
+        assert!(at_default.index_identity().ends_with("|cap=24000"));
+        let said = why_not_add_to(&conn, &at_default)
+            .unwrap()
+            .expect("an unrecorded cap is not the default");
+        assert!(
+            said.contains("before the passage cap was recorded"),
+            "{said}"
+        );
+        assert!(
+            stored_vectors_note(&conn, &at_default).is_some(),
+            "readers refuse it too"
+        );
+        let mut capped = Embedder {
+            model: e.model.clone(),
+            dims: e.dims,
+            max_chars: 8_000,
+            ..Embedder::default()
+        };
+        assert!(capped.index_identity().ends_with("|cap=8000"));
+        let said = why_not_add_to(&conn, &capped)
+            .unwrap()
+            .expect("a cap change");
+        // Named as a cap change, not as another model's vectors.
+        assert!(
+            said.contains("before the passage cap was recorded"),
+            "{said}"
+        );
+        assert!(said.contains("the cap in force is 8000"), "{said}");
+        assert!(
+            !said.contains("would match them again"),
+            "no unsound cure: {said}"
+        );
+        // Composed as a caller composes it: one well-formed sentence.
+        let note = stored_vectors_note(&conn, &capped).expect("a reader's note");
+        assert!(
+            !note.contains(", or,") && !note.contains("or, but"),
+            "{note}"
+        );
+        assert!(note.contains("(only a rebuild records it), but"), "{note}");
+        // A store that names its cap is offered the cap back, which is sound.
+        set_embed_meta(&conn, &e.model, e.dims, &at_default.index_identity()).unwrap();
+        let said = why_not_add_to(&conn, &capped)
+            .unwrap()
+            .expect("a cap change");
+        assert!(said.contains("embed_max_chars back to 24000"), "{said}");
+        capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
+        assert_eq!(why_not_add_to(&conn, &capped).unwrap(), None, "its own cap");
     }
 
     // ── Shortening a refused input ─────────────────────────────────────────
@@ -2366,6 +2596,127 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    /// A passage past the cap is clipped before the server sees it, and that
+    /// is recorded as a cut flagged `by_cap`, with `of` the whole passage;
+    /// a server cut's `of` is the whole passage too, not the capped prefix
+    /// (review of #32).
+    #[test]
+    fn a_passage_past_the_cap_is_recorded_not_silently_partial() {
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = Embedder {
+            max_chars: 50,
+            ..sized_embedder(url)
+        };
+        let texts = vec!["s".repeat(40), "L".repeat(70)];
+        let (_, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
+        assert_eq!(
+            cut,
+            [Cut {
+                index: 1,
+                kept: 50,
+                of: 70,
+                by_cap: true
+            }]
+        );
+        // Past the server's batch too: the server's cut, measured against
+        // the whole passage.
+        let (url, _) = size_limited_server(30, 100_000, true);
+        let e = Embedder {
+            max_chars: 50,
+            ..sized_embedder(url)
+        };
+        let (_, cut) = e.embed_noting_cuts(&texts, EmbedTask::Document).unwrap();
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!(cut.iter().all(|c| !c.by_cap), "{cut:?}");
+        assert_eq!(cut[1].of, 70);
+    }
+
+    /// A cap clip is recorded with its vector and counted apart from the
+    /// server's cuts: one query for the count, and the ALERT's list names
+    /// only what raising the server's batch would repair (review of #32).
+    #[test]
+    fn cap_clips_are_counted_apart_from_server_cuts() {
+        let conn = crate::db::open_memory().unwrap();
+        let (url, _) = size_limited_server(100, 100_000, true);
+        let e = Embedder {
+            max_chars: 200,
+            ..sized_embedder(url)
+        };
+        rebuild_vec_tables(&conn, e.dims).unwrap();
+        let mut ids = vec![];
+        for (sid, body) in [
+            ("c-1", "a".repeat(80)),
+            ("c-2", "b".repeat(150)),
+            ("c-3", "c".repeat(300)),
+        ] {
+            let ep = crate::episode::Episode {
+                id: 0,
+                uid: String::new(),
+                source: "note".into(),
+                source_id: sid.into(),
+                source_ref: None,
+                body,
+                occurred_at: "2026-08-01 12:00:00".into(),
+                occurred_end: None,
+                ingested_at: String::new(),
+                lat: None,
+                lon: None,
+                location: None,
+                sensitivity: "personal".into(),
+                scope_id: None,
+                meta: None,
+                raw: None,
+            };
+            ids.push(crate::episode::upsert_episode(&conn, &ep).unwrap().0);
+        }
+        // 150 is refused by the server (batch 100); 300 is clipped at the
+        // cap to 200 first, then refused too, so it is the server's cut.
+        let out = embed_pending_episodes(&conn, &e, 10, 8).unwrap();
+        assert_eq!(out.cut, vec![ids[1], ids[2]], "server cuts only");
+        assert_eq!(capped_count(&conn).unwrap(), 0);
+        // A server that takes anything: the 300 is a cap clip alone.
+        let (url, _) = size_limited_server(100_000, 1_000_000, true);
+        let wide = Embedder {
+            max_chars: 200,
+            ..sized_embedder(url)
+        };
+        conn.execute("DELETE FROM vec_episode", []).unwrap();
+        let out = embed_pending_episodes(&conn, &wide, 10, 8).unwrap();
+        assert!(out.cut.is_empty(), "{out:?}");
+        assert_eq!(capped_count(&conn).unwrap(), 1);
+        assert!(outstanding_server_cuts(&conn).unwrap().is_empty());
+        // A vector deleted and not yet re-embedded is not counted.
+        conn.execute("DELETE FROM vec_episode WHERE episode_id = ?1", [ids[2]])
+            .unwrap();
+        assert_eq!(capped_count(&conn).unwrap(), 0);
+        conn.execute("DELETE FROM vec_episode", []).unwrap();
+        embed_pending_episodes(&conn, &wide, 10, 8).unwrap();
+        assert_eq!(
+            outstanding_cut_records(&conn).unwrap(),
+            vec![("vec_episode".to_string(), ids[2], true)]
+        );
+    }
+
+    /// The candidate cache misses on a cap change and stays warm at the
+    /// default (review of #32).
+    #[test]
+    fn the_candidate_key_names_a_non_default_cap() {
+        use crate::embed_model::{DEFAULT_MAX_CHARS, EMBEDDINGGEMMA_2};
+        let k = |cap| candidate_key(EMBEDDINGGEMMA_2, cap, EmbedTask::Document, "x");
+        assert_ne!(k(8_000), k(DEFAULT_MAX_CHARS));
+        assert_ne!(k(8_000), k(9_000));
+        assert_eq!(k(DEFAULT_MAX_CHARS), k(DEFAULT_MAX_CHARS));
+        // A row written before the cap rode in the key misses at every cap.
+        let mut old = Sha256::new();
+        let wording =
+            crate::embed_model::style_for(EMBEDDINGGEMMA_2).task_identity(EmbedTask::Document);
+        for part in [EMBEDDINGGEMMA_2, wording.as_str(), "x"] {
+            old.update((part.len() as u64).to_le_bytes());
+            old.update(part.as_bytes());
+        }
+        assert_ne!(format!("{:x}", old.finalize()), k(DEFAULT_MAX_CHARS));
     }
 
     fn sized_embedder(base_url: String) -> Embedder {

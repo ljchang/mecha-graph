@@ -97,7 +97,7 @@ fn cosine_floor(
     e.thresholds.get(t).ok_or_else(|| {
         mecha_graph_core::Error::Other(format!(
             "{} (or pass --threshold for this run)",
-            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, t, what)
+            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, e.max_chars, t, what)
         ))
     })
 }
@@ -1609,21 +1609,29 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         // line here is either that, or the owner's own
                         // override — never a borrowed scale (found on review).
                         format!(
-                            "Its cosine thresholds are the ones measured for '{}' at {} dims, or \
-                             your [llm] / env overrides — if an override was measured on other \
+                            "Its cosine thresholds are the ones measured for '{}' at {} dims and \
+                             a {}-character passage cap, or your [llm] / env overrides — if an override was measured on other \
                              vectors, re-derive it before `precheck --auto-accept`.",
-                            embedder.model, embedder.dims
+                            embedder.model, embedder.dims, embedder.max_chars
                         )
                     } else {
-                        format!(
-                            "It has no calibrated {} — the stages reading them stay off until \
-                             they are measured and set.",
-                            unset
-                                .iter()
-                                .map(|t| t.config_key())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
+                        // One line per unset threshold, from the message
+                        // every skipped stage prints, so the cure it names
+                        // (a width, a cap, or a measurement) is the same
+                        // here, before the rebuild (review of #32).
+                        unset
+                            .iter()
+                            .map(|t| {
+                                mecha_graph_core::embed_model::unset_message(
+                                    &embedder.model,
+                                    embedder.dims,
+                                    embedder.max_chars,
+                                    *t,
+                                    "its stage is",
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     }
                 );
             }
@@ -1646,7 +1654,18 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // so the nightly ALERT repeats until the vector is repaired and
             // the record outlives log rotation. Pinned for the ALERT
             // (`EMBED CUT — <n> `).
-            let open = embed::outstanding_cuts(&conn)?;
+            // Clipped at the passage cap: the setting working as set, so a
+            // count beside the run, not the ALERT (review of #32).
+            let capped = embed::capped_count(&conn)?;
+            if capped > 0 {
+                println!(
+                    "embed: {capped} stored vector(s) are of a passage's first {} characters \
+                     (the passage cap, [llm] embed_max_chars); the rest of each is found by \
+                     words only",
+                    embedder.max_chars
+                );
+            }
+            let open = embed::outstanding_server_cuts(&conn)?;
             if !open.is_empty() {
                 let new = ep.cut.len() + f.cut.len() + r.cut.len();
                 let list = |table: &str, what: &str| {
@@ -1999,7 +2018,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // The singleton drop is reported, never silent: a view that
                 // shows less than the queue must say how much less.
                 println!(
-                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th:.2}; singletons stay in their class listings)\n",
+                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th:.3}; singletons stay in their class listings)\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -2049,7 +2068,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 let covered: usize = gs.iter().map(|g| g.size()).sum();
                 println!(
-                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th:.2})\n",
+                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th:.3})\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -2317,7 +2336,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would accept", similar.len());
                     for (id, sim) in &similar {
-                        println!("  #{id}  cosine {sim:.2}");
+                        println!("  #{id}  cosine {sim:.3}");
                     }
                     return Ok(());
                 }
@@ -2415,7 +2434,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would reject", similar.len());
                     for (id, sim) in &similar {
-                        println!("  #{id}  cosine {sim:.2}");
+                        println!("  #{id}  cosine {sim:.3}");
                     }
                     return Ok(());
                 }
@@ -3920,15 +3939,24 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // with the grep.
                 println!("SEMANTIC TIERS OFF — {line}");
             }
-            if r.cut_statements > 0 {
+            let refused = r.cut_statements.saturating_sub(r.capped_statements);
+            if refused > 0 {
                 // Its own marker: the nightlies ALERT on it, since these
                 // statements skip every semantic lane and come back each
                 // night until the server takes them whole.
                 println!(
-                    "CUT STATEMENTS — {} too long for the embedding server whole: compared on \
-                     no vector and held for review, never auto-accepted or minted (raise its \
-                     -ub / -c)",
-                    r.cut_statements
+                    "CUT STATEMENTS — {refused} too long for the embedding server whole: \
+                     compared on no vector and held for review, never auto-accepted or minted \
+                     (raise its -ub / -c)"
+                );
+            }
+            if r.capped_statements > 0 {
+                // Past the passage cap: the setting, not a refusal, so no
+                // ALERT marker (review of #32).
+                println!(
+                    "precheck: {} statement(s) longer than the passage cap ([llm] \
+                     embed_max_chars): compared on no vector and held for review",
+                    r.capped_statements
                 );
             }
             if r.semantic_skipped {
@@ -3964,11 +3992,22 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     "cascade agreement with {} human verdicts, by cosine floor:",
                     doc.verdicts
                 );
-                if doc.cut + ded.cut > 0 {
+                let refused = (
+                    doc.cut.saturating_sub(doc.capped),
+                    ded.cut.saturating_sub(ded.capped),
+                );
+                if refused.0 + refused.1 > 0 {
                     println!(
                         "  ({} document / {} dedup statements left off: too long for the \
                          embedding server whole)",
-                        doc.cut, ded.cut
+                        refused.0, refused.1
+                    );
+                }
+                if doc.capped + ded.capped > 0 {
+                    println!(
+                        "  ({} document / {} dedup statements left off: longer than the \
+                         passage cap, [llm] embed_max_chars)",
+                        doc.capped, ded.capped
                     );
                 }
                 let fmt = |p: &mecha_graph_core::similar::CalibrationPoint| match p.agreement {
@@ -3993,7 +4032,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     e.thresholds
                         .global_group
                         .map_or("unset — [llm] embed_global_group_threshold".to_string(), |t| {
-                            format!("{t:.2}")
+                            format!("{t:.3}")
                         })
                 );
             }
@@ -4530,7 +4569,7 @@ reject: it was never true (retracted; the class learns)"
                 println!("no near-duplicate live facts at threshold {threshold}");
             }
             for p in &pairs {
-                println!("{:.2}  keep {}  «{}»", p.similarity, &p.keep_uid[..8], p.keep_statement);
+                println!("{:.3}  keep {}  «{}»", p.similarity, &p.keep_uid[..8], p.keep_statement);
                 println!("      drop {}  «{}»", &p.drop_uid[..8], p.drop_statement);
                 if apply {
                     fact::supersede_fact(&conn, &p.drop_uid, None)?;

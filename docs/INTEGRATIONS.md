@@ -172,7 +172,9 @@ isolated.
   `embed::ensure_vec_dims` reconciles the `vec0` tables to `embed_dims` by
   rebuilding them — destructive by necessity, since vectors of a different
   width or model are not convertible — and `embed_meta` records
-  (model, dims, prompt wording). `mecha-graph embed` refuses to add vectors
+  (model, dims, prompt wording, and the passage cap). A store recorded
+  before the cap was has an unknown cap and is refused until
+  `embed --rebuild`, once, after upgrading. `mecha-graph embed` refuses to add vectors
   to tables holding another identity at the same width, or vectors with no
   recorded identity at all (a snapshot older than `embed_meta`; readers
   treat that state the same way) —
@@ -201,21 +203,32 @@ isolated.
   Qwen3-Embedding-0.6B. Each threshold comes from its env var, else its
   `[llm]` key, else the model's table entry:
 
-  | `[llm]` key / env var | what reads it | harrier |
-  |---|---|---|
-  | `embed_dup_threshold` / `MECHA_GRAPH_EMBED_DUP_THRESHOLD` | precheck semantic dedup + rejection memory, `dedupe-facts` default | 0.97 |
-  | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 |
-  | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 |
-  | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 |
-  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 |
+  | `[llm]` key / env var | what reads it | harrier | embeddinggemma-2 | wemm-embedding-omni-5b |
+  |---|---|---|---|---|
+  | `embed_dup_threshold` / `MECHA_GRAPH_EMBED_DUP_THRESHOLD` | precheck semantic dedup + rejection memory, `dedupe-facts` default | 0.97 | 0.975 | 0.976 |
+  | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 | 0.875 | 0.858 |
+  | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 | 0.921 | 0.921 |
+  | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 | 0.921 | 0.921 |
+  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 | 0.146 | 0.123 |
 
-  The harrier column is harrier's calibration at its native 1024 dims and
-  nothing else's: a known model at any other `embed_dims` (a truncated
-  width is another scale) counts as unmeasured, as below, unless you set
-  the keys yourself. `embed_dims` defaults to 768, so a config naming
-  harrier needs `embed_dims = 1024` beside it to keep its thresholds.
-  `embeddinggemma-2` and `wemm-embedding-omni-5b` ship with all five
-  **unset**, as does any unknown name. Unset and not overridden, the stage
+  The harrier column is harrier's own calibration. The other two were
+  rate-matched to it on the owner's graph (2026-12-11): each line passes the
+  same share of statements (by nearest neighbour, over 4,000 candidate
+  statements) or of kNN centroid pairs (362 nodes) that harrier's does.
+  Each column holds at its model's native width (1024, 768, 2560) and at
+  the passage cap it was measured at, which is the default `embed_max_chars`
+  for that model (8,000 characters for `embeddinggemma-2`, 24,000 for the
+  others). A known model at any other `embed_dims` (a truncated width is
+  another scale) counts as unmeasured, as below, unless you set the keys
+  yourself; at any other cap it keeps its statement lines and loses its kNN
+  line (other text for every long episode, and through the centring every
+  centred cosine). `embed_dims` defaults to 768, so a config naming
+  harrier needs `embed_dims = 1024` beside it to keep its thresholds, and
+  one naming `wemm-embedding-omni-5b` needs `embed_dims = 2560`
+  (`embeddinggemma-2`'s native width is the default). Naming one of the
+  three at its native width and re-embedding puts all five lines **live**,
+  `precheck --auto-accept` included. An unknown name, or a known one at
+  another width, has all five **unset**. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck
   drops the lanes that need it (and auto-accept, when the dup or flag line is
   missing) and prints `SEMANTIC TIERS OFF — …` naming the model and the key —
@@ -226,8 +239,8 @@ isolated.
   group view says which key to set. A value outside [-1, 1] is ignored with
   a warning, and so is a flag or restatement line at or above the dup line
   (the dup arm is tested first, so such a lane could never fire). Measure on your own store (`dedupe-facts --threshold`,
-  `calibrate-groups`, whose sweep starts at 0.80 for harrier and at 0.50 for
-  a model not yet measured) before setting one, and before
+  `calibrate-groups`, whose sweep starts at 0.80 for the three measured
+  models and at 0.50 for any other) before setting one, and before
   `precheck --auto-accept`. `nightly.sh` and `nightly-mecha.sh` both raise an
   ALERT on `SEMANTIC TIERS OFF —`. An install that never set `embed_model`
   recorded its index as the placeholder `embed`; writing the real name in
@@ -239,7 +252,10 @@ isolated.
   `--pooling last` is for the causal (decoder-only) embedders — harrier and
   WeMM; a bidirectional one such as EmbeddingGemma takes the pooling its
   model card names, and llama-server must hold each of its inputs whole in
-  one physical batch (`-ub`). A passage the server refuses as too long
+  one physical batch (`-ub`). The graph's own cap (`embed_max_chars`, 8,000
+  characters for `embeddinggemma-2`) sits well inside that, and is part of
+  what a stored vector is: a store records it, and a store written at
+  another cap is refused like one written by another model. A passage the server refuses as too long
   (`too large to process … physical batch size`, or past the context) is cut
   and retried — in proportion to the sizes the refusal states, else by
   half, at most six times — and the cut is logged with the input's position

@@ -410,6 +410,7 @@ pub fn link_knn_with(
             Some(crate::embed_model::unset_message(
                 &e.model,
                 e.dims,
+                e.max_chars,
                 crate::embed_model::Threshold::Knn,
                 "the kNN linker",
             )),
@@ -614,7 +615,7 @@ pub fn link_knn_at(conn: &Connection, threshold: Option<f64>) -> Result<usize> {
             object: Some(nb.clone()),
             object_value: None,
             statement: format!(
-                "{na} and {nb} appear in semantically similar contexts (centered cosine {sim:.2}) — likely related"
+                "{na} and {nb} appear in semantically similar contexts (centered cosine {sim:.3}) — likely related"
             ),
             valid_from: None,
             // The floor maps to 0.4, rising 1.5 per unit of cosine above it

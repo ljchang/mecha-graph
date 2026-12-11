@@ -433,10 +433,16 @@ pub fn similar_to(
     // fragment: a cut seed refuses the cascade, and a cut member is left
     // out of it, for a person to judge alone (found on review).
     let was_cut = |i: usize| cut.iter().any(|c| c.index == i);
-    if was_cut(seed_idx) {
+    if let Some(c) = cut.iter().find(|c| c.index == seed_idx) {
+        let why = if c.by_cap {
+            "longer than the passage cap ([llm] embed_max_chars), so only its first \
+             characters were embedded (judge this one alone; a longer cap changes the \
+             store's identity, so it means `embed --rebuild`)"
+        } else {
+            "too long for the embedding server whole (raise the server's -ub / -c)"
+        };
         return Err(Error::Embed(format!(
-            "candidate {seed_id}'s statement is too long for the embedding server whole — \
-             no --like cascade on a fragment's vector (raise the server's -ub / -c)"
+            "candidate {seed_id}'s statement is {why} — no --like cascade on a fragment's vector"
         )));
     }
     let seed_vec = &vecs[seed_idx];
@@ -546,6 +552,9 @@ pub struct CalibrationReport {
     /// statement only shortened — the long ones, so a curve with many of
     /// these under-measures long statements.
     pub cut: usize,
+    /// Of `cut`, the ones clipped at the passage cap rather than refused by
+    /// the server: raising the server's batch does not reach them.
+    pub capped: usize,
     pub points: Vec<CalibrationPoint>,
     /// The same curve over pairs that share a (proposer, predicate) class
     /// — the within-class cascade's floor is judged by THESE, because in
@@ -659,6 +668,7 @@ pub fn calibrate_global_threshold(
         sweep_from: from,
         verdicts: rows.len() - cut.len(),
         cut: cut.len(),
+        capped: cut.iter().filter(|c| c.by_cap).count(),
         points: calibration_points(&sims, from_pct),
         same_class_points: calibration_points(&same_class, from_pct),
         cross_class_points: calibration_points(&cross_class, from_pct),
