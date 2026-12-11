@@ -249,7 +249,10 @@ isolated.
   `--pooling last` is for the causal (decoder-only) embedders — harrier and
   WeMM; a bidirectional one such as EmbeddingGemma takes the pooling its
   model card names, and llama-server must hold each of its inputs whole in
-  one physical batch (`-ub`). A passage the server refuses as too long
+  one physical batch (`-ub`). The graph's own cap (`embed_max_chars`, 8,000
+  characters for `embeddinggemma-2`) sits well inside that, and is part of
+  what a stored vector is: a store records it when it is not 24,000, and a
+  store written at another cap is refused like one written by another model. A passage the server refuses as too long
   (`too large to process … physical batch size`, or past the context) is cut
   and retried — in proportion to the sizes the refusal states, else by
   half, at most six times — and the cut is logged with the input's position

@@ -234,10 +234,10 @@ pub struct Embedder {
     pub base_url: String,
     pub model: String,
     pub dims: usize,
-    /// Characters kept per input. Generous by default: the models in play carry
-    /// 32k-token windows, where nomic's 8k was the reason for the old
-    /// 8,000-char clip. Still bounded, because one pathological episode should
-    /// not become one pathological request.
+    /// Characters kept per input: the configured cap, else the model's own
+    /// (`KnownModel::max_chars`, the cap its lines were measured at), else
+    /// 24,000. Part of what a vector is, so the stored identity names it
+    /// ([`Embedder::index_identity`]).
     pub max_chars: usize,
     /// The cosine thresholds for `model`, resolved once at construction
     /// (env var, then `[llm]` key, then the model table). `None` means the
@@ -284,8 +284,18 @@ impl Embedder {
 
     /// What `embed_meta` records for vectors this embedder writes to the
     /// searchable tables — see [`PromptStyle::index_identity`].
+    ///
+    /// The passage cap is part of it when it is not the 24,000 every store
+    /// was written at before a model could carry its own: another cap is
+    /// other text for every long episode, so a cap change is refused like a
+    /// model change rather than mixed into the store (review of #32).
     pub fn index_identity(&self) -> String {
-        self.style().index_identity()
+        let style = self.style().index_identity();
+        if self.max_chars == crate::embed_model::DEFAULT_MAX_CHARS {
+            style
+        } else {
+            format!("{style}|cap={}", self.max_chars)
+        }
     }
 
     /// Embed a batch. Returns one vector per input, in order.
@@ -2280,6 +2290,34 @@ mod tests {
 
         set_embed_meta(&conn, &e.model, e.dims, &e.index_identity()).unwrap();
         assert_eq!(why_not_add_to(&conn, &e).unwrap(), None, "its own");
+
+        // The same model at another passage cap: other text for every long
+        // episode, refused like another model (review of #32). The default
+        // cap adds nothing, so a store written before the cap was recorded
+        // reads as written at it.
+        let mut capped = Embedder {
+            model: e.model.clone(),
+            dims: e.dims,
+            max_chars: 8_000,
+            ..Embedder::default()
+        };
+        if e.max_chars != crate::embed_model::DEFAULT_MAX_CHARS {
+            // The store above was recorded at e's cap; record it at the default.
+            let e24 = Embedder {
+                model: e.model.clone(),
+                dims: e.dims,
+                max_chars: crate::embed_model::DEFAULT_MAX_CHARS,
+                ..Embedder::default()
+            };
+            set_embed_meta(&conn, &e24.model, e24.dims, &e24.index_identity()).unwrap();
+        }
+        assert!(capped.index_identity().ends_with("|cap=8000"));
+        assert!(
+            why_not_add_to(&conn, &capped).unwrap().is_some(),
+            "a cap change"
+        );
+        capped.max_chars = crate::embed_model::DEFAULT_MAX_CHARS;
+        assert_eq!(capped.index_identity(), capped.style().index_identity());
     }
 
     // ── Shortening a refused input ─────────────────────────────────────────

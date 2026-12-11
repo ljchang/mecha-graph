@@ -220,8 +220,14 @@ pub fn resolve_max_chars(
         .and_then(|s| s.trim().parse().ok())
         .or(cfg.embed_max_chars)
         .or(known_model(model).map(|m| m.max_chars))
-        .unwrap_or(24_000)
+        .unwrap_or(DEFAULT_MAX_CHARS)
 }
+
+/// The passage cap every store was embedded at before a model could carry
+/// its own. A store's recorded identity names its cap only when it is not
+/// this, so a store written before the cap was recorded reads as written at
+/// it (`Embedder::index_identity`).
+pub const DEFAULT_MAX_CHARS: usize = 24_000;
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store
 /// behaves as it did before the table existed. The calibration that chose
@@ -293,7 +299,9 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         style: PromptStyle::EmbeddingGemma,
         thresholds: EMBEDDINGGEMMA_2_THRESHOLDS,
         sweep_from_pct: 80,
-        // An encoder takes a passage in one physical batch (-ub 8192).
+        // A choice, not a limit: 8,000 characters is about 2,000 tokens,
+        // well inside the server's 8,192-token batch. It is the cap these
+        // lines were measured at, so raising it means measuring them again.
         max_chars: 8_000,
     },
     KnownModel {
@@ -456,19 +464,34 @@ pub fn unset_message(
     // Only when the native width has this line: telling someone to
     // re-embed at a width that is just as unmeasured is a full rebuild for
     // the same message back (found on review).
-    let width = match known_model(model) {
-        Some(m) if m.native_dims != dims && m.thresholds.get(t).is_some() => format!(
-            " at {dims} dims (its lines were measured at {}: set [llm] embed_dims = {} to use \
-             them, or measure this width)",
-            m.native_dims, m.native_dims
-        ),
-        Some(m) if m.max_chars != max_chars && m.thresholds.get(t).is_some() => format!(
-            " at a {max_chars}-character passage cap (its lines were measured at {}: unset \
-             [llm] embed_max_chars and MECHA_GRAPH_EMBED_MAX_CHARS, or set them to {}, and \
-             re-embed, or measure this cap)",
-            m.max_chars, m.max_chars
-        ),
-        _ => String::new(),
+    // Every mismatch at once: naming only the first costs a full rebuild
+    // to learn the second (review of #32).
+    let width = match known_model(model).filter(|m| m.thresholds.get(t).is_some()) {
+        Some(m) => {
+            let mut off = Vec::new();
+            if m.native_dims != dims {
+                off.push(format!(
+                    "{dims} dims (measured at {}: set [llm] embed_dims = {})",
+                    m.native_dims, m.native_dims
+                ));
+            }
+            if m.max_chars != max_chars {
+                off.push(format!(
+                    "a {max_chars}-character passage cap (measured at {}: unset [llm] \
+                     embed_max_chars and MECHA_GRAPH_EMBED_MAX_CHARS, or set them to {})",
+                    m.max_chars, m.max_chars
+                ));
+            }
+            if off.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " at {} — re-embed after the change, or measure here",
+                    off.join(" and ")
+                )
+            }
+        }
+        None => String::new(),
     };
     format!(
         "embedding model '{model}' has no calibrated {}{width} — {skipped} skipped rather than \
@@ -783,6 +806,7 @@ mod tests {
             for line in [
                 m.thresholds.flag,
                 m.thresholds.restatement,
+                m.thresholds.global_group,
                 m.thresholds.dup,
             ]
             .into_iter()
