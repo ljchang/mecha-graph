@@ -1166,7 +1166,7 @@ pub fn precheck_pending_with(
                             conn,
                             c.id,
                             &format!(
-                                "precheck: paraphrase of a claim the review already                                  rejected (cosine {sim:.2} to '{what}')"
+                                "precheck: paraphrase of a claim the review already                                  rejected (cosine {sim:.3} to '{what}')"
                             ),
                             false,
                         )?;
@@ -1397,7 +1397,7 @@ pub fn precheck_pending_with(
                         fact::reject_candidate_opts(
                             conn,
                             c.id,
-                            &format!("precheck: semantic duplicate of {what} (cosine {sim:.2})"),
+                            &format!("precheck: semantic duplicate of {what} (cosine {sim:.3})"),
                             false,
                         )?;
                     }
@@ -1461,7 +1461,7 @@ pub fn precheck_pending_with(
                     if let serde_json::Value::Object(map) = &mut live_payload {
                         map.insert(
                             "precheck_similar_to".into(),
-                            serde_json::Value::String(format!("{what} (cosine {sim:.2})")),
+                            serde_json::Value::String(format!("{what} (cosine {sim:.3})")),
                         );
                     }
                     fact::update_candidate_payload(conn, c.id, &live_payload)?;
@@ -1532,7 +1532,7 @@ pub fn precheck_pending_with(
                 if let Some((sim, what)) = &flagged_similar {
                     map.insert(
                         "precheck_similar_to".into(),
-                        serde_json::Value::String(format!("{what} (cosine {sim:.2})")),
+                        serde_json::Value::String(format!("{what} (cosine {sim:.3})")),
                     );
                 }
                 if let Some(existing) = &contradiction {
@@ -2477,7 +2477,7 @@ mod tests {
     /// harrier's thresholds dedups the twin and folds the restatement,
     /// which is what makes the zeros below a finding and not a dead stub.
     #[test]
-    fn an_uncalibrated_model_runs_no_semantic_lane() {
+    fn a_model_with_its_lines_unset_runs_no_semantic_lane() {
         let conn = open_memory().unwrap();
         twin_and_restatement(&conn);
 

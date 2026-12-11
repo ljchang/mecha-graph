@@ -219,9 +219,15 @@ of line:
   statements whose nearest neighbour clears it. Harrier passes **1.4%** at
   0.97, **8.8%** at 0.90 and **27.7%** at 0.83. Each new model's line is
   the cosine that passes the same share.
-- **kNN line**. Node centroids built from 22,649 episodes over 362 nodes,
-  mean-centred per model as the linker centres them, and every same-type
-  pair. Harrier passes **25.8%** of pairs at 0.15.
+- **kNN line**. Node centroids built exactly as `link_knn_at` builds them:
+  `KNN_TYPES` only (persons excluded), nodes with at least
+  `KNN_MIN_MENTIONS` (3) episodes, each episode embedded at the model's own
+  passage cap (`KnownModel::max_chars`: 8,000 characters for
+  EmbeddingGemma 2, 24,000 for the others), then mean-centred over that
+  retained set. 362 nodes from 22,649 episodes, and every same-type pair.
+  Either restriction, or another cap, changes every centred cosine, so the
+  line holds only for this construction. Harrier passes **25.8%** of pairs
+  at 0.15.
 
 | line | harrier | embeddinggemma-2 | wemm-embedding-omni-5b |
 |---|---|---|---|
@@ -230,7 +236,8 @@ of line:
 | flag | 0.83 | 0.875 | 0.858 |
 | knn (centred) | 0.15 | 0.146 | 0.123 |
 
-Matching each line separately also reproduces the bands between them:
+The two models' restatement lines agree by measurement (0.9214 each), not
+by copy. Matching each line separately also reproduces the bands between them:
 harrier holds 7.4% of statements in [restatement, dup) and 26.3% in
 [flag, dup), and so does each new model.
 

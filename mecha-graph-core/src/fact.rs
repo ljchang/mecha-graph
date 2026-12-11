@@ -2066,7 +2066,7 @@ pub fn reject_candidate_cascade(
     cosine: Option<f64>,
 ) -> Result<()> {
     let reason = match cosine {
-        Some(c) => format!("cascade: similar to #{seed_id} (cosine {c:.2})"),
+        Some(c) => format!("cascade: similar to #{seed_id} (cosine {c:.3})"),
         // An explicit listing carries no score — the person read the group.
         None => format!("cascade: listed with #{seed_id}"),
     };

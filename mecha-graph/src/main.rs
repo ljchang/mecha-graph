@@ -1999,7 +1999,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 // The singleton drop is reported, never silent: a view that
                 // shows less than the queue must say how much less.
                 println!(
-                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th}; singletons stay in their class listings)\n",
+                    "{} group(s) covering {covered} of {considered} pending (cosine >= {th:.3}; singletons stay in their class listings)\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -2049,7 +2049,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 let covered: usize = gs.iter().map(|g| g.size()).sum();
                 println!(
-                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th})\n",
+                    "{} group(s) covering {covered} candidate(s) in {p} . {key} (cosine >= {th:.3})\n",
                     gs.len()
                 );
                 for g in &gs {
@@ -2317,7 +2317,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would accept", similar.len());
                     for (id, sim) in &similar {
-                        println!("  #{id}  cosine {sim:.2}");
+                        println!("  #{id}  cosine {sim:.3}");
                     }
                     return Ok(());
                 }
@@ -2415,7 +2415,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 if dry_run {
                     println!("#{seed} (your verdict) + {} similar would reject", similar.len());
                     for (id, sim) in &similar {
-                        println!("  #{id}  cosine {sim:.2}");
+                        println!("  #{id}  cosine {sim:.3}");
                     }
                     return Ok(());
                 }
@@ -3993,7 +3993,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     e.thresholds
                         .global_group
                         .map_or("unset — [llm] embed_global_group_threshold".to_string(), |t| {
-                            format!("{t}")
+                            format!("{t:.3}")
                         })
                 );
             }
@@ -4530,7 +4530,7 @@ reject: it was never true (retracted; the class learns)"
                 println!("no near-duplicate live facts at threshold {threshold}");
             }
             for p in &pairs {
-                println!("{:.2}  keep {}  «{}»", p.similarity, &p.keep_uid[..8], p.keep_statement);
+                println!("{:.3}  keep {}  «{}»", p.similarity, &p.keep_uid[..8], p.keep_statement);
                 println!("      drop {}  «{}»", &p.drop_uid[..8], p.drop_statement);
                 if apply {
                     fact::supersede_fact(&conn, &p.drop_uid, None)?;

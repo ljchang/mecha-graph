@@ -176,6 +176,12 @@ pub struct KnownModel {
     /// width is another cosine scale, so at any other `embed_dims` the
     /// table's lines do not apply and the model counts as unmeasured.
     pub native_dims: usize,
+    /// The passage cap (characters) the lines were measured at, and the
+    /// cap used when `embed_max_chars` is not set. A longer cap is another
+    /// input, so another vector for every long episode; and the kNN linker
+    /// centres over all centroids, so it moves every centred cosine, not
+    /// only the long nodes' (review of #32).
+    pub max_chars: usize,
 }
 
 /// The sweep start for a model whose scale has not been measured: low
@@ -222,7 +228,10 @@ const UNMEASURED: CosineThresholds = CosineThresholds {
 /// nearest other clears the line (Document wording, as precheck embeds
 /// them); kNN by the share of same-type centroid pairs, over 362 nodes built
 /// from 22,649 episodes. Harrier passes 1.4%, 8.8% and 27.7% of statements
-/// at dup, restatement and flag, and 25.8% of kNN pairs.
+/// at dup, restatement and flag, and 25.8% of kNN pairs. Each model's
+/// lines hold at its own `max_chars` (the cap the episodes were embedded at).
+/// The two restatement lines are both 0.921 by measurement, not by copy:
+/// 0.9214 each, recomputed from the vectors.
 ///
 /// Both sweep from 0.80, as harrier does: their flag lines (0.875, 0.858)
 /// sit above it, so `calibrate-groups` shows the band in force. Re-measure a
@@ -252,6 +261,7 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         thresholds: HARRIER_THRESHOLDS,
         sweep_from_pct: 80,
         native_dims: 1024,
+        max_chars: 24_000,
     },
     KnownModel {
         name: EMBEDDINGGEMMA_2,
@@ -259,6 +269,8 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         style: PromptStyle::EmbeddingGemma,
         thresholds: EMBEDDINGGEMMA_2_THRESHOLDS,
         sweep_from_pct: 80,
+        // An encoder takes a passage in one physical batch (-ub 8192).
+        max_chars: 8_000,
     },
     KnownModel {
         name: WEMM_OMNI_5B,
@@ -266,6 +278,7 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
         style: PromptStyle::Wemm,
         thresholds: WEMM_OMNI_5B_THRESHOLDS,
         sweep_from_pct: 80,
+        max_chars: 24_000,
     },
 ];
 
@@ -486,7 +499,7 @@ mod tests {
 
     /// A name the table does not know borrows no one's scale.
     #[test]
-    fn unmeasured_and_unknown_models_have_no_thresholds() {
+    fn unknown_models_and_off_native_widths_have_no_thresholds() {
         for model in ["embed", "Harrier-OSS-v1-0.6B"] {
             let t = resolve_thresholds(model, native(model), &LlmConfig::default(), no_env);
             assert_eq!(t, CosineThresholds::default(), "{model}");
@@ -676,6 +689,25 @@ mod tests {
         for (i, t) in Threshold::ALL.iter().enumerate() {
             let want = format!("0.{}", i + 1).parse::<f64>().unwrap();
             assert_eq!(t.config_value(&cfg.llm), Some(want), "{}", t.config_key());
+        }
+    }
+    /// The sweep must start at or below every line it calibrates, or
+    /// `calibrate-groups` shows an empty curve that reads as "no
+    /// near-repeats" (review of #32).
+    #[test]
+    fn every_sweep_starts_at_or_below_its_model_s_lines() {
+        for m in KNOWN_MODELS {
+            let from = f64::from(m.sweep_from_pct) / 100.0;
+            for line in [
+                m.thresholds.flag,
+                m.thresholds.restatement,
+                m.thresholds.dup,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(from <= line, "{}: sweep from {from} above {line}", m.name);
+            }
         }
     }
 }

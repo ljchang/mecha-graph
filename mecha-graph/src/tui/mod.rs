@@ -3525,7 +3525,7 @@ fn draw_review_groups(f: &mut Frame, app: &mut App, area: Rect) {
                         ));
                         for (s, (_, sim)) in g.sample.iter().zip(g.members.iter()) {
                             text.push_str(&format!(
-                                "• {} (cosine {sim:.2})\n",
+                                "• {} (cosine {sim:.3})\n",
                                 s.chars().take(70).collect::<String>()
                             ));
                         }
