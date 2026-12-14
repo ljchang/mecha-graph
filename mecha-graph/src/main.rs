@@ -575,7 +575,9 @@ enum Command {
         /// conflict). Conflicts and unknown subjects always stay for review.
         #[arg(long)]
         auto_accept: bool,
-        /// Skip the embedding tier (deterministic dedup only)
+        /// Run blind on purpose: skip the embedding tier (deterministic
+        /// dedup only) and still accept and mint. Without this flag a run
+        /// that cannot reach the embeddings holds its queue instead
         #[arg(long)]
         no_semantic: bool,
         /// Count outcomes without changing anything
@@ -3892,7 +3894,14 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             let r = mecha_graph_core::precheck::precheck_pending_with(
                 &conn,
                 embedder.as_ref(),
-                mecha_graph_core::precheck::PrecheckOpts { auto_accept, dry_run, triage },
+                mecha_graph_core::precheck::PrecheckOpts {
+                    auto_accept,
+                    dry_run,
+                    triage,
+                    // A run that wanted the semantic tiers and cannot have
+                    // them accepts and mints nothing.
+                    require_semantic: !no_semantic,
+                },
             )?;
             if list && !triage {
                 eprintln!("(--list prints triage decisions; add --triage to make any)");
@@ -3931,6 +3940,22 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             );
             if embedder.is_none() && !no_semantic {
                 println!("(embedding server unreachable — semantic tier skipped)");
+            }
+            if r.held_blind > 0 {
+                // Its own marker: the nightlies retry on it. Keep the string
+                // in step with their grep.
+                println!(
+                    "HELD BLIND — {} candidate(s) left queued: the semantic tiers could not \
+                     look, so nothing was accepted or minted",
+                    r.held_blind
+                );
+            }
+            if r.unvectored_live_facts > 0 {
+                println!(
+                    "precheck: {} live fact(s) have no vector yet — candidates were not \
+                     compared with those (run `mecha-graph embed`)",
+                    r.unvectored_live_facts
+                );
             }
             for line in &r.semantic_off {
                 // In the summary as well as on stderr, with its own marker:

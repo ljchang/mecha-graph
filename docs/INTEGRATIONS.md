@@ -230,8 +230,11 @@ isolated.
   `precheck --auto-accept` included. An unknown name, or a known one at
   another width, has all five **unset**. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck
-  drops the lanes that need it (and auto-accept, when the dup or flag line is
-  missing) and prints `SEMANTIC TIERS OFF — …` naming the model and the key —
+  drops the lanes that need it and prints `SEMANTIC TIERS OFF — …` naming the
+  model and the key. **With the dup or flag line missing it also accepts and
+  mints nothing**: the whole queue is held (`HELD BLIND — <n>`), every night,
+  until the key is measured or the run is asked to be blind
+  (`--no-semantic`) —
   nightly.sh raises an ALERT on it; the kNN linker stages nothing and
   `link --propose` reports `knn: OFF` with a `KNN TIER OFF — …` line
   (also an ALERT), never a bare `0 staged`; the CLI's
