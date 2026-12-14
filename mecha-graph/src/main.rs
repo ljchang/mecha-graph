@@ -3950,6 +3950,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     r.held_blind
                 );
             }
+            if r.unvectored_live_facts > 0 {
+                println!(
+                    "precheck: {} live fact(s) have no vector yet — candidates were not \
+                     compared with those (run `mecha-graph embed`)",
+                    r.unvectored_live_facts
+                );
+            }
             for line in &r.semantic_off {
                 // In the summary as well as on stderr, with its own marker:
                 // nightly.sh raises an ALERT on it. A tier that never ran

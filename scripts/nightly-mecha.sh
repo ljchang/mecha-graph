@@ -175,7 +175,11 @@ run_precheck() {
     [ "$rc" -eq 0 ] || log "precheck FAILED (exit $rc)"
     # For the retry below: this run's own output, not a window of the log.
     PRECHECK_HELD_BLIND=0
-    printf '%s' "$out" | grep -q "^HELD BLIND —" && PRECHECK_HELD_BLIND=1
+    # Only for a cause a pause can cure: an outage, never an unset
+    # threshold or another model's vectors (`SEMANTIC TIERS OFF —`).
+    printf '%s' "$out" | grep -q "^HELD BLIND —" \
+        && printf '%s' "$out" | grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable" \
+        && PRECHECK_HELD_BLIND=1
     if printf '%s' "$out" | grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable"; then
         log "ALERT: precheck ran blind — no embeddings; its semantic lanes (fold, dedup) did nothing"
     fi

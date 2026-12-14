@@ -287,6 +287,11 @@ pub struct PrecheckReport {
     /// because the semantic tiers could not look
     /// ([`PrecheckOpts::require_semantic`]).
     pub held_blind: usize,
+    /// Live facts with no vector: what the similar flag and the semantic
+    /// dedup could not compare a candidate with. All of them is blind and
+    /// holds the queue; some of them is the ordinary lag between a mint and
+    /// the next `embed`, said so a quiet queue is not read as a checked one.
+    pub unvectored_live_facts: usize,
     /// Statements the embedding server would take only shortened: compared
     /// on no vector rather than on a fragment's, and never auto-accepted —
     /// a lane that saw a fragment has not cleared the statement (found on
@@ -659,6 +664,10 @@ fn mint_recurring_subjects(conn: &Connection, subjects: &[String], dry_run: bool
 
 /// `dry_run` counts every outcome without writing anything — no rejects, no
 /// observation bumps, no payload annotations, no accepts.
+///
+/// **This wrapper banks blind**: it leaves `require_semantic` off, so with
+/// no embedder it still accepts and mints. Production goes through
+/// [`precheck_pending_with`] with the flag set; this is for tests.
 pub fn precheck_pending_opts(
     conn: &Connection,
     embedder: Option<&Embedder>,
@@ -792,8 +801,32 @@ pub fn precheck_pending_with(
     // Blind before the first candidate is read: nothing will compare a
     // statement with what the graph holds. The mid-run failure is the same
     // condition found later, and the decision loop reads both.
-    let blind_at_start =
-        require_semantic && (embedder.is_none() || dup_th.is_none() || flag_th.is_none());
+    //
+    // An index with nothing in it is the same condition by another route:
+    // the server answers and the thresholds are set, but no live fact has
+    // a vector, so no candidate can be compared with the graph (a fork, a
+    // restored backup before its first `embed`, a rebuild that failed).
+    // Partial coverage is reported and does not hold: a fact minted by one
+    // pass has no vector until the next `embed`, so "any gap" would hold
+    // every second pass of an ordinary night.
+    let (live_facts, unvectored): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*),
+                SUM(f.id NOT IN (SELECT fact_id FROM vec_fact))
+           FROM fact_current f",
+        [],
+        |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+    )?;
+    report.unvectored_live_facts = unvectored as usize;
+    let index_empty = live_facts > 0 && unvectored == live_facts;
+    if require_semantic && embedder.is_some() && index_empty {
+        report.semantic_off.push(format!(
+            "none of the {live_facts} live fact(s) has a vector, so no candidate can be \
+             compared with the graph — nothing is accepted or minted until `mecha-graph embed` \
+             has run"
+        ));
+    }
+    let blind_at_start = require_semantic
+        && (embedder.is_none() || dup_th.is_none() || flag_th.is_none() || index_empty);
     if blind_at_start {
         auto_accept = false;
     }
@@ -2555,6 +2588,31 @@ mod tests {
         let r = precheck_pending_with(&conn, Some(&e), opts).unwrap();
         assert_eq!((r.shadow_minted, r.similar_flagged), (1, 1), "{r:?}");
         assert_eq!(r.held_blind, 0, "it looked: {r:?}");
+    }
+
+    /// **An index with nothing in it is blind too.** The server answers and
+    /// the thresholds are set, but the one live fact has no vector, so its
+    /// near-twin in the queue has nothing to be compared with.
+    #[test]
+    fn a_live_graph_with_no_vectors_holds_the_queue() {
+        let conn = open_memory().unwrap();
+        twin_and_restatement(&conn);
+        conn.execute("DELETE FROM vec_fact", []).unwrap();
+        let e = stub_embedder(TWIN_VECS);
+        let opts = PrecheckOpts {
+            dry_run: true,
+            require_semantic: true,
+            ..Default::default()
+        };
+        let r = precheck_pending_with(&conn, Some(&e), opts).unwrap();
+        assert_eq!((r.auto_accepted, r.shadow_minted), (0, 0), "{r:?}");
+        assert!(r.held_blind > 0, "{r:?}");
+        assert_eq!(r.unvectored_live_facts, 1);
+        assert!(
+            r.semantic_off.iter().any(|l| l.contains("has a vector")),
+            "{:?}",
+            r.semantic_off
+        );
     }
 
     /// **A run that cannot see accepts nothing and mints nothing.** The

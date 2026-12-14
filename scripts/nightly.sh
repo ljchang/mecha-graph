@@ -15,6 +15,10 @@
 #   PRECHECK_AUTO_ACCEPT=0   # 0 disables auto-accept (durable predicates only)
 #   PRECHECK_TRIAGE=0        # 0 disables the calibrated triage lanes (fold
 #                            # restatements, reject one-off subjects)
+#   PRECHECK_RETRY_WAIT=150  # seconds before the one retry of a precheck
+#                            # that held blind on an embedding outage. Read
+#                            # from the ENVIRONMENT by nightly-mecha.sh,
+#                            # which does not source this file
 #   LINK_PROPOSE=1           # re-enable the candidate-staging linker tiers
 #   BEE_PULL_LIMIT=100       # re-enable the Bee suggested-facts pull
 #   GPU_BUSY_THRESHOLD=30    # skip embed/extract above this % utilization
@@ -271,12 +275,17 @@ if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
     # (precheck.rs `require_semantic`), so a second try is safe and costs
     # nothing. The usual cause cures itself: the on-demand embedding server
     # failed to start under a full GPU and systemd restarts it in seconds
-    # (2026-12-14). Once, after a pause; the blindness alerts below then
-    # judge the retry's output, so a second blind run is still reported.
-    if tail -n +"$PRECHECK_LOG_FROM" "$LOG" | grep -q "^HELD BLIND —"; then
+    # (2026-12-14). Once, after a pause, and only for a cause a pause can
+    # cure: an unset threshold or another model's vectors holds blind too
+    # (`SEMANTIC TIERS OFF —`), and waiting changes neither.
+    # PRECHECK_LOG_FROM stays where it is: the blindness alarms below must
+    # still see the first pass, or a retry that worked reads as a clean
+    # night and the server crash behind it goes unreported.
+    PRECHECK_FIRST="$(tail -n +"$PRECHECK_LOG_FROM" "$LOG")"
+    if grep -q "^HELD BLIND —" <<<"$PRECHECK_FIRST" \
+        && grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable" <<<"$PRECHECK_FIRST"; then
         log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
         sleep "${PRECHECK_RETRY_WAIT:-150}"
-        PRECHECK_LOG_FROM=$(( $(wc -l < "$LOG") + 1 ))
         run "$PKG" precheck "${PRECHECK_ARGS[@]}"
     fi
     run "$PKG" summarize --limit "$SUMMARIZE_LIMIT" --model "$EXTRACT_MODEL"
