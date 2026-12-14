@@ -983,7 +983,11 @@ pub fn precheck_pending_with(
     let mut cut_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut capped_cands: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let cand_vecs: Vec<Option<Vec<f32>>> = match embedder {
-        Some(e) if !fact_vecs.is_empty() || auto_accept_asked => {
+        // `require_semantic` asks for the vectors whatever the store holds:
+        // with no embedded live fact and no auto-accept this batch was once
+        // skipped, and the intra-queue twin check and the rejection memory —
+        // which need no live fact — went with it, silently (review of #33).
+        Some(e) if !fact_vecs.is_empty() || auto_accept_asked || require_semantic => {
             let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(statements.len());
             for chunk in statements.chunks(EMBED_CHUNK) {
                 if report.semantic_skipped {
@@ -2282,6 +2286,10 @@ mod tests {
         // tests has: these tests are about harrier's lanes.
         e.model = crate::embed_model::HARRIER.into();
         e.thresholds = crate::embed_model::HARRIER_THRESHOLDS;
+        // The cap too: a machine whose config sets `embed_max_chars` failed
+        // four of these on a setting the tests never meant to read.
+        e.max_chars =
+            crate::embed_model::resolve_max_chars(&e.model, &Default::default(), |_| None);
         e
     }
 
@@ -2516,6 +2524,38 @@ mod tests {
         triage: true,
         require_semantic: false,
     };
+
+    /// **Asking for the semantic tiers gets them, whatever the store
+    /// holds.** Two near-twins in the queue and no embedded live fact: the
+    /// embed batch used to be skipped unless auto-accept was asked for, so
+    /// both minted and nothing said the twin check had not run.
+    #[test]
+    fn twins_in_the_queue_are_compared_when_no_live_fact_has_a_vector() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        for (statement, object) in [
+            ("Nadia uses the shared kiln, twin.", "the kiln room"),
+            ("NADIA uses the kiln.", "Kiln"),
+        ] {
+            let p = fact::ProposedFact {
+                subject: "Nadia".into(),
+                predicate: "uses".into(),
+                object_value: Some(object.into()),
+                statement: statement.into(),
+                ..Default::default()
+            };
+            fact::propose_fact(&conn, &p, "llm", None).unwrap();
+        }
+        let e = stub_embedder(TWIN_VECS);
+        let opts = PrecheckOpts {
+            dry_run: true,
+            require_semantic: true,
+            ..Default::default()
+        };
+        let r = precheck_pending_with(&conn, Some(&e), opts).unwrap();
+        assert_eq!((r.shadow_minted, r.similar_flagged), (1, 1), "{r:?}");
+        assert_eq!(r.held_blind, 0, "it looked: {r:?}");
+    }
 
     /// **A run that cannot see accepts nothing and mints nothing.** The
     /// similar flag is what holds a near-twin out of both lanes, so with no

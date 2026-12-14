@@ -575,7 +575,9 @@ enum Command {
         /// conflict). Conflicts and unknown subjects always stay for review.
         #[arg(long)]
         auto_accept: bool,
-        /// Skip the embedding tier (deterministic dedup only)
+        /// Run blind on purpose: skip the embedding tier (deterministic
+        /// dedup only) and still accept and mint. Without this flag a run
+        /// that cannot reach the embeddings holds its queue instead
         #[arg(long)]
         no_semantic: bool,
         /// Count outcomes without changing anything

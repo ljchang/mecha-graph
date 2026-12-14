@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `precheck` no longer accepts or mints when its semantic tiers cannot look
+  (no embedding server, a stale index, an uncalibrated threshold, a mid-run
+  embed failure). It leaves the queue as it found it and prints
+  `HELD BLIND — <n>`; both nightlies retry once. `--no-semantic` still runs
+  blind on purpose.
+- `precheck` embeds the queue whenever the semantic tiers were asked for, so
+  near-twins are compared even when no live fact has a vector.
+
 ## [0.1.6] - 2026-12-11
 
 ### Added

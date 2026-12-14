@@ -157,8 +157,18 @@ is meant to be only what genuinely needs a decision.
 Every cosine line belongs to one embedding model at one width
 (`embed_model::KNOWN_MODELS`, docs/INTEGRATIONS.md): a model with none
 measured, or stored vectors of another identity, switches the semantic
-lanes off — and auto-accept with them — and precheck says
-`SEMANTIC TIERS OFF —`, rather than run on a borrowed scale.
+lanes off and precheck says `SEMANTIC TIERS OFF —`, rather than run on a
+borrowed scale.
+
+**A precheck that cannot look decides nothing.** With no embedding server,
+another identity's vectors, no dup or flag threshold, or an embed call that
+failed mid-run, it neither auto-accepts nor mints: the candidates stay
+queued and it says `HELD BLIND — <n>`. The similar flag is the only thing
+holding a near-twin out of both lanes, and on 2026-12-14 a pass that woke
+the on-demand server into a full GPU accepted 855 and minted 1,699 without
+it. The exact-text lanes, the one-off-subject reject and recurring-subject
+node minting read no vector and still run. `--no-semantic` is the one way
+to ask for a blind run that writes.
 
 ## Retrieval — filter first, rank second
 

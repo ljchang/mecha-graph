@@ -173,6 +173,9 @@ run_precheck() {
     local out rc=0
     out="$("$PKG" precheck "${PRECHECK_ARGS[@]}" 2>&1 | tee -a "$LOG")" || rc=$?
     [ "$rc" -eq 0 ] || log "precheck FAILED (exit $rc)"
+    # For the retry below: this run's own output, not a window of the log.
+    PRECHECK_HELD_BLIND=0
+    printf '%s' "$out" | grep -q "^HELD BLIND —" && PRECHECK_HELD_BLIND=1
     if printf '%s' "$out" | grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable"; then
         log "ALERT: precheck ran blind — no embeddings; its semantic lanes (fold, dedup) did nothing"
     fi
@@ -194,10 +197,11 @@ run_precheck() {
 }
 log "precheck (banking tonight's verdicts)"
 run_precheck
-# A blind run holds everything it would have accepted or minted, so trying
-# again is safe; the embedding server that failed to start under a full GPU
-# is restarted by systemd within seconds (2026-12-14). Once, after a pause.
-if tail -n 40 "$LOG" | grep -q "^HELD BLIND —"; then
+# A blind run writes no fact, accepted or minted, so trying again is safe
+# (it may still mint a recurring subject's node, which the second pass then
+# resolves); the embedding server that failed to start under a full GPU is
+# restarted by systemd within seconds (2026-12-14). Once, after a pause.
+if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ]; then
     log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
     sleep "${PRECHECK_RETRY_WAIT:-150}"
     run_precheck
