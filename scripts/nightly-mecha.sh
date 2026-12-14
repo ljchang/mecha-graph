@@ -194,6 +194,14 @@ run_precheck() {
 }
 log "precheck (banking tonight's verdicts)"
 run_precheck
+# A blind run holds everything it would have accepted or minted, so trying
+# again is safe; the embedding server that failed to start under a full GPU
+# is restarted by systemd within seconds (2026-12-14). Once, after a pause.
+if tail -n 40 "$LOG" | grep -q "^HELD BLIND —"; then
+    log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+    sleep "${PRECHECK_RETRY_WAIT:-150}"
+    run_precheck
+fi
 
 # ── 3. gossip, rotating ──────────────────────────────────────────────────────
 # One line per probe attempt. `entity` matches the gossip output's own key so

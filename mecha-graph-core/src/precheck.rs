@@ -283,6 +283,10 @@ pub struct PrecheckReport {
     /// a setting to measure and write, not a server to restart — and just as
     /// loud: a tier that never ran reads exactly like a clean queue.
     pub semantic_off: Vec<String>,
+    /// Candidates that would have been accepted or minted, left queued
+    /// because the semantic tiers could not look
+    /// ([`PrecheckOpts::require_semantic`]).
+    pub held_blind: usize,
     /// Statements the embedding server would take only shortened: compared
     /// on no vector rather than on a fragment's, and never auto-accepted —
     /// a lane that saw a fragment has not cleared the statement (found on
@@ -308,6 +312,18 @@ pub struct PrecheckOpts {
     /// Run the calibrated triage lanes (fold restatements, reject one-off
     /// subjects). Off by default until a dry run has been spot-checked.
     pub triage: bool,
+    /// The caller wanted the semantic tiers. When they cannot look — no
+    /// embedder, another model's vectors, an uncalibrated dup or flag
+    /// threshold, an embed call that failed mid-run — nothing is accepted
+    /// and nothing is minted: the candidates stay queued for a run that can
+    /// see. "Nothing similar" from a tier that never looked is not a
+    /// finding, and the similar flag is the only thing that holds a
+    /// near-twin back from either lane. On 2026-12-14 the on-demand
+    /// embedding server died of a full GPU at the moment this pass woke it,
+    /// and the pass accepted 855 candidates and minted 1,699 that the flag
+    /// had held every night before. Off only for a caller that asked for a
+    /// blind run in so many words (`precheck --no-semantic`).
+    pub require_semantic: bool,
 }
 
 /// How long an unreviewed commitment stays proposable. A commitment is a
@@ -656,6 +672,7 @@ pub fn precheck_pending_opts(
             auto_accept,
             dry_run,
             triage: false,
+            require_semantic: false,
         },
     )
 }
@@ -669,6 +686,7 @@ pub fn precheck_pending_with(
         auto_accept,
         dry_run,
         triage,
+        require_semantic,
     } = opts;
     let mut auto_accept = auto_accept;
     // What the caller asked for, before the gate below may turn it off:
@@ -686,18 +704,12 @@ pub fn precheck_pending_with(
     // cannot run: "nothing similar" from a tier that never looked is not a
     // finding.
     //
-    // **No embedder at all (server down), or a mid-run embed failure
-    // (`semantic_skipped`), is deliberately NOT folded in here**, though it
-    // is just as blind: that behaviour predates this gate and is left as it
-    // was. The difference that kept it apart is durability — an outage is
-    // transient and loud (its own marker, `SEMANTIC TIERS SKIPPED` /
-    // `embedding server unreachable`, which both nightlies ALERT on),
-    // while an unset threshold or a stale index is permanent until someone
-    // acts, and would bank blind every night. Whether an outage night
-    // should also stop banking (and so lose that night's vet verdicts,
-    // which nothing else consumes) is the owner's call, not a side effect
-    // of this change. The exact-text lanes and the ladder rungs still guard
-    // that night.
+    // No embedder at all (server down) and a mid-run embed failure are
+    // just as blind, and were once left to bank: an outage is transient and
+    // loud, where an unset threshold is permanent. The owner ruled on it
+    // after 2026-12-14 — a blind run accepts and mints nothing
+    // (`require_semantic`, applied below and in the decision loop), and
+    // that night's vet verdicts wait for the next run that can see.
     let mut embedder = embedder;
     let (mut dup_th, mut flag_th, mut rest_th) = (None, None, None);
     if let Some(e) = embedder {
@@ -776,6 +788,14 @@ pub fn precheck_pending_with(
     }
     for line in &report.semantic_off {
         eprintln!("precheck: {line}");
+    }
+    // Blind before the first candidate is read: nothing will compare a
+    // statement with what the graph holds. The mid-run failure is the same
+    // condition found later, and the decision loop reads both.
+    let blind_at_start =
+        require_semantic && (embedder.is_none() || dup_th.is_none() || flag_th.is_none());
+    if blind_at_start {
+        auto_accept = false;
     }
     // The fold band: both ends must be this model's.
     let fold_band = rest_th.zip(dup_th);
@@ -1620,7 +1640,9 @@ pub fn precheck_pending_with(
         // alone — a strong predicate from a weak proposer is a weak claim.
         let durable_class = DURABLE_CLASSES
             .contains(&(c.proposed_by.as_deref().unwrap_or("?"), predicate.as_str()));
+        let blind = blind_at_start || (require_semantic && report.semantic_skipped);
         let auto_ok = auto_accept
+            && !blind
             && !cut_cands.contains(&ci)
             && !NEVER_AUTO.contains(&predicate.as_str())
             && (rung_ok || (durable_class && vetted_supported()?));
@@ -1654,6 +1676,12 @@ pub fn precheck_pending_with(
             // known clean nor known novel: held for a person, not minted
             // (found on review — its fragment matched a live fact).
             report.left_for_review += 1;
+        } else if blind {
+            // Neither lane: an accept and a mint both rest on the flag tier
+            // having found nothing, and it did not look. Counted in a dry
+            // run too, which must report what the real run would do.
+            report.left_for_review += 1;
+            report.held_blind += 1;
         } else if dry_run {
             report.shadow_minted += 1; // resolvable would mint
         } else {
@@ -2486,7 +2514,60 @@ mod tests {
         auto_accept: true,
         dry_run: true,
         triage: true,
+        require_semantic: false,
     };
+
+    /// **A run that cannot see accepts nothing and mints nothing.** The
+    /// similar flag is what holds a near-twin out of both lanes, so with no
+    /// embedder there is nothing between a candidate and the graph. The
+    /// same store without `require_semantic` mints — which is the behaviour
+    /// this replaced, and what `--no-semantic` still asks for.
+    #[test]
+    fn a_blind_run_leaves_the_queue_as_it_found_it() {
+        let conn = open_memory().unwrap();
+        let ids: Vec<i64> = [
+            "Oriel Fenn keeps bees.",
+            "Oriel Fenn sells honey.",
+            "Oriel Fenn moved hives.",
+        ]
+        .iter()
+        .map(|s| stage_llm(&conn, "Oriel Fenn", s))
+        .collect();
+        let facts = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM fact", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = facts(&conn);
+
+        let seeing = PrecheckOpts {
+            auto_accept: true,
+            require_semantic: true,
+            ..Default::default()
+        };
+        let r = precheck_pending_with(&conn, None, seeing).unwrap();
+        assert_eq!((r.auto_accepted, r.shadow_minted), (0, 0), "{r:?}");
+        assert_eq!(r.held_blind, ids.len(), "{r:?}");
+        assert_eq!(facts(&conn), before, "no fact written");
+        for id in &ids {
+            assert_eq!(status_of(&conn, *id), "proposed");
+        }
+        // A dry run reports the same thing the real one did.
+        let dry = PrecheckOpts {
+            dry_run: true,
+            ..seeing
+        };
+        let r = precheck_pending_with(&conn, None, dry).unwrap();
+        assert_eq!((r.shadow_minted, r.held_blind), (0, ids.len()), "{r:?}");
+
+        // Asked for blind in so many words: the old behaviour.
+        let asked_blind = PrecheckOpts {
+            auto_accept: true,
+            ..Default::default()
+        };
+        let r = precheck_pending_with(&conn, None, asked_blind).unwrap();
+        assert_eq!(r.shadow_minted, ids.len(), "{r:?}");
+        assert_eq!(r.held_blind, 0);
+    }
 
     /// **A model with no calibrated thresholds runs no semantic lane**, and
     /// says so — it never borrows harrier's numbers. The same store on

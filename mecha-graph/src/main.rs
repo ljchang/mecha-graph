@@ -3892,7 +3892,14 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             let r = mecha_graph_core::precheck::precheck_pending_with(
                 &conn,
                 embedder.as_ref(),
-                mecha_graph_core::precheck::PrecheckOpts { auto_accept, dry_run, triage },
+                mecha_graph_core::precheck::PrecheckOpts {
+                    auto_accept,
+                    dry_run,
+                    triage,
+                    // A run that wanted the semantic tiers and cannot have
+                    // them accepts and mints nothing.
+                    require_semantic: !no_semantic,
+                },
             )?;
             if list && !triage {
                 eprintln!("(--list prints triage decisions; add --triage to make any)");
@@ -3931,6 +3938,15 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             );
             if embedder.is_none() && !no_semantic {
                 println!("(embedding server unreachable — semantic tier skipped)");
+            }
+            if r.held_blind > 0 {
+                // Its own marker: the nightlies retry on it. Keep the string
+                // in step with their grep.
+                println!(
+                    "HELD BLIND — {} candidate(s) left queued: the semantic tiers could not \
+                     look, so nothing was accepted or minted",
+                    r.held_blind
+                );
             }
             for line in &r.semantic_off {
                 // In the summary as well as on stderr, with its own marker:

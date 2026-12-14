@@ -267,6 +267,18 @@ if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
     # embedding server is judged on its own output, not the morning's.
     PRECHECK_LOG_FROM=$(( $(wc -l <"$LOG") + 1 ))
     run "$PKG" precheck "${PRECHECK_ARGS[@]}"
+    # A blind run now holds everything it would have accepted or minted
+    # (precheck.rs `require_semantic`), so a second try is safe and costs
+    # nothing. The usual cause cures itself: the on-demand embedding server
+    # failed to start under a full GPU and systemd restarts it in seconds
+    # (2026-12-14). Once, after a pause; the blindness alerts below then
+    # judge the retry's output, so a second blind run is still reported.
+    if tail -n +"$PRECHECK_LOG_FROM" "$LOG" | grep -q "^HELD BLIND —"; then
+        log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+        sleep "${PRECHECK_RETRY_WAIT:-150}"
+        PRECHECK_LOG_FROM=$(( $(wc -l < "$LOG") + 1 ))
+        run "$PKG" precheck "${PRECHECK_ARGS[@]}"
+    fi
     run "$PKG" summarize --limit "$SUMMARIZE_LIMIT" --model "$EXTRACT_MODEL"
 else
     log "GPU still busy (${GPU_UTIL}%) after ${GPU_WAIT_MINUTES}m: skipping embed/extract tonight"
