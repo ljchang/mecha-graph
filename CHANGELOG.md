@@ -38,9 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minted or accepted had no vector until the next night, and the morning
   pass compared candidates against a graph missing all of it: a near-twin
   of one was neither deduped nor flagged. The morning job now runs `embed`
-  first, skips the precheck when that embed fails (retrying both once), and
-  ALERTs on a cut passage and when facts are still unvectored as precheck
-  starts.
+  first and ALERTs on a cut passage and when facts are still unvectored as
+  precheck starts. In both nightlies a failed embed now skips that run's
+  precheck, which would otherwise accept and mint against facts it cannot
+  see; an outage is retried once, a setting (bad URL, another model's
+  vectors) is reported and not retried.
 - `precheck` no longer accepts or mints when its semantic tiers cannot look
   (no embedding server, a stale index, live facts of which none has a
   vector, an uncalibrated threshold, a mid-run embed failure). It leaves
@@ -52,9 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds no live fact yet. (Live facts with no vector among them are the
   blind case above: the queue is held.)
 - Both nightlies raise an ALERT when `precheck` reports that its queue
-  reached the scan cap, and `nightly.sh` when some live facts had no
-  vector to compare candidates with (just after its own `embed`, so the
-  embed did not finish). Both lines were printed and read by nothing.
+  reached the scan cap, and when some live facts had no vector to compare
+  candidates with (each nightly now embeds just before its precheck, so
+  the embed did not finish). Both lines were printed and read by nothing.
 
 ## [0.1.6] - 2026-12-11
 

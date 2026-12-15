@@ -230,7 +230,9 @@ run_precheck() {
 embed_then_precheck() {
     local from rc=0 cut
     EMBED_FAILED=0
+    EMBED_WAITS=0
     PRECHECK_HELD_BLIND=0
+    PRECHECK_RAN=0
     log "embed (last night's facts, before the morning precheck)"
     from=$(( $(wc -l <"$LOG") + 1 ))
     "$PKG" embed >>"$LOG" 2>&1 || rc=$?
@@ -242,22 +244,35 @@ embed_then_precheck() {
         log "ALERT: $cut stored vector(s) are of shortened passages (the \`EMBED CUT —\` line above names the rows and the repair)"
     if [ "$rc" -ne 0 ]; then
         EMBED_FAILED=1
-        log "embed FAILED (exit $rc) — precheck skipped: it would decide against a graph missing last night's facts"
+        embed_failure_waits "$(tail -n +"$from" "$LOG")" && EMBED_WAITS=1
+        if [ "$EMBED_WAITS" = "1" ]; then
+            log "embed FAILED (exit $rc) — precheck skipped: it would decide against a graph missing last night's facts"
+        else
+            log "ALERT: embed FAILED (exit $rc) on a setting, not an outage (see above: the embedding URL, or another model's vectors) — no precheck this morning; waiting will not fix it"
+        fi
         return
     fi
     log "precheck (banking tonight's verdicts)"
+    PRECHECK_RAN=1
     run_precheck
 }
 embed_then_precheck
-# A blind run, and a skipped one, write no fact, so trying again is safe (a
-# blind run may still mint a recurring subject's node, which the second pass
-# then resolves). Once, after a pause.
-if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ] || [ "${EMBED_FAILED:-0}" = "1" ]; then
+# A blind run, and a skipped one, write no accepted or minted fact, so
+# trying again is safe (a blind run's exact-text lanes and one-off rejects
+# do run, and it may mint a recurring subject's node, which the second pass
+# then resolves). Once, after a pause, and only for a cause a pause can cure.
+if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ] || [ "${EMBED_WAITS:-0}" = "1" ]; then
+    FIRST_PRECHECK_RAN=$PRECHECK_RAN
     log "embed or precheck could not see the graph — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
     sleep "${PRECHECK_RETRY_WAIT:-150}"
     embed_then_precheck
-    [ "${EMBED_FAILED:-0}" = "1" ] && \
-        log "ALERT: embed failed twice — no precheck this morning; the queue and vet's verdicts wait for the next run"
+    if [ "${EMBED_FAILED:-0}" = "1" ]; then
+        if [ "$FIRST_PRECHECK_RAN" = "1" ]; then
+            log "ALERT: the retry's embed failed — this morning's only precheck was the first, held blind: nothing accepted or minted, but its exact-text lanes and one-off rejects ran"
+        else
+            log "ALERT: embed failed twice — no precheck this morning; the queue and vet's verdicts wait for the next run"
+        fi
+    fi
 fi
 
 # ── 3. gossip, rotating ──────────────────────────────────────────────────────
