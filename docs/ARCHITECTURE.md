@@ -161,7 +161,9 @@ lanes off and precheck says `SEMANTIC TIERS OFF —`, rather than run on a
 borrowed scale.
 
 **A precheck that cannot look decides nothing.** With no embedding server,
-another identity's vectors, no dup or flag threshold, or an embed call that
+another identity's vectors, no dup or flag threshold, live facts of which
+none has a vector (an index never built: a fork, or a restored backup
+before its first `embed`), or an embed call that
 failed mid-run, it neither auto-accepts nor mints: the candidates stay
 queued and it says `HELD BLIND — <n>`. The similar flag is the only thing
 holding a near-twin out of both lanes, and on 2026-12-14 a pass that woke
@@ -169,6 +171,20 @@ the on-demand server into a full GPU accepted 855 and minted 1,699 without
 it. The exact-text lanes, the one-off-subject reject and recurring-subject
 node minting read no vector and still run. `--no-semantic` is the one way
 to ask for a blind run that writes.
+
+**One gap remains, on purpose.** When only some live facts lack a vector,
+the pass is not blind: a candidate whose near-twin is one of those facts is
+neither flagged nor held, and can be accepted or minted beside it. Holding
+on any gap would hold every second pass of an ordinary night, because a
+fact minted by one pass has no vector until the next `embed`. That is the
+ordinary state of the 08:00 pass in `nightly-mecha.sh`, which runs no
+`embed`: everything the 03:30 pass minted or accepted is invisible to its
+duplicate and similar lanes. The run reports the count
+(`unvectored_live_facts`, printed as `<n> live fact(s) have no vector yet`).
+`nightly.sh` raises an ALERT on that line, because its `embed` ran minutes
+before and a non-zero count there means the embed did not finish;
+`nightly-mecha.sh` does not, because there the count is routine. Both raise
+an ALERT on the scan-cap line (`queue at or past the 10000-item scan cap`).
 
 ## Retrieval — filter first, rank second
 
@@ -221,7 +237,7 @@ it has nothing to say:
 - **At rest**: the DB is SQLCipher-encrypted (`~/.mecha-graph/db.key`, 0600);
   plaintext source files are deleted after verified capture; analytical
   snapshots come from `mecha-graph decrypt` and are transaction-pinned.
-- **Nightly** (03:30 cron): source sync → bee-facts two-way sync →
+- **Nightly** (03:30 cron): source sync →
   linker cascade → GPU-gated embed + LLM extract → precheck → scope
   summaries → `MEMORY.md` boot context → health alerts. Everything is
   cursored and idempotent; a missed night just catches up.
