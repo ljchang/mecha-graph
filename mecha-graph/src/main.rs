@@ -508,8 +508,7 @@ enum Command {
         #[arg(long)]
         gold: Option<PathBuf>,
     },
-    /// Tier-7 LLM extraction over pending episodes → fact candidates.
-    /// Always skips agent: and probe sources, including with --episode.
+    /// Tier-7 LLM extraction over pending episodes → fact candidates
     Extract {
         #[arg(long, default_value_t = 25)]
         limit: usize,

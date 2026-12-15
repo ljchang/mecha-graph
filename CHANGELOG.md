@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   facts by stored tier, extractor family and the 15 most common predicates.
   It also counts conflicts within and across evidence tiers for single-valued
   predicates. These counts have no effect on which facts the graph accepts,
-  serves, ranks or expires.
+  serves, ranks or expires. Its corroboration counts now group sources by
+  kind (the name before the first dot), so two sources of one kind no
+  longer count as independent.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
