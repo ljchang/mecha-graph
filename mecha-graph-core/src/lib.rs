@@ -48,6 +48,7 @@ pub mod similar;
 pub mod sources;
 pub mod stats;
 pub mod summarize;
+pub mod trust;
 pub mod verify;
 
 pub use error::{Error, Result};

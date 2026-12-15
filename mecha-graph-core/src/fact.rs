@@ -251,8 +251,10 @@ fn assert_fact_polarity(
                 )?;
                 let agent_sourced: bool = conn
                     .query_row(
-                        "SELECT source LIKE 'probe%' OR source LIKE 'agent:%'
-                         FROM episode WHERE id = ?1",
+                        &format!(
+                            "SELECT {} FROM episode e WHERE id = ?1",
+                            crate::episode::own_source_sql()
+                        ),
                         params![eid],
                         |r| r.get(0),
                     )
@@ -903,12 +905,13 @@ pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
             "SELECT (SELECT COUNT(DISTINCT o.episode_id) FROM fact_observation o
                      JOIN episode e ON e.id = o.episode_id
                      WHERE o.fact_id = ?1 AND o.kind IN ('asserted','corroborated')
-                       AND e.source NOT LIKE 'probe%' AND e.source NOT LIKE 'agent:%'
+                       AND NOT ({own})
                        AND {agg})
                   + (SELECT COUNT(*) FROM fact_observation o
                      WHERE o.fact_id = ?1 AND o.episode_id IS NULL
                        AND o.kind IN ('asserted','corroborated')
                        AND {agg})",
+            own = crate::episode::own_source_sql(),
             agg = not_aggregate("o")
         ),
         params![fact_id],

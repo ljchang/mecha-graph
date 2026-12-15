@@ -508,7 +508,8 @@ enum Command {
         #[arg(long)]
         gold: Option<PathBuf>,
     },
-    /// Tier-7 LLM extraction over pending episodes → fact candidates
+    /// Tier-7 LLM extraction over pending episodes → fact candidates.
+    /// Always skips agent: and probe sources, including with --episode.
     Extract {
         #[arg(long, default_value_t = 25)]
         limit: usize,
@@ -4870,7 +4871,18 @@ mod tests {
         let report = mecha_graph_core::evidence::report(&conn).unwrap();
         let text = render::render_evidence(&report, &render::Style { enabled: false });
         let json = serde_json::to_string(&report).unwrap();
+        assert_eq!(text.matches("Human verdicts").count(), 1);
+        assert!(text.contains("Computed evidence tiers"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["tiers"]["total"]["confirmed"],
+            1
+        );
         for output in [text, json] {
+            assert!(
+                output.contains("unverified")
+                    && output.contains("repeated")
+                    && output.contains("confirmed")
+            );
             assert!(output.contains("manual") && output.contains("uses"));
             assert!(!output.contains("Widgetxyz") && !output.contains("hidden-"));
         }

@@ -196,11 +196,25 @@ the scan-cap line (`queue at or past the 10000-item scan cap`).
 In one snapshot, `evidence::report` uses the same `fact_current` view and
 `retrieval_touch` keys as `stats::health`. It matches candidate decisions
 to the founding episode and extractor, marking ambiguous routes
-`undetermined`. It counts distinct episodes, sources and UTC dates from
+`undetermined`. It counts distinct episodes, source kinds and UTC dates from
 each fact's citation and asserted or corroborated `fact_observation` rows.
 The report also groups pending candidates by age and precheck flags and
 applies `ladder::HUMAN_VERDICT_SQL` to past decisions, as `review --proposers`
 does. Both formats show aggregates without fact text.
+
+`trust::classify` computes **report-only** tiers from the same
+`trust::sightings` as corroboration. A Bee or Reflect summary shares an
+origin with that family's records for the UTC day. Session imports share
+an origin by session ID. Other sources use the episode key, so mail and
+Slack quotes and forwards can still count separately. The prefix before
+the first dot gives the source kind. Owner verification, structured
+evidence (`trust::STRUCTURED_EXTRACTORS` or a calendar attendee observation)
+or two source kinds confirm a fact. One kind needs
+two dates and two origins for repeated support. The rest are unverified.
+Aggregate derivations provide no sightings, and neither does an episode
+the agent or a probe wrote (`episode::own_source`): a fact extracted only
+from the graph's own writing has no origin and is unverified.
+Computed tiers never change acceptance, serving, ranking or expiry.
 
 ## Retrieval — filter first, rank second
 

@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.
+- `mecha-graph evidence` now counts unverified, repeated and confirmed
+  facts by stored tier, extractor family and the 15 most common predicates.
+  It also counts conflicts within and across evidence tiers for single-valued
+  predicates. These counts have no effect on which facts the graph accepts,
+  serves, ranks or expires.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
