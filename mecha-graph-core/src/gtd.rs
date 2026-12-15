@@ -2292,8 +2292,8 @@ pub fn propose_task_entities(
             //
             // This path cannot lean on `precheck`, where rejection memory
             // normally lives, because `mint_shadow_candidate` goes straight
-            // from `propose_fact` to a live shadow fact. `link_knn` had this
-            // exact bug for a month (linkers.rs) — so the guard is: has this
+            // from `propose_fact` to a live shadow fact. `link_knn` (removed
+            // 2026-12-14) had this exact bug for a month — so the guard is: has this
             // pair EVER been asserted, in any state?
             let seen: bool = conn.query_row(
                 "SELECT COUNT(*) > 0 FROM fact

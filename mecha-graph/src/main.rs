@@ -97,7 +97,7 @@ fn cosine_floor(
     e.thresholds.get(t).ok_or_else(|| {
         mecha_graph_core::Error::Other(format!(
             "{} (or pass --threshold for this run)",
-            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, e.max_chars, t, what)
+            mecha_graph_core::embed_model::unset_message(&e.model, e.dims, t, what)
         ))
     })
 }
@@ -297,13 +297,6 @@ enum Command {
         /// an older script against a newer binary).
         #[arg(long, hide = true)]
         auto: bool,
-        /// Also run the speculative tiers that STAGE review candidates
-        /// (kNN, structural, rules). Off by default: they ran at 4–14%
-        /// human accept for a month with nothing consuming that rate, so
-        /// proposing is opt-in until a precision gate exists. The
-        /// deterministic tiers (alias, temporal, NPMI) always run.
-        #[arg(long)]
-        propose: bool,
     },
     /// Health stats
     /// The autonomy ladder: every class with a ledger row or a human
@@ -1620,7 +1613,6 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                                 mecha_graph_core::embed_model::unset_message(
                                     &embedder.model,
                                     embedder.dims,
-                                    embedder.max_chars,
                                     *t,
                                     "its stage is",
                                 )
@@ -1849,7 +1841,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             println!("noted (episode {id}, {n} entities linked)");
         }
 
-        Command::Link { auto: _, propose } => {
+        Command::Link { auto: _ } => {
             // Remediation first: alias mentions created before the
             // unique-alias rule may credit multiple same-named people.
             // Drop and rebuild them; deterministic tiers re-derive the rest.
@@ -1864,31 +1856,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             for (id, body) in rows {
                 linked += episode::link_by_alias_scan(&conn, id, &body)?;
             }
-            // ...then the linker cascade (temporal → NPMI, plus the
-            // candidate-staging tiers only when asked), then rollups.
-            let cascade = mecha_graph_core::linkers::run_cascade(&conn, propose)?;
+            // ...then the linker cascade (temporal → NPMI), then rollups.
+            let cascade = mecha_graph_core::linkers::run_cascade(&conn)?;
             let people = rollup::rebuild_person_interactions(&conn)?;
-            let staged = if propose {
-                let knn = match &cascade.knn_off {
-                    Some(_) => "knn: OFF".to_string(),
-                    None => format!("knn: {} staged", cascade.knn_candidates),
-                };
-                format!(
-                    "{knn} · structural: {} staged · rules: {} staged",
-                    cascade.structural_candidates, cascade.rule_candidates
-                )
-            } else {
-                "proposing tiers skipped (opt in with --propose)".to_string()
-            };
             println!(
-                "alias-scan: {linked} mentions · temporal: {} attributed · npmi: {} facts · {staged} · rollup: {people} people",
+                "alias-scan: {linked} mentions · temporal: {} attributed · npmi: {} facts · rollup: {people} people",
                 cascade.temporal_mentions, cascade.npmi_facts
             );
-            // Pinned for nightly.sh's ALERT (`KNN TIER OFF — `), like
-            // precheck's `SEMANTIC TIERS OFF — `.
-            if let Some(why) = &cascade.knn_off {
-                println!("KNN TIER OFF — {why}");
-            }
             // Say WHY the temporal join attributed what it did. A small
             // number means either "the wearable was off" or "the join threw
             // the recording away", and those have opposite remedies.

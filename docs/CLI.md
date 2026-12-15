@@ -22,7 +22,7 @@ JSON, no flag needed.
 | `source sync [name]` | Ingest everything enabled (or one source). Cursored and idempotent — re-runs are no-ops. |
 | `source remove <name>` | Unregister; already-ingested episodes are kept (`redact` purges). |
 | `ingest` | One-off ingestion of a single source, for scripting around `sync`. |
-| `link` | Re-run the deterministic linkers and rollups over existing episodes — alias scan, temporal join, NPMI — after new aliases land, entities pick up their mentions. The candidate-staging tiers (kNN, structural, rules) run only with `--propose`: they measured 4–14% human accept with nothing consuming the rate, so proposing is opt-in until a precision gate exists. |
+| `link` | Re-run the deterministic linkers and rollups over existing episodes — alias scan, temporal join, NPMI — after new aliases land, entities pick up their mentions. The candidate-staging tiers (kNN, structural, rules) and `--propose` were removed on 2026-12-14 (4–14% human accept); what they staged stays in the queue. |
 | `embed` | Embed pending episodes and facts via the llama-server embedding endpoint (:8081). Rebuilds the `vec0` tables if `[llm] embed_dims` changed, which discards every stored vector — see docs/INTEGRATIONS.md. Refuses when the stored vectors are another model's (or another prompt wording's) at the same width; `--rebuild` drops them and re-embeds everything. Batch it when the GPU is free; nothing else waits on it. |
 | `extract` | LLM extraction over pending episodes → fact *candidates* for review. The expensive tier, deliberately separate from ingestion. |
 

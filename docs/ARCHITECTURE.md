@@ -133,8 +133,8 @@ be staged for review:
 | Alias/name scan | known names found in episode text | direct mentions (unambiguous only) |
 | Temporal join | Bee recording overlaps calendar meeting | direct mentions, confidence < 1 |
 | Statistical (NPMI) | frequency-corrected co-occurrence | direct `related_to`, capped confidence |
-| Embedding kNN | mean-centered node centroids, similar contexts (off for a model with no calibrated kNN line, or over another model's vectors) | **staged** as candidates |
-| Structural (Adamic-Adar) | shared graph neighborhoods | **staged** as candidates |
+| Embedding kNN | mean-centered node centroids, similar contexts (removed 2026-12-14; what it staged stays in the queue) | **staged** as candidates |
+| Structural (Adamic-Adar) | shared graph neighborhoods (removed 2026-12-14 with the Horn rules; what they staged stays in the queue) | **staged** as candidates |
 | LLM extraction | gemma reads episodes, proposes facts | **staged** as candidates |
 
 The staging queue (`fact_candidate`) is the membrane between "a model
@@ -452,11 +452,9 @@ A Reflect note titled `Iris Calder` with `Type: #person`,
    creating a duplicate; `Company: Westfield` becomes a **fact**
    (`works_at`, extractor `reflect`, pointing at this episode); the
    episode gets a **mention** of Iris.
-3. `mecha-graph link` scans every episode for known names → more mentions
-   (its candidate-staging tiers — kNN, structural, rules — run only with
-   `--propose`, off in the nightly by default);
+3. `mecha-graph link` scans every episode for known names → more mentions;
    NPMI notices who co-occurs with Iris unusually often → `related_to`
-   facts; kNN and Adamic-Adar stage speculative candidates for review.
+   facts.
 4. A query for "iris westfield" detects the entity, collapses to episodes
    mentioning her, ranks, and returns a pack whose items each carry the
    uid you'd need to trace any claim back to this note.

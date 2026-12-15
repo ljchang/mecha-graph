@@ -18,8 +18,8 @@
 //! triple is recorded in `embed_meta` at write time and checked by
 //! [`stored_identity_problem`] — another identity, or vectors with none
 //! recorded — so `mecha-graph embed` refuses to add to them ([`why_not_add_to`]),
-//! precheck skips its semantic tiers, and search and the kNN linker drop
-//! their vector arm ([`stored_vectors_note`]): a mismatch is an error, not a
+//! precheck skips its semantic tiers, and search drops
+//! its vector arm ([`stored_vectors_note`]): a mismatch is an error, not a
 //! slow drift in what a cosine means. The
 //! "instruction" is the prompt style's wording ([`PromptStyle::index_identity`]).
 //!
@@ -1181,7 +1181,7 @@ pub fn stored_vectors_note(conn: &Connection, e: &Embedder) -> Option<String> {
     };
     Some(format!(
         "the stored vectors {said}, but the configured embedder is '{}' ({} dims, '{}') — \
-         vector search and the kNN linker are off until `mecha-graph embed --rebuild` \
+         vector search is off until `mecha-graph embed --rebuild` \
          re-embeds them",
         e.model,
         e.dims,
@@ -1192,7 +1192,7 @@ pub fn stored_vectors_note(conn: &Connection, e: &Embedder) -> Option<String> {
 /// `embedder`, when the stored vectors are its own; `None` — with a warning,
 /// once per process per distinct reason — when they are another model's or
 /// another wording's. For the readers that rank or compare STORED vectors
-/// against the configured model's (retrieval's vector arm, the kNN linker):
+/// against the configured model's (retrieval's vector arm):
 /// a query embedded by one model ranked against another's documents is
 /// noise that still returns results, so the arm is dropped and the keyword
 /// arm answers alone until `mecha-graph embed --rebuild`. The context pack

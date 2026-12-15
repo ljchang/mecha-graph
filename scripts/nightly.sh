@@ -19,7 +19,6 @@
 #                            # that held blind on an embedding outage. Read
 #                            # from the ENVIRONMENT by nightly-mecha.sh,
 #                            # which does not source this file
-#   LINK_PROPOSE=1           # re-enable the candidate-staging linker tiers
 #   GPU_BUSY_THRESHOLD=30    # skip embed/extract above this % utilization
 #   UTILITY_FLOOR=0.05       # retrieval-rate floor: demote + gate classes
 #                            # under it (unset = report-only; set only after
@@ -125,6 +124,8 @@ log "=== nightly start ==="
 # accepted and ignored, and the log says so once a night.
 [ -n "${BEE_PULL_LIMIT+x}" ] && \
     log "BEE_PULL_LIMIT is set and ignored: the Bee suggested-facts lane was removed (nothing is pulled, no verdict is sent to the device)"
+[ -n "${LINK_PROPOSE+x}" ] && \
+    log "LINK_PROPOSE is set and ignored: the candidate-staging linker tiers (kNN, structural, rules) were removed (link runs alias, temporal and NPMI only)"
 if [ -n "${BEE_BUS_MISSING:-}" ]; then
     log "WARNING: no D-Bus session socket at $BUS_SOCK — the bee source will \
 fail to read its keyring token. Fix: loginctl enable-linger $USER (and log in \
@@ -138,18 +139,9 @@ fi
 run "$PKG" source sync
 
 # ── Linkers (cheap, CPU-only) ────────────────────────────────────────────────
-# Deterministic tiers only (alias, temporal, NPMI): the mention substrate
-# decay and the rollups read. The candidate-staging tiers (kNN, structural,
-# rules) ran at 4–14% human accept for a month with nothing consuming that
-# rate — ~190 unwanted proposals a night. They are opt-in per run now:
-# LINK_PROPOSE=1 in nightly.env turns them back on.
-LINK_PROPOSE="${LINK_PROPOSE:-0}"
-LINK_FROM=$(( $(wc -l <"$LOG") + 1 ))
-if [ "$LINK_PROPOSE" = "1" ]; then
-    run "$PKG" link --propose
-else
-    run "$PKG" link
-fi
+# Deterministic tiers (alias, temporal, NPMI): the mention substrate decay
+# and the rollups read.
+run "$PKG" link
 
 # Phantom repair, BEFORE decay and AFTER link, and the order is the whole
 # point. `link` learns aliases — that an address belongs to a person — and
@@ -372,11 +364,6 @@ case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;
     *) STALE="${STALE:+$STALE; }nightly.env $NIGHTLY_ENV_STATUS (precheck toggles forced off)" ;;
 esac
-# The kNN tier asked for but switched off (no calibrated kNN line, or a
-# stale index) prints `knn: OFF` and this pinned line, never a bare 0.
-if tail -n +"${LINK_FROM:-1}" "$LOG" | grep -q "^KNN TIER OFF —"; then
-    STALE="${STALE:+$STALE; }link's kNN tier OFF (the \`KNN TIER OFF —\` line in the log says why: an uncalibrated embed_knn_threshold or a stale index)"
-fi
 if [ -n "${EMBED_CUT:-}" ]; then
     STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
 fi

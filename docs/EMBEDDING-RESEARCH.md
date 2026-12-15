@@ -219,7 +219,8 @@ of line:
   statements whose nearest neighbour clears it. Harrier passes **1.4%** at
   0.97, **8.8%** at 0.90 and **27.7%** at 0.83. Each new model's line is
   the cosine that passes the same share.
-- **kNN line**. Node centroids built exactly as `link_knn_at` builds them:
+- **kNN line** (the kNN linker and this line were removed on 2026-12-14;
+  the measurement is kept as a record). Node centroids built exactly as `link_knn_at` builds them:
   `KNN_TYPES` only (persons excluded), nodes with at least
   `KNN_MIN_MENTIONS` (3) episodes, each episode embedded at the model's own
   passage cap (`KnownModel::max_chars`: 8,000 characters for
@@ -234,7 +235,7 @@ of line:
 | dup | 0.97 | 0.975 | 0.976 |
 | restatement, global_group | 0.90 | 0.921 | 0.921 |
 | flag | 0.83 | 0.875 | 0.858 |
-| knn (centred) | 0.15 | 0.146 | 0.123 |
+| knn (centred), removed 2026-12-14 | 0.15 | 0.146 | 0.123 |
 
 The two models' restatement lines agree by measurement (0.9214 each), not
 by copy. Matching each line separately also reproduces the bands between them:

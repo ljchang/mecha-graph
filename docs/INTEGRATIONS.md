@@ -188,8 +188,8 @@ isolated.
   recorded identity at all (a snapshot older than `embed_meta`; readers
   treat that state the same way) —
   `embed --rebuild` re-embeds everything; `precheck` turns its semantic tiers (and
-  auto-accept) off, `dedupe-facts` refuses, and vector search and the kNN
-  linker drop out — keyword search answers alone, with a warning, and the
+  auto-accept) off, `dedupe-facts` refuses, and vector search drops
+  out — keyword search answers alone, with a warning, and the
   context pack carries `vector_search_off: "<why>"` — rather than compare
   across one. `embed` records the identity before the first vector
   lands, so an interrupted run resumes.
@@ -218,35 +218,29 @@ isolated.
   | `embed_flag_threshold` / `MECHA_GRAPH_EMBED_FLAG_THRESHOLD` | precheck similar-flag, review groups, `accept`/`reject --like` | 0.83 | 0.875 | 0.858 |
   | `embed_restatement_threshold` / `MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD` | precheck `--triage` fold lane (band up to the dup line) | 0.90 | 0.921 | 0.921 |
   | `embed_global_group_threshold` / `MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD` | `review --groups --across-classes` | 0.90 | 0.921 | 0.921 |
-  | `embed_knn_threshold` / `MECHA_GRAPH_EMBED_KNN_THRESHOLD` | `link --propose` kNN tier (mean-centered cosine) | 0.15 | 0.146 | 0.123 |
+  | `embed_knn_threshold` | nothing: removed 2026-12-14 with the kNN linker; a config that sets it still loads | — | — | — |
 
   The harrier column is harrier's own calibration. The other two were
   rate-matched to it on the owner's graph (2026-12-11): each line passes the
   same share of statements (by nearest neighbour, over 4,000 candidate
-  statements) or of kNN centroid pairs (362 nodes) that harrier's does.
-  Each column holds at its model's native width (1024, 768, 2560) and at
-  the passage cap it was measured at, which is the default `embed_max_chars`
-  for that model (8,000 characters for `embeddinggemma-2`, 24,000 for the
-  others). A known model at any other `embed_dims` (a truncated width is
-  another scale) counts as unmeasured, as below, unless you set the keys
-  yourself; at any other cap it keeps its statement lines and loses its kNN
-  line (other text for every long episode, and through the centring every
-  centred cosine). `embed_dims` defaults to 768, so a config naming
+  statements) that harrier's does.
+  Each column holds at its model's native width (1024, 768, 2560). A
+  known model at any other `embed_dims` (a truncated width is another
+  scale) counts as unmeasured, as below, unless you set the keys yourself; at any other cap it keeps its lines (they compare statements,
+  which no cap reaches). `embed_dims` defaults to 768, so a config naming
   harrier needs `embed_dims = 1024` beside it to keep its thresholds, and
   one naming `wemm-embedding-omni-5b` needs `embed_dims = 2560`
   (`embeddinggemma-2`'s native width is the default). Naming one of the
-  three at its native width and re-embedding puts all five lines **live**,
+  three at its native width and re-embedding puts all four lines **live**,
   `precheck --auto-accept` included. An unknown name, or a known one at
-  another width, has all five **unset**. Unset and not overridden, the stage
+  another width, has all four **unset**. Unset and not overridden, the stage
   that reads it is **skipped, never run on harrier's number**: precheck
   drops the lanes that need it and prints `SEMANTIC TIERS OFF — …` naming the
   model and the key. **With the dup or flag line missing it also accepts and
   mints nothing**: the whole queue is held (`HELD BLIND — <n>`), every night,
   until the key is measured or the run is asked to be blind
   (`--no-semantic`) —
-  nightly.sh raises an ALERT on it; the kNN linker stages nothing and
-  `link --propose` reports `knn: OFF` with a `KNN TIER OFF — …` line
-  (also an ALERT), never a bare `0 staged`; the CLI's
+  nightly.sh raises an ALERT on it; the CLI's
   grouping and `--like` verbs refuse unless given `--threshold`; the TUI's
   group view says which key to set. A value outside [-1, 1] is ignored with
   a warning, and so is a flag or restatement line at or above the dup line
