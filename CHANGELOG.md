@@ -7,14 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
+  step in `nightly.sh`). The device's suggested facts are no longer pulled
+  into the review queue, and no verdict is sent back to the device as a
+  confirm or a delete: the push had kept running after the pull was
+  switched off, and it sent a machine's reject (precheck's) as a delete
+  just as it sent the owner's. Bee conversations are read as before.
+  Candidates the lane staged (`bee:suggested`) stay in the queue and are
+  listed, prechecked, accepted and rejected like any other. A
+  `BEE_PULL_LIMIT` left in `nightly.env` is ignored, with one line in the
+  log.
+
 ### Fixed
 - `precheck` no longer accepts or mints when its semantic tiers cannot look
-  (no embedding server, a stale index, an uncalibrated threshold, a mid-run
-  embed failure). It leaves the queue as it found it and prints
-  `HELD BLIND — <n>`; both nightlies retry once. `--no-semantic` still runs
-  blind on purpose.
+  (no embedding server, a stale index, live facts of which none has a
+  vector, an uncalibrated threshold, a mid-run embed failure). It leaves
+  the queue as it found it and prints
+  `HELD BLIND — <n>`; both nightlies retry once for an outage.
+  `--no-semantic` still runs blind on purpose.
 - `precheck` embeds the queue whenever the semantic tiers were asked for, so
-  near-twins are compared even when no live fact has a vector.
+  near-twins in the queue are compared with each other in a graph that
+  holds no live fact yet. (Live facts with no vector among them are the
+  blind case above: the queue is held.)
+- Both nightlies raise an ALERT when `precheck` reports that its queue
+  reached the scan cap, and when some live facts had no vector to compare
+  candidates with. Both lines were printed and read by nothing.
 
 ## [0.1.6] - 2026-12-11
 

@@ -839,6 +839,8 @@ pub fn precheck_pending_with(
     const SCAN_CAP: i64 = 10_000;
     let candidates = fact::pending_candidates(conn, SCAN_CAP)?;
     if candidates.len() as i64 == SCAN_CAP {
+        // The nightlies ALERT on this line: keep the string in step with
+        // their grep.
         eprintln!(
             "precheck: queue at or past the {SCAN_CAP}-item scan cap — \
              the lowest-confidence tail is NOT being triaged"

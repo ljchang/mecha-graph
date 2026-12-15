@@ -66,6 +66,11 @@ need zero config.
   `mode`).
 - **Privacy**: episodes land as sensitivity `private` — excluded from default
   retrieval; opt in per query (`--private` / `include_private: true`).
+- **Read only, and conversations only.** Conversations and dailies are
+  read. The device's own suggested facts are not, and nothing is written
+  back to the device: no confirm, no delete. (A two-way facts sync existed
+  until 2026-12-14; candidates it staged, proposer `bee:suggested`, remain
+  in the review queue as ordinary candidates.)
 
 ### Calendar — the identity bridge (§5.1); highest-value config left to do
 - **Auth**: a *secret iCal address* — a capability URL; anyone holding it can

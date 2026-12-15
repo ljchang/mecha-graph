@@ -2568,6 +2568,117 @@ mod tests {
         );
     }
 
+    /// The Bee fact lane is gone (2026-12-14), and its rows are not: a
+    /// candidate it staged still carries the device's id and the push
+    /// bookkeeping in its payload. It lists, accepts and rejects like any
+    /// other, and a verdict writes nothing more to those keys — there is
+    /// no sync left to read them.
+    #[test]
+    fn a_candidate_the_bee_fact_lane_left_behind_still_takes_a_verdict() {
+        let conn = crate::db::open_memory().unwrap();
+        crate::graph::upsert_node(&conn, &crate::graph::Node::new("ada", "person", "Ada")).unwrap();
+        // As the lane wrote them: `propose_fact`, then the keys set on the
+        // payload — the second row after two failed pushes.
+        let stage = |statement: &str, keys: serde_json::Value| -> i64 {
+            let p = ProposedFact {
+                subject: "Ada".into(),
+                predicate: "related_to".into(),
+                statement: statement.into(),
+                confidence: Some(0.5),
+                ..Default::default()
+            };
+            let cid = propose_fact(&conn, &p, "bee:suggested", None).unwrap();
+            conn.execute(
+                "UPDATE fact_candidate SET payload = json_patch(payload, ?2) WHERE id = ?1",
+                params![cid, keys.to_string()],
+            )
+            .unwrap();
+            cid
+        };
+        let kept = stage(
+            "Ada prefers bullet-point emails.",
+            serde_json::json!({"bee_fact_id": 42, "kind": "bee_fact"}),
+        );
+        let dropped = stage(
+            "Ada interrupts in meetings.",
+            serde_json::json!({
+                "bee_fact_id": 43,
+                "kind": "bee_fact",
+                "bee_push_attempts": 2,
+                "bee_push_first_failed_at": "2026-08-24T01:38:00Z",
+                "bee_push_error": "bee facts delete 43 failed: request timed out",
+            }),
+        );
+        let row = |id: i64| -> (String, Option<String>, serde_json::Value) {
+            conn.query_row(
+                "SELECT status, proposed_by, payload FROM fact_candidate WHERE id = ?1",
+                params![id],
+                |r| {
+                    let payload: String = r.get(2)?;
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        serde_json::from_str(&payload).unwrap(),
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let bee_keys = |v: &serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
+            v.as_object()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.starts_with("bee_") || k.as_str() == "kind")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let before = (bee_keys(&row(kept).2), bee_keys(&row(dropped).2));
+
+        let pending = pending_candidates(&conn, 10).unwrap();
+        assert_eq!(pending.len(), 2, "both rows list for review");
+        assert!(pending
+            .iter()
+            .all(|c| c.proposed_by.as_deref() == Some("bee:suggested")));
+        assert_eq!(
+            pending_in_class(&conn, "bee:suggested", "related_to", 10, None)
+                .unwrap()
+                .len(),
+            2,
+            "and keep their class"
+        );
+
+        let fact_uid = accept_candidate(&conn, kept).unwrap();
+        reject_candidate(&conn, dropped, "noise").unwrap();
+
+        let (status, by, payload) = row(kept);
+        assert_eq!(status, "accepted");
+        assert_eq!(by.as_deref(), Some("bee:suggested"));
+        assert_eq!(
+            bee_keys(&payload),
+            before.0,
+            "a verdict leaves the keys alone"
+        );
+        assert!(payload.get("bee_pushed").is_none(), "nothing was pushed");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fact WHERE uid = ?1",
+                params![fact_uid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the accept wrote its fact");
+
+        let (status, _, payload) = row(dropped);
+        assert_eq!(status, "rejected");
+        assert_eq!(
+            bee_keys(&payload),
+            before.1,
+            "the failed-push history stays as it was"
+        );
+        assert!(payload.get("bee_pushed").is_none(), "nothing was pushed");
+        assert!(pending_candidates(&conn, 10).unwrap().is_empty());
+    }
+
     #[test]
     fn a_morphological_variant_folds_in_and_learns_its_alias() {
         let conn = crate::db::open_memory().unwrap();

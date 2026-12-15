@@ -20,7 +20,6 @@
 #                            # from the ENVIRONMENT by nightly-mecha.sh,
 #                            # which does not source this file
 #   LINK_PROPOSE=1           # re-enable the candidate-staging linker tiers
-#   BEE_PULL_LIMIT=100       # re-enable the Bee suggested-facts pull
 #   GPU_BUSY_THRESHOLD=30    # skip embed/extract above this % utilization
 #   UTILITY_FLOOR=0.05       # retrieval-rate floor: demote + gate classes
 #                            # under it (unset = report-only; set only after
@@ -122,6 +121,10 @@ case "$NIGHTLY_ENV_STATUS" in
 esac
 
 log "=== nightly start ==="
+# Keys this script once read. An old nightly.env may still set one: it is
+# accepted and ignored, and the log says so once a night.
+[ -n "${BEE_PULL_LIMIT+x}" ] && \
+    log "BEE_PULL_LIMIT is set and ignored: the Bee suggested-facts lane was removed (nothing is pulled, no verdict is sent to the device)"
 if [ -n "${BEE_BUS_MISSING:-}" ]; then
     log "WARNING: no D-Bus session socket at $BUS_SOCK — the bee source will \
 fail to read its keyring token. Fix: loginctl enable-linger $USER (and log in \
@@ -182,16 +185,6 @@ run "$PKG" repair-parents --text
 # refresh drifted numbers. Capped per run, so a backlog drains gradually and
 # visibly via `mecha-graph stats`. MUST follow link: it reads the fresh mention table.
 run "$PKG" decay
-
-# Bee suggested-facts two-way sync. The PULL is retired by default: the
-# lane produced six live facts ever out of ~1,700 processed, at a 38%
-# human accept rate, with a known misattribution bias toward the owner —
-# the queue's single worst cost-per-kept-fact. The PUSH always runs, so
-# verdicts on anything already staged still clean Bee's app. Opt the pull
-# back in with BEE_PULL_LIMIT in nightly.env. The archive of everything
-# the lane ever staged: ~/.mecha-graph/archive/bee-facts-2026-08-28.jsonl.gz.
-BEE_PULL_LIMIT="${BEE_PULL_LIMIT:-0}"
-run "$PKG" bee-facts --pull-limit "$BEE_PULL_LIMIT"
 
 # D3 corrections backfill: kg_upsert processes meta.corrections inline;
 # this drains anything that arrived another way or failed mid-flight.
@@ -359,6 +352,21 @@ fi
 # `CUT STATEMENTS — <n>` line.
 if grep -q "^CUT STATEMENTS —" <<<"$PRECHECK_OUT"; then
     STALE="${STALE:+$STALE; }precheck held statements too long for the embedding server whole ($(grep "^CUT STATEMENTS —" <<<"$PRECHECK_OUT" | head -1 | sed 's/^CUT STATEMENTS — \([0-9]*\).*/\1/') of them: raise its -ub / -c)"
+fi
+# The queue reached precheck's scan cap: the lowest-confidence tail was
+# not triaged, and a shrunken scan reads like a drained queue. Pinned to
+# precheck.rs's `queue at or past the <n>-item scan cap` (stderr, which
+# `run` sends to this log too).
+if grep -q "^precheck: queue at or past the [0-9]*-item scan cap" <<<"$PRECHECK_OUT"; then
+    STALE="${STALE:+$STALE; }precheck queue at or past its scan cap (the lowest-confidence tail was not triaged)"
+fi
+# Some live facts had no vector when precheck started: a candidate near one
+# of those was neither flagged nor held (a partial gap does not hold the
+# queue; docs/ARCHITECTURE.md). The last pass's count. Pinned to main.rs's
+# `precheck: <n> live fact(s) have no vector yet`.
+PRECHECK_UNVECTORED="$(sed -n 's/^precheck: \([0-9]*\) live fact(s) have no vector yet.*/\1/p' <<<"$PRECHECK_OUT" | tail -n 1)"
+if [ -n "$PRECHECK_UNVECTORED" ]; then
+    STALE="${STALE:+$STALE; }precheck did not compare candidates with $PRECHECK_UNVECTORED live fact(s) that have no vector yet (run \`mecha-graph embed\`)"
 fi
 case "$NIGHTLY_ENV_STATUS" in
     ok | absent) ;;

@@ -561,13 +561,6 @@ enum Command {
     /// Promote structured Reflect notes (Type: #person/#company/#book …)
     /// to entities: identifiers, works_at/authored/role facts, mentions
     ReflectProcess,
-    /// Two-way Bee facts sync: pull unconfirmed suggestions into the review
-    /// queue; push accept→confirm / reject→delete verdicts back to Bee
-    BeeFacts {
-        /// Max suggestions pulled per run (backlog drains across runs)
-        #[arg(long, default_value_t = 100)]
-        pull_limit: usize,
-    },
     /// Auto-triage the review queue: drop duplicates (vs the graph and
     /// within the queue), flag contradictions, optionally accept the rest
     Precheck {
@@ -3801,89 +3794,6 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             );
         }
 
-        Command::BeeFacts { pull_limit } => {
-            use mecha_graph_core::sources::bee::BEE_PUSH_STUCK_ATTEMPTS;
-            let r = mecha_graph_core::sources::bee::sync_bee_facts(&conn, pull_limit)?;
-            let stuck = r
-                .push_failures
-                .iter()
-                .filter(|f| f.attempts >= BEE_PUSH_STUCK_ATTEMPTS)
-                .count();
-            println!(
-                "bee facts: {} staged for review · {} confirmed in Bee · {} deleted in Bee{}",
-                r.staged,
-                r.confirmed,
-                r.deleted,
-                // **"will retry" only while that is still a forecast.** Past
-                // the stuck threshold the retry has been tried and has not
-                // worked, and saying "will retry" there is what let one
-                // verdict fail for eight nights while reading as routine.
-                if r.push_errors == 0 {
-                    String::new()
-                } else if stuck > 0 {
-                    format!(
-                        " · {} push error(s), {stuck} STUCK (see below)",
-                        r.push_errors
-                    )
-                } else {
-                    format!(" · {} push error(s) (will retry)", r.push_errors)
-                }
-            );
-            // The reason, on stderr beside the summary. A count that names
-            // no cause cannot be acted on, which is the whole finding here.
-            // Capped like the decay alarm printer in this same binary.
-            //
-            // **Not for an unreachable CLI** — that was the stated reason
-            // and it is unreachable: a `bee` that will not run fails the
-            // PULL first, which propagates with `?`, so this loop never
-            // executes. The cap earns its place on the case that IS
-            // reachable: `facts list` healthy while `confirm`/`delete`
-            // fail — a revoked write scope, or a fact set deleted in bulk
-            // on Bee's side — where every pending verdict fails in one
-            // sweep and an uncapped loop turns one outage into a page of
-            // stderr.
-            // **Stuck first, so the cap cannot hide what the header names.**
-            // The summary line says `N STUCK (see below)`; with more than ten
-            // failures the stuck one could sit at position eleven and be
-            // truncated away, leaving a header pointing at nothing — and the
-            // stuck entries are the whole reason this list exists, since a
-            // fresh failure is expected to resolve itself.
-            let mut ordered: Vec<&_> = r.push_failures.iter().collect();
-            ordered.sort_by_key(|f| std::cmp::Reverse(f.attempts));
-            for f in ordered.iter().take(10) {
-                let verb = if f.accepted { "confirm" } else { "delete" };
-                let stuck_marker = if f.attempts >= BEE_PUSH_STUCK_ATTEMPTS {
-                    " ⚑ STUCK"
-                } else {
-                    ""
-                };
-                eprintln!(
-                    "  bee push failed{stuck_marker}: {verb} fact {} (candidate {}) — \
-                     attempt {}, failing since {} — {}",
-                    f.bee_fact_id, f.candidate_id, f.attempts, f.first_failed_at, f.error
-                );
-            }
-            // Capped for the same reason as `push_failures` below — and more
-            // pressingly, because the scenario that comment names (a fact set
-            // deleted in bulk on Bee's side) fills THIS list, not that one:
-            // every pending verdict comes back "Fact not found" at once.
-            // Each tail directly under its own list — they had been ordered
-            // opposite to the lists they continue, so "… and N more" sat
-            // under the abandoned block while counting failures.
-            if r.push_failures.len() > 10 {
-                eprintln!(
-                    "  … and {} more failure(s), lowest attempt counts first",
-                    r.push_failures.len() - 10
-                );
-            }
-            for t in r.push_terminal.iter().take(10) {
-                eprintln!("  bee push abandoned: {t}");
-            }
-            if r.push_terminal.len() > 10 {
-                eprintln!("  … and {} more abandoned", r.push_terminal.len() - 10);
-            }
-        }
-
         Command::Precheck { auto_accept, no_semantic, dry_run, triage, list } => {
             let embedder = if no_semantic {
                 None
@@ -3951,6 +3861,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 );
             }
             if r.unvectored_live_facts > 0 {
+                // The nightlies ALERT on this line: keep the string in step
+                // with their grep.
                 println!(
                     "precheck: {} live fact(s) have no vector yet — candidates were not \
                      compared with those (run `mecha-graph embed`)",

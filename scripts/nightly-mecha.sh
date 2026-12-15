@@ -198,6 +198,19 @@ run_precheck() {
     if printf '%s' "$out" | grep -q "^CUT STATEMENTS —"; then
         log "ALERT: precheck held candidate statements too long for the embedding server whole: $(printf '%s' "$out" | grep "^CUT STATEMENTS —" | head -1)"
     fi
+    # The queue reached the scan cap, so the lowest-confidence tail was not
+    # triaged. Pinned to precheck.rs's `queue at or past the <n>-item scan
+    # cap` (stderr, folded into `out` above).
+    if printf '%s' "$out" | grep -q "^precheck: queue at or past the [0-9]*-item scan cap"; then
+        log "ALERT: precheck queue at or past its scan cap — the lowest-confidence tail was not triaged"
+    fi
+    # Some live facts had no vector when this pass started: a candidate
+    # near one of those was neither flagged nor held (a partial gap does
+    # not hold the queue; docs/ARCHITECTURE.md). Pinned to main.rs's
+    # `precheck: <n> live fact(s) have no vector yet`.
+    if printf '%s' "$out" | grep -q "^precheck: [0-9]* live fact(s) have no vector yet"; then
+        log "ALERT: $(printf '%s' "$out" | grep "^precheck: [0-9]* live fact(s) have no vector yet" | head -1)"
+    fi
 }
 log "precheck (banking tonight's verdicts)"
 run_precheck
