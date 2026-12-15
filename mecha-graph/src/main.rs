@@ -287,9 +287,7 @@ enum Command {
         as_of: Option<String>,
     },
     /// Quick note capture
-    Note {
-        text: String,
-    },
+    Note { text: String },
     /// Re-run cheap linkers + rollups over existing episodes
     Link {
         /// Deprecated: accepted and ignored (the nightly passed it for a
@@ -298,7 +296,6 @@ enum Command {
         #[arg(long, hide = true)]
         auto: bool,
     },
-    /// Health stats
     /// The autonomy ladder: every class with a ledger row or a human
     /// verdict record, its rung, and the rung that record would support.
     /// `--promote` applies the one-rung recompute (never demotes) — the
@@ -309,7 +306,10 @@ enum Command {
         #[arg(long)]
         promote: bool,
     },
+    /// Health stats
     Stats,
+    /// Read-only counts of fact origins, corroboration, queue age and human verdicts
+    Evidence,
     /// Review pending fact candidates
     Review {
         #[arg(long, default_value_t = 10)]
@@ -1443,7 +1443,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         _ => {}
     }
 
-    let conn = db::open(&db_path)?;
+    let conn = if matches!(cli.command, Command::Evidence) {
+        db::open_read_only(&db_path)?
+    } else {
+        db::open(&db_path)?
+    };
 
     match cli.command {
         Command::Encrypt { .. } | Command::Decrypt { .. } | Command::Fork { .. } => unreachable!(),
@@ -1940,6 +1944,15 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         );
                     }
                 }
+            }
+        }
+
+        Command::Evidence => {
+            let report = mecha_graph_core::evidence::report(&conn)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render::render_evidence(&report, &style()));
             }
         }
 
@@ -4834,6 +4847,34 @@ reject: it was never true (retracted; the class learns)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_supports_both_formats_without_fact_text() {
+        let cli = Cli::try_parse_from(["mecha-graph", "evidence", "--json"]).unwrap();
+        assert!(matches!(cli.command, Command::Evidence) && cli.json);
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("fixture", "topic", "Widgetxyz")).unwrap();
+        fact::assert_fact(
+            &conn,
+            "fixture",
+            "uses",
+            None,
+            Some("hidden-value"),
+            "hidden-statement",
+            None,
+            None,
+            1.0,
+            "manual",
+        )
+        .unwrap();
+        let report = mecha_graph_core::evidence::report(&conn).unwrap();
+        let text = render::render_evidence(&report, &render::Style { enabled: false });
+        let json = serde_json::to_string(&report).unwrap();
+        for output in [text, json] {
+            assert!(output.contains("manual") && output.contains("uses"));
+            assert!(!output.contains("Widgetxyz") && !output.contains("hidden-"));
+        }
+    }
 
     #[test]
     fn test_global_text_flag_does_not_collide_with_note_positional() {

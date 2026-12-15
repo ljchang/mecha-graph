@@ -24,6 +24,7 @@ pub mod entity_audit;
 pub mod episode;
 pub mod error;
 pub mod eval;
+pub mod evidence;
 pub mod extract;
 pub mod fact;
 pub mod flags;

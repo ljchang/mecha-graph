@@ -65,6 +65,16 @@ pub fn resolve_key(db_path: &Path) -> Option<String> {
     None
 }
 
+/// Open an existing store without changing its journal mode or running migrations.
+pub fn open_read_only(path: &Path) -> Result<Connection> {
+    register_vec_extension();
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if let Some(key) = resolve_key(path) {
+        conn.pragma_update(None, "key", &key)?;
+    }
+    Ok(conn)
+}
+
 /// Open (creating if necessary) the database at `path` and run migrations.
 ///
 /// Encryption (§10): if `MECHA_GRAPH_DB_KEY` is set or a `db.key` file sits next to
