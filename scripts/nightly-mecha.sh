@@ -3,7 +3,8 @@
 # llama-server, run after mecha-graph's own sweep has finished with ollama.
 #
 #   1. vet    — judge pending candidates in the auto-accept classes
-#   2. precheck --auto-accept --triage — bank the verdicts vet just filed
+#   2. embed, then precheck --auto-accept --triage — bank the verdicts vet
+#      just filed, against a graph that includes last night's facts
 #   3. gossip — probe one or more entities, rotating
 #
 # Install:  crontab -e  →  0 8 * * *  .../scripts/nightly-mecha.sh
@@ -204,7 +205,23 @@ run_precheck() {
     if printf '%s' "$out" | grep -q "^precheck: queue at or past the [0-9]*-item scan cap"; then
         log "ALERT: precheck queue at or past its scan cap — the lowest-confidence tail was not triaged"
     fi
+    # Live facts with no vector at the start of the pass: the embed step just
+    # above should have left none, so a count here means it did not finish,
+    # and a candidate near one of those facts was neither flagged nor held.
+    # Pinned to main.rs's `precheck: <n> live fact(s) have no vector yet`.
+    if printf '%s' "$out" | grep -q "^precheck: [0-9]* live fact(s) have no vector yet"; then
+        log "ALERT: $(printf '%s' "$out" | grep "^precheck: [0-9]* live fact(s) have no vector yet" | head -1)"
+    fi
 }
+# Vectors for what the night pass minted or accepted. nightly.sh embeds
+# BEFORE its own precheck, so every fact that pass writes has no
+# vector until the next night; without this step the morning precheck
+# compared candidates against a graph missing all of them, and a near-twin
+# of last night's fact was neither deduped nor flagged (review of #34).
+# A failed embed does not stop the precheck: the unvectored alert in
+# run_precheck says how many facts it could not see.
+log "embed (last night's facts, before the morning precheck)"
+"$PKG" embed >>"$LOG" 2>&1 || log "embed FAILED (exit $?) — precheck runs without the facts it could not embed"
 log "precheck (banking tonight's verdicts)"
 run_precheck
 # A blind run writes no fact, accepted or minted, so trying again is safe

@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed, prechecked, accepted, rejected and counted like any other.
 
 ### Fixed
+
+- **The 08:00 precheck (`nightly-mecha.sh`) now sees last night's facts.**
+  `nightly.sh` embeds before its own precheck, so everything that pass
+  minted or accepted had no vector until the next night, and the morning
+  pass compared candidates against a graph missing all of it: a near-twin
+  of one was neither deduped nor flagged. The morning job now runs `embed`
+  first, and ALERTs if facts are still unvectored when precheck starts.
 - `precheck` no longer accepts or mints when its semantic tiers cannot look
   (no embedding server, a stale index, live facts of which none has a
   vector, an uncalibrated threshold, a mid-run embed failure). It leaves
