@@ -917,7 +917,15 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
             "fact upsert needs subject and statement".into(),
         ));
     }
-    let id = fact::propose_fact(conn, &proposed, source, None)?;
+    // The proposer becomes the fact's extractor, and `trust` reads a
+    // structured importer's name as confirmation. A caller's own label must
+    // never be one of those names, so it is marked as an agent's here.
+    let proposer = if mecha_graph_core::trust::is_structured_extractor(source) {
+        format!("agent:{source}")
+    } else {
+        source.to_string()
+    };
+    let id = fact::propose_fact(conn, &proposed, &proposer, None)?;
 
     // High-confidence proposals from deterministic contexts auto-accept if the
     // subject resolves; otherwise they wait in the review queue (§11.1).
@@ -1756,6 +1764,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM episode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1, "re-upserts must never duplicate the episode");
+    }
+
+    #[test]
+    fn a_caller_cannot_name_itself_a_structured_source() {
+        for name in ["manual", "cv", "attendee"] {
+            let conn = open_memory().unwrap();
+            upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
+            let v = kg_upsert(
+                &conn,
+                &json!({
+                    "source": name, "subject": "Rowan Ellery", "predicate": "uses",
+                    "object_value": "a lathe", "statement": "Rowan uses a lathe.",
+                    "confidence": 0.95
+                }),
+            )
+            .unwrap();
+            assert_eq!(v["status"], "accepted", "{name}");
+            let (id, extractor): (i64, String) = conn
+                .query_row("SELECT id, extractor FROM fact", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(extractor, format!("agent:{name}"));
+            let support = mecha_graph_core::trust::support_for(&conn, id).unwrap();
+            assert_eq!(support.tier, mecha_graph_core::trust::Tier::Unverified);
+            assert!(!support.structured);
+        }
     }
 
     #[test]

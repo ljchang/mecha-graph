@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serves, ranks or expires. Its corroboration counts now group sources by
   kind (the name before the first dot), so two sources of one kind no
   longer count as independent.
+- `kg_upsert` marks a fact whose `source` names a structured importer
+  (`attendee`, `cv`, `manual`) as an agent's (`agent:<name>`), so a caller's
+  label cannot stand in for a structured source.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its

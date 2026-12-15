@@ -39,6 +39,13 @@ const DAILY_FAMILIES: &[&str] = &["bee", "reflect"];
 const STRUCTURED_EXTRACTORS: &[&str] = &["attendee", "cv", "manual"];
 
 /// Return the recognized label for both the direct route and the tier report.
+/// Whether `name` is one a structured importer writes as a fact's extractor.
+/// A door that takes its proposer from a caller must not let one through:
+/// the name alone confirms a fact.
+pub fn is_structured_extractor(name: &str) -> bool {
+    structured_extractor(name).is_some()
+}
+
 pub(crate) fn structured_extractor(extractor: &str) -> Option<&'static str> {
     STRUCTURED_EXTRACTORS
         .iter()
