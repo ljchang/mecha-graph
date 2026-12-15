@@ -3,7 +3,8 @@
 # llama-server, run after mecha-graph's own sweep has finished with ollama.
 #
 #   1. vet    — judge pending candidates in the auto-accept classes
-#   2. precheck --auto-accept --triage — bank the verdicts vet just filed
+#   2. embed, then precheck --auto-accept --triage — bank the verdicts vet
+#      just filed, against a graph that includes last night's facts
 #   3. gossip — probe one or more entities, rotating
 #
 # Install:  crontab -e  →  0 8 * * *  .../scripts/nightly-mecha.sh
@@ -204,17 +205,74 @@ run_precheck() {
     if printf '%s' "$out" | grep -q "^precheck: queue at or past the [0-9]*-item scan cap"; then
         log "ALERT: precheck queue at or past its scan cap — the lowest-confidence tail was not triaged"
     fi
+    # Live facts with no vector at the start of the pass: the embed step just
+    # above should have left none, so a count here means it did not finish,
+    # and a candidate near one of those facts was neither flagged nor held.
+    # Pinned to main.rs's `precheck: <n> live fact(s) have no vector yet`.
+    if printf '%s' "$out" | grep -q "^precheck: [0-9]* live fact(s) have no vector yet"; then
+        log "ALERT: $(printf '%s' "$out" | grep "^precheck: [0-9]* live fact(s) have no vector yet" | head -1)"
+    fi
 }
-log "precheck (banking tonight's verdicts)"
-run_precheck
-# A blind run writes no fact, accepted or minted, so trying again is safe
-# (it may still mint a recurring subject's node, which the second pass then
-# resolves); the embedding server that failed to start under a full GPU is
-# restarted by systemd within seconds (2026-12-14). Once, after a pause.
-if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ]; then
-    log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
-    sleep "${PRECHECK_RETRY_WAIT:-150}"
+# Vectors for what the night pass minted or accepted. nightly.sh embeds
+# BEFORE its own precheck, so every fact that pass writes has no vector
+# until the next night; without this step the morning precheck compared
+# candidates against a graph missing all of them, and a near-twin of last
+# night's fact was neither deduped nor flagged (review of #34).
+#
+# The embed and the precheck are one step. A failed embed skips the
+# precheck: a partial gap does not make precheck blind (it holds only on an
+# empty index), so after a failed embed it would accept and mint against a
+# graph missing up to the whole of last night's output. A skipped pass
+# writes nothing and the queue waits for the next run; vet's verdicts stay
+# filed. The retry below re-runs the embed with the precheck, because the
+# usual cause of either failure is an embedding server that could not start
+# under a full GPU and is up again within seconds (2026-12-14).
+embed_then_precheck() {
+    local from rc=0 cut
+    EMBED_FAILED=0
+    EMBED_WAITS=0
+    PRECHECK_HELD_BLIND=0
+    PRECHECK_RAN=0
+    log "embed (last night's facts, before the morning precheck)"
+    from=$(( $(wc -l <"$LOG") + 1 ))
+    "$PKG" embed >>"$LOG" 2>&1 || rc=$?
+    # A passage the server refused whole is stored as a shortened vector;
+    # embed re-reports every standing cut on each run. Pinned to main.rs's
+    # `EMBED CUT — <n> `, as in nightly.sh.
+    cut="$(tail -n +"$from" "$LOG" | sed -n 's/^EMBED CUT — \([0-9]*\) .*/\1/p' | tail -n 1)"
+    [ -n "$cut" ] && \
+        log "ALERT: $cut stored vector(s) are of shortened passages (the \`EMBED CUT —\` line above names the rows and the repair)"
+    if [ "$rc" -ne 0 ]; then
+        EMBED_FAILED=1
+        embed_failure_waits "$(tail -n +"$from" "$LOG")" && EMBED_WAITS=1
+        if [ "$EMBED_WAITS" = "1" ]; then
+            log "embed FAILED (exit $rc) — precheck skipped: it would decide against a graph missing last night's facts"
+        else
+            log "ALERT: embed FAILED (exit $rc) on a setting, not an outage (see above: the embedding URL, or another model's vectors) — no precheck this morning; waiting will not fix it"
+        fi
+        return
+    fi
+    log "precheck (banking tonight's verdicts)"
+    PRECHECK_RAN=1
     run_precheck
+}
+embed_then_precheck
+# A blind run, and a skipped one, write no accepted or minted fact, so
+# trying again is safe (a blind run's exact-text lanes and one-off rejects
+# do run, and it may mint a recurring subject's node, which the second pass
+# then resolves). Once, after a pause, and only for a cause a pause can cure.
+if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ] || [ "${EMBED_WAITS:-0}" = "1" ]; then
+    FIRST_PRECHECK_RAN=$PRECHECK_RAN
+    log "embed or precheck could not see the graph — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+    sleep "${PRECHECK_RETRY_WAIT:-150}"
+    embed_then_precheck
+    if [ "${EMBED_FAILED:-0}" = "1" ]; then
+        if [ "$FIRST_PRECHECK_RAN" = "1" ]; then
+            log "ALERT: the retry's embed failed — this morning's only precheck was the first, held blind: nothing accepted or minted, but its exact-text lanes and one-off rejects ran"
+        else
+            log "ALERT: embed failed twice — no precheck this morning; the queue and vet's verdicts wait for the next run"
+        fi
+    fi
 fi
 
 # ── 3. gossip, rotating ──────────────────────────────────────────────────────

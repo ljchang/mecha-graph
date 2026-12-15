@@ -222,7 +222,10 @@ done
 if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
     # Where embed's output starts, for the cut alarm below.
     EMBED_FROM=$(( $(wc -l <"$LOG") + 1 ))
+    EMBED_FAILS_BEFORE=${#FAILED_STEPS[@]}
     run "$PKG" embed
+    EMBED_FAILED=0
+    [ "${#FAILED_STEPS[@]}" -gt "$EMBED_FAILS_BEFORE" ] && EMBED_FAILED=1
     # A passage the server refused whole is cut and its vector stored as the
     # passage's; the row is no longer pending. embed re-reports every cut
     # still standing (recorded in event_log) on every run, so this ALERT
@@ -248,30 +251,50 @@ if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
     # flagged, and (opt-in) clean novel facts accept themselves. --triage
     # adds the lanes calibrated on the owner's verdicts (precheck.rs):
     # restatements fold into their fact, one-off subjects are rejected.
-    PRECHECK_ARGS=()
-    [ "$PRECHECK_AUTO_ACCEPT" = "1" ] && PRECHECK_ARGS+=(--auto-accept)
-    [ "$PRECHECK_TRIAGE" = "1" ] && PRECHECK_ARGS+=(--triage)
-    # Where this run's precheck output starts: the blindness alarms read
-    # only from here, so a same-day re-run after the operator restarts the
-    # embedding server is judged on its own output, not the morning's.
-    PRECHECK_LOG_FROM=$(( $(wc -l <"$LOG") + 1 ))
-    run "$PKG" precheck "${PRECHECK_ARGS[@]}"
-    # A blind run now holds everything it would have accepted or minted
-    # (precheck.rs `require_semantic`), so a second try is safe and costs
-    # nothing. The usual cause cures itself: the on-demand embedding server
-    # failed to start under a full GPU and systemd restarts it in seconds
-    # (2026-12-14). Once, after a pause, and only for a cause a pause can
-    # cure: an unset threshold or another model's vectors holds blind too
-    # (`SEMANTIC TIERS OFF —`), and waiting changes neither.
-    # PRECHECK_LOG_FROM stays where it is: the blindness alarms below must
-    # still see the first pass, or a retry that worked reads as a clean
-    # night and the server crash behind it goes unreported.
-    PRECHECK_FIRST="$(tail -n +"$PRECHECK_LOG_FROM" "$LOG")"
-    if grep -q "^HELD BLIND —" <<<"$PRECHECK_FIRST" \
-        && grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable" <<<"$PRECHECK_FIRST"; then
-        log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+    # A failed embed leaves a partial gap, which does not make precheck
+    # blind (it holds only on an empty index), so precheck would accept and
+    # mint against facts it cannot see. Retry the embed once for a cause a
+    # pause can cure; if it still failed, skip precheck tonight. A skipped
+    # precheck writes nothing and the queue waits for the next run.
+    if [ "$EMBED_FAILED" = "1" ] \
+        && embed_failure_waits "$(tail -n +"$EMBED_FROM" "$LOG")"; then
+        log "embed failed — one retry in ${PRECHECK_RETRY_WAIT:-150}s before precheck"
         sleep "${PRECHECK_RETRY_WAIT:-150}"
+        EMBED_FAILS_BEFORE=${#FAILED_STEPS[@]}
+        run "$PKG" embed
+        EMBED_FAILED=0
+        [ "${#FAILED_STEPS[@]}" -gt "$EMBED_FAILS_BEFORE" ] && EMBED_FAILED=1
+    fi
+    PRECHECK_SKIPPED=0
+    if [ "$EMBED_FAILED" = "1" ]; then
+        PRECHECK_SKIPPED=1
+        log "precheck skipped: embed failed, and it would decide against facts it cannot see"
+    else
+        PRECHECK_ARGS=()
+        [ "$PRECHECK_AUTO_ACCEPT" = "1" ] && PRECHECK_ARGS+=(--auto-accept)
+        [ "$PRECHECK_TRIAGE" = "1" ] && PRECHECK_ARGS+=(--triage)
+        # Where this run's precheck output starts: the blindness alarms read
+        # only from here, so a same-day re-run after the operator restarts the
+        # embedding server is judged on its own output, not the morning's.
+        PRECHECK_LOG_FROM=$(( $(wc -l <"$LOG") + 1 ))
         run "$PKG" precheck "${PRECHECK_ARGS[@]}"
+        # A blind run now holds everything it would have accepted or minted
+        # (precheck.rs `require_semantic`), so a second try is safe and costs
+        # nothing. The usual cause cures itself: the on-demand embedding server
+        # failed to start under a full GPU and systemd restarts it in seconds
+        # (2026-12-14). Once, after a pause, and only for a cause a pause can
+        # cure: an unset threshold or another model's vectors holds blind too
+        # (`SEMANTIC TIERS OFF —`), and waiting changes neither.
+        # PRECHECK_LOG_FROM stays where it is: the blindness alarms below must
+        # still see the first pass, or a retry that worked reads as a clean
+        # night and the server crash behind it goes unreported.
+        PRECHECK_FIRST="$(tail -n +"$PRECHECK_LOG_FROM" "$LOG")"
+        if grep -q "^HELD BLIND —" <<<"$PRECHECK_FIRST" \
+            && grep -qE "SEMANTIC TIERS SKIPPED|embedding server unreachable" <<<"$PRECHECK_FIRST"; then
+            log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+            sleep "${PRECHECK_RETRY_WAIT:-150}"
+            run "$PKG" precheck "${PRECHECK_ARGS[@]}"
+        fi
     fi
     run "$PKG" summarize --limit "$SUMMARIZE_LIMIT" --model "$EXTRACT_MODEL"
 else
@@ -371,6 +394,9 @@ case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;
     *) STALE="${STALE:+$STALE; }extract charged $EXTRACT_CHARGED episode(s) as their own failure (\`mecha-graph extract --charged\` lists them with why; \`extract --episode <id>\` re-runs one)" ;;
 esac
+if [ "${PRECHECK_SKIPPED:-0}" = "1" ]; then
+    STALE="${STALE:+$STALE; }precheck skipped: embed failed (the FAILED line in the log says why; the queue waits for the next run)"
+fi
 if [ -n "${FAILED_STEPS[*]-}" ]; then
     STALE="${STALE:+$STALE; }failed: $(IFS=,; echo "${FAILED_STEPS[*]}" | sed 's/,/, /g')"
 fi

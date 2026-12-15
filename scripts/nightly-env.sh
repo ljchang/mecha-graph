@@ -73,3 +73,12 @@ nightly_env_toggle() {
     esac
     printf '%s' "${from_file:-${process:-1}}"
 }
+
+# embed_failure_waits TEXT: succeeds when a failed `mecha-graph embed`, whose
+# output is TEXT, failed for a cause a pause can cure (the on-demand server
+# not up yet). A bad embedding URL and stored vectors of another model are
+# settings: waiting changes neither. Pinned to main.rs's `cannot be used`
+# and `refusing to mix them`.
+embed_failure_waits() {
+    ! grep -qE "the embedding URL .* cannot be used|refusing to mix them" <<<"$1"
+}
