@@ -19,6 +19,19 @@ pub(crate) fn own_source(source: &str) -> bool {
     })
 }
 
+/// `meta.via` on an episode an agent wrote through `kg_upsert`. The door
+/// stamps it over anything the caller sent: the caller also chooses `source`,
+/// so a source name alone cannot say who wrote the episode.
+pub const VIA_KEY: &str = "via";
+pub const VIA_AGENT_DOOR: &str = "kg_upsert";
+
+/// SQL over an `episode` aliased `e`: an agent wrote it through `kg_upsert`.
+pub(crate) fn agent_door_sql() -> String {
+    format!(
+        "(CASE WHEN json_valid(e.meta) THEN json_extract(e.meta,'$.{VIA_KEY}') END) IS '{VIA_AGENT_DOOR}'"
+    )
+}
+
 /// SQL counterpart for queries with episode aliased as e.
 pub(crate) fn own_source_sql() -> String {
     OWN_PREFIXES

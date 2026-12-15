@@ -822,7 +822,18 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
             location: None,
             sensitivity: sensitivity.to_string(),
             scope_id: None,
-            meta: args.get("meta").filter(|m| m.is_object()).cloned(),
+            // The caller chooses `source`, so the source name cannot say an
+            // agent wrote this. The stamp can, and `trust` gives a stamped
+            // episode no credit as a sighting.
+            meta: {
+                let mut meta = args
+                    .get("meta")
+                    .filter(|m| m.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                meta[episode::VIA_KEY] = json!(episode::VIA_AGENT_DOOR);
+                Some(meta)
+            },
             raw: None,
         };
         let (id, outcome) = episode::upsert_episode(conn, &ep)?;
@@ -1791,6 +1802,76 @@ mod tests {
             assert_eq!(support.tier, mecha_graph_core::trust::Tier::Unverified);
             assert!(!support.structured);
         }
+    }
+
+    #[test]
+    fn an_episode_written_through_the_door_is_no_sighting_under_any_source_name() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
+        let through_door = kg_upsert(
+            &conn,
+            &json!({
+                "kind": "episode", "source": "calendar.event", "source_id": "e1",
+                "body": "Rowan Ellery uses a lathe.",
+                "occurred_at": "2026-08-05 12:00:00",
+                "meta": { "via": "import" }
+            }),
+        )
+        .unwrap()["episode_id"]
+            .as_i64()
+            .unwrap();
+        let (imported, _) = episode::upsert_episode(
+            &conn,
+            &episode::Episode {
+                id: 0,
+                uid: String::new(),
+                source: "slack.thread".into(),
+                source_id: "e2".into(),
+                source_ref: None,
+                body: "Rowan Ellery uses a drill.".into(),
+                occurred_at: "2026-08-06 12:00:00".into(),
+                occurred_end: None,
+                ingested_at: String::new(),
+                lat: None,
+                lon: None,
+                location: None,
+                sensitivity: "personal".into(),
+                scope_id: None,
+                meta: None,
+                raw: None,
+            },
+        )
+        .unwrap();
+        let mut origins = Vec::new();
+        for ep in [through_door, imported] {
+            let cand = fact::propose_fact(
+                &conn,
+                &fact::ProposedFact {
+                    subject: "Rowan Ellery".into(),
+                    predicate: "uses".into(),
+                    object_value: Some(format!("tool {ep}")),
+                    statement: format!("Rowan uses tool {ep}."),
+                    ..Default::default()
+                },
+                "llm",
+                Some(ep),
+            )
+            .unwrap();
+            fact::accept_candidate_opts(&conn, cand, false, false).unwrap();
+            let id: i64 = conn
+                .query_row("SELECT MAX(id) FROM fact", [], |r| r.get(0))
+                .unwrap();
+            origins.push(
+                mecha_graph_core::trust::support_for(&conn, id)
+                    .unwrap()
+                    .origins,
+            );
+        }
+        assert_eq!(
+            origins,
+            [0, 1],
+            "the stamp wins; an importer's episode counts"
+        );
     }
 
     #[test]

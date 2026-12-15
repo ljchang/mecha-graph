@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kg_upsert` marks a fact whose `source` names a structured importer
   (`attendee`, `cv`, `manual`) as an agent's (`agent:<name>`), so a caller's
   label cannot stand in for a structured source.
+- `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
+  over anything the caller sent. The evidence tiers give a stamped episode
+  no credit as a sighting, whatever `source` the caller named. Episodes
+  written before this change carry no stamp.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its

@@ -39,7 +39,7 @@ const DAILY_FAMILIES: &[&str] = &["bee", "reflect"];
 const STRUCTURED_EXTRACTORS: &[&str] = &["attendee", "cv", "manual"];
 
 /// Return the recognized label for both the direct route and the tier report.
-/// Whether `name` is one a structured importer writes as a fact's extractor.
+/// Whether a structured importer writes `name` as a fact's extractor.
 /// A door that takes its proposer from a caller must not let one through:
 /// the name alone confirms a fact.
 pub fn is_structured_extractor(name: &str) -> bool {
@@ -176,10 +176,12 @@ pub(crate) fn sightings(
          )
          SELECT c.fact_id, c.kind, c.method, e.source, e.source_id, e.occurred_at
          FROM citations c LEFT JOIN episode e ON e.id=c.episode_id
-         WHERE c.kind='verified' OR (e.id IS NOT NULL AND NOT ({own}))",
+         WHERE c.kind='verified'
+            OR (e.id IS NOT NULL AND NOT ({own}) AND NOT ({door}))",
         founding = fact::not_aggregate_expr("extractor"),
         observed = fact::not_aggregate_expr("o.method"),
         own = episode::own_source_sql(),
+        door = episode::agent_door_sql(),
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(fact_id))?;
     let mut by_fact = HashMap::<i64, Vec<Sighting>>::new();
