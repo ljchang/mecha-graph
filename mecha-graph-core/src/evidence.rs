@@ -281,17 +281,32 @@ fn calibration(conn: &Connection) -> Result<Calibration> {
 /// belief, so match the founding extractor and episode as well as the uid.
 /// Aggregate observations separately to keep multiple candidates from
 /// multiplying sightings. UNION also covers older facts with only a citation.
-const LIVE: &str = "
+///
+/// Support is counted the way `fact::recompute_confidence` counts it: an
+/// episode the agent or a probe wrote is the graph's own words coming back,
+/// and an aggregate method is one derivation, so neither is a sighting.
+fn live_sql() -> String {
+    format!(
+        "
 WITH sightings AS (
-    SELECT id AS fact_id, episode_id FROM fact_current WHERE episode_id IS NOT NULL
+    SELECT id AS fact_id, episode_id FROM fact_current
+    WHERE episode_id IS NOT NULL AND {founding}
     UNION
     SELECT o.fact_id, o.episode_id FROM fact_observation o JOIN fact_current f ON f.id=o.fact_id
-    WHERE o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL
+    WHERE o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL AND {observed}
 ), support AS (
     SELECT s.fact_id, COUNT(*) AS episodes, COUNT(DISTINCT e.source) AS kinds,
            COUNT(DISTINCT date(e.occurred_at)) AS days
-    FROM sightings s JOIN episode e ON e.id=s.episode_id GROUP BY s.fact_id
-)
+    FROM sightings s JOIN episode e ON e.id=s.episode_id
+    WHERE e.source NOT LIKE 'probe%' AND e.source NOT LIKE 'agent:%'
+    GROUP BY s.fact_id
+){LIVE_ROWS}",
+        founding = crate::fact::not_aggregate_expr("COALESCE(extractor,'')"),
+        observed = crate::fact::not_aggregate_expr("o.method"),
+    )
+}
+
+const LIVE_ROWS: &str = "
 SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
        COALESCE(s.episodes,0), COALESCE(s.kinds,0), COALESCE(s.days,0),
        julianday(?1) - julianday(f.ingested_at), t.ref_id IS NOT NULL,
@@ -331,7 +346,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             ..Default::default()
         })
         .collect();
-    let mut stmt = conn.prepare(LIVE)?;
+    let mut stmt = conn.prepare(&live_sql())?;
     let mut rows = stmt.query([now])?;
     while let Some(row) = rows.next()? {
         let predicate: String = row.get(0)?;
@@ -378,7 +393,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             "Human acceptance includes confirmed shadows. Confirmation replaces the original status.",
             "Historical verdicts follow review --proposers, including legacy accepts without a reviewer.",
             "Days use UTC episode dates. Other covers missing episodes and same-kind sightings without two dates.",
-            "Pending contradictions take precedence over similarity. Only facts have retrieval history.",
+            "Pending contradictions take precedence over similarity. Retrieval is read for facts only; a pending candidate has none.",
         ],
     })
 }
@@ -550,6 +565,24 @@ mod tests {
         assert_eq!(llm.kinds.one, 3);
         assert_eq!(llm.days.one, 3);
         assert_eq!(llm.top_predicates[0].1.independent_kinds, 2);
+    }
+
+    #[test]
+    fn the_graphs_own_words_and_derivations_are_not_sightings() {
+        let conn = fixture();
+        let heard = episode(&conn, "bee.conversation", "2026-01-01");
+        let echoed = episode(&conn, "agent:fixture", "2026-01-05");
+        let probed = episode(&conn, "probe.web", "2026-01-06");
+        let derived = episode(&conn, "slack.thread", "2026-01-07");
+        let uid = sighting(&conn, "llm", "echo", Some(heard));
+        let id = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap().id;
+        for (ep, method) in [(echoed, "llm"), (probed, "llm"), (derived, "npmi")] {
+            fact::record_observation(&conn, id, Some(ep), "corroborated", method, None).unwrap();
+        }
+        let r = report(&conn).unwrap();
+        assert_eq!(r.llm.total.single_sighting, 1);
+        assert_eq!(r.llm.total.independent_kinds, 0);
+        assert_eq!(r.llm.kinds.one, 1);
     }
 
     #[test]

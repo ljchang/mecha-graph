@@ -72,6 +72,16 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     if let Some(key) = resolve_key(path) {
         conn.pragma_update(None, "key", &key)?;
     }
+    // The first read is where a wrong or missing key shows; say so, as
+    // `open` does, where SQLite says only "file is not a database".
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|e| {
+            Error::Other(format!(
+                "cannot read {} ({e}) — if the DB is encrypted, the key is wrong or missing \
+                 (MECHA_GRAPH_DB_KEY / the keyfile beside it)",
+                path.display()
+            ))
+        })?;
     Ok(conn)
 }
 

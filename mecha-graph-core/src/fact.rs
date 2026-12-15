@@ -803,12 +803,19 @@ pub fn is_aggregate_method(method: &str) -> bool {
 /// SQL fragment excluding aggregate-method rows from a support count.
 /// Kept as one string so every consumer of the trail shares the rule.
 fn not_aggregate(alias: &str) -> String {
+    not_aggregate_expr(&format!("{alias}.method"))
+}
+
+/// The same rule over any SQL expression that yields a method or an
+/// extractor name (a fact's founding citation carries no observation row
+/// to alias).
+pub(crate) fn not_aggregate_expr(expr: &str) -> String {
     let mut cs: Vec<String> = AGGREGATE_METHODS
         .iter()
-        .map(|m| format!("{alias}.method != '{m}'"))
+        .map(|m| format!("{expr} != '{m}'"))
         .collect();
     for p in AGGREGATE_METHOD_PREFIXES {
-        cs.push(format!("{alias}.method NOT LIKE '{p}%'"));
+        cs.push(format!("{expr} NOT LIKE '{p}%'"));
     }
     cs.join(" AND ")
 }
