@@ -224,12 +224,9 @@ isolated.
   rate-matched to it on the owner's graph (2026-12-11): each line passes the
   same share of statements (by nearest neighbour, over 4,000 candidate
   statements) that harrier's does.
-  Each column holds at its model's native width (1024, 768, 2560) and at
-  the passage cap it was measured at, which is the default `embed_max_chars`
-  for that model (8,000 characters for `embeddinggemma-2`, 24,000 for the
-  others). A known model at any other `embed_dims` (a truncated width is
-  another scale) counts as unmeasured, as below, unless you set the keys
-  yourself; at any other cap it keeps its lines (they compare statements,
+  Each column holds at its model's native width (1024, 768, 2560). A
+  known model at any other `embed_dims` (a truncated width is another
+  scale) counts as unmeasured, as below, unless you set the keys yourself; at any other cap it keeps its lines (they compare statements,
   which no cap reaches). `embed_dims` defaults to 768, so a config naming
   harrier needs `embed_dims = 1024` beside it to keep its thresholds, and
   one naming `wemm-embedding-omni-5b` needs `embed_dims = 2560`

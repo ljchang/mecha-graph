@@ -142,6 +142,7 @@ impl LlmConfig {
             && self.embed_restatement_threshold.is_none()
             && self.embed_global_group_threshold.is_none()
             && self.embed_knn_threshold.is_none()
+            && self.holds_dir.is_none()
     }
 }
 
@@ -514,6 +515,22 @@ pub fn sync_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `[llm]` table holding only `holds_dir` is not empty: a save
+    /// (`source add`, `source list`) rewrites the whole file, and a table
+    /// judged empty is dropped, which would turn the extraction-holds
+    /// opt-in off with nothing to say so (review of #35).
+    #[test]
+    fn an_llm_table_holding_only_holds_dir_survives_a_save() {
+        let c: Config = toml::from_str("[llm]\nholds_dir = \"/srv/holds\"\n").unwrap();
+        let saved = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            back.llm.holds_dir.as_deref(),
+            Some(std::path::Path::new("/srv/holds")),
+            "{saved}"
+        );
+    }
 
     /// `[board] close_through` is read when present, and an unset board
     /// writes no table — `source add` must not start writing an inert

@@ -409,13 +409,13 @@ pub fn resolve_thresholds(
             *out.slot(t) = Some(v);
         }
     }
-    // The lines precheck reads are an ORDER, not five numbers: the dup arm
+    // The lines precheck reads are an ORDER, not four numbers: the dup arm
     // is tested first, so a flag line at or above the dup line is never
     // reached, and a restatement band [restatement, dup) at or above it is
     // empty. Either way a lane reports zeros forever while looking
     // configured — so an inverted line is refused back to unset, which
     // turns the lane off loudly (and auto-accept with it) instead.
-    // Harrier's constants were ordered by their literals; five hand-set
+    // Harrier's constants were ordered by their literals; four hand-set
     // keys on a new scale are not (found on review).
     if let Some(dup) = out.dup {
         for t in [Threshold::Flag, Threshold::Restatement] {
