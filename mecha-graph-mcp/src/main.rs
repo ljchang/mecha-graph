@@ -1037,12 +1037,12 @@ fn subject_now(conn: &Connection, payload: &Value) -> Value {
             {
                 return json!(d.name);
             }
-            // Ambiguity is a feature (§8.1) and staging treats it as
-            // silence: bee.rs drops the ambiguous arm, so every claim
-            // naming a person the graph holds twice loses its subject —
-            // when the owner's own name resolves to two nodes that are
-            // one person, nearly every suggested candidate arrives
-            // subjectless. Report the dominant candidate so downstream
+            // Ambiguity is a feature (§8.1). The `bee:suggested` rows
+            // still in the queue were staged before the aliases that
+            // resolve them: a claim naming a person the graph held twice
+            // lost its subject, and when the owner's own name resolved to
+            // two nodes that are one person, nearly every suggested
+            // candidate arrived subjectless. Report the dominant candidate so downstream
             // work is not blocked, and say that it was a guess. See
             // `subject_ambiguous`.
             ambiguous

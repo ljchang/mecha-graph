@@ -31,8 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds no live fact yet. (Live facts with no vector among them are the
   blind case above: the queue is held.)
 - Both nightlies raise an ALERT when `precheck` reports that its queue
-  reached the scan cap, and when some live facts had no vector to compare
-  candidates with. Both lines were printed and read by nothing.
+  reached the scan cap, and `nightly.sh` when some live facts had no
+  vector to compare candidates with (just after its own `embed`, so the
+  embed did not finish). Both lines were printed and read by nothing.
 
 ## [0.1.6] - 2026-12-11
 

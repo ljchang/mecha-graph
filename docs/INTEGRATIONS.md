@@ -70,7 +70,11 @@ need zero config.
   read. The device's own suggested facts are not, and nothing is written
   back to the device: no confirm, no delete. (A two-way facts sync existed
   until 2026-12-14; candidates it staged, proposer `bee:suggested`, remain
-  in the review queue as ordinary candidates.)
+  in the review queue as ordinary candidates. Its pull had been off since
+  2026-08-28: six live facts ever out of about 1,700 processed, a 38% human
+  accept rate, and a misattribution bias toward the owner. Everything it
+  staged is archived at
+  `~/.mecha-graph/archive/bee-facts-2026-08-28.jsonl.gz`.)
 
 ### Calendar — the identity bridge (§5.1); highest-value config left to do
 - **Auth**: a *secret iCal address* — a capability URL; anyone holding it can

@@ -176,10 +176,15 @@ to ask for a blind run that writes.
 the pass is not blind: a candidate whose near-twin is one of those facts is
 neither flagged nor held, and can be accepted or minted beside it. Holding
 on any gap would hold every second pass of an ordinary night, because a
-fact minted by one pass has no vector until the next `embed`. The run
-reports the count (`unvectored_live_facts`, printed as `<n> live fact(s)
-have no vector yet`), and both nightlies raise an ALERT on that line and on
-the scan-cap line (`queue at or past the 10000-item scan cap`).
+fact minted by one pass has no vector until the next `embed`. That is the
+ordinary state of the 08:00 pass in `nightly-mecha.sh`, which runs no
+`embed`: everything the 03:30 pass minted or accepted is invisible to its
+duplicate and similar lanes. The run reports the count
+(`unvectored_live_facts`, printed as `<n> live fact(s) have no vector yet`).
+`nightly.sh` raises an ALERT on that line, because its `embed` ran minutes
+before and a non-zero count there means the embed did not finish;
+`nightly-mecha.sh` does not, because there the count is routine. Both raise
+an ALERT on the scan-cap line (`queue at or past the 10000-item scan cap`).
 
 ## Retrieval — filter first, rank second
 
