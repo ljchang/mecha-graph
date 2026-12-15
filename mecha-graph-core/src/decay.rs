@@ -47,7 +47,7 @@ use crate::linkers::NPMI_THRESHOLD;
 /// row, accumulating flap history forever. Same two-band shape as
 /// precheck's dup/flag thresholds.
 pub const DECAY_FLOOR_RATIO: f64 = 0.8;
-/// Per-run close cap (cf. `AA_MAX_CANDIDATES`, `RULE_CAP`). A backlog
+/// Per-run close cap. A backlog
 /// drains over successive nightlies, visibly.
 pub const DECAY_CAP: usize = 40;
 /// An input set losing this fraction of its episodes is a pipeline
