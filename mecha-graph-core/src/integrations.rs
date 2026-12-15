@@ -97,10 +97,8 @@ pub struct LlmConfig {
     pub embed_dims: Option<usize>,
     /// Per-input character cap. Unset, the model's own: the cap its lines
     /// were measured at (`KnownModel::max_chars`, 8,000 for
-    /// `embeddinggemma-2`, else 24,000). **Any other value switches a known
-    /// model's kNN line off** (another cap is other episode vectors; the
-    /// statement lines compare sentences no cap reaches), and a store
-    /// written at one cap is refused at another until re-embedded.
+    /// `embeddinggemma-2`, else 24,000). A store written at one cap is
+    /// refused at another until re-embedded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_max_chars: Option<usize>,
 
@@ -121,7 +119,9 @@ pub struct LlmConfig {
     /// Cross-class grouping floor (harrier: 0.90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_global_group_threshold: Option<f64>,
-    /// kNN linker floor on mean-centered cosine (harrier: 0.15).
+    /// Removed 2026-12-14 with the kNN linker it set the floor for; ignored.
+    /// Still parsed, so a config that sets it loads and keeps the line when
+    /// it is saved again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_knn_threshold: Option<f64>,
 }

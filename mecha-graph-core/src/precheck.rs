@@ -749,7 +749,6 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
-                    e.max_chars,
                     Threshold::Dup,
                     "semantic dedup (and the rejection memory's paraphrase match)",
                 ));
@@ -758,7 +757,6 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
-                    e.max_chars,
                     Threshold::Flag,
                     "the similar-statement flag",
                 ));
@@ -772,7 +770,6 @@ pub fn precheck_pending_with(
                 report.semantic_off.push(unset_message(
                     model,
                     e.dims,
-                    e.max_chars,
                     missing,
                     "the restatement fold lane",
                 ));

@@ -41,7 +41,6 @@ pub mod probe;
 pub mod redact;
 pub mod rollup;
 pub mod router;
-pub mod rules;
 pub mod search;
 pub mod shadow;
 pub mod similar;

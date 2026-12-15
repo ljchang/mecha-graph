@@ -45,9 +45,9 @@ pub const WEMM_OMNI_5B: &str = "wemm-embedding-omni-5b";
 /// Every cosine threshold calibrated on an embedding model's scale.
 ///
 /// `None` means "not measured for this model": the stage that reads it is
-/// skipped, never run on a borrowed number. Co-occurrence statistics (NPMI,
-/// Adamic–Adar, resource allocation) are not here — they are counts, not
-/// cosines, and do not move when the embedder does.
+/// skipped, never run on a borrowed number. Co-occurrence statistics (NPMI)
+/// are not here — they are counts, not cosines, and do not move when the
+/// embedder does.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
 pub struct CosineThresholds {
     /// Same-subject cosine at or above which a candidate is a duplicate
@@ -63,10 +63,6 @@ pub struct CosineThresholds {
     pub restatement: Option<f64>,
     /// The cross-class grouping floor (`review --groups --across-classes`).
     pub global_group: Option<f64>,
-    /// The kNN linker's floor on MEAN-CENTERED cosine between node centroids
-    /// of episode vectors. Centering removes the corpus-wide component, but
-    /// what is left is still that model's geometry, so it is model-bound.
-    pub knn: Option<f64>,
 }
 
 /// One threshold, by name — for config keys, env vars and messages.
@@ -76,16 +72,14 @@ pub enum Threshold {
     Flag,
     Restatement,
     GlobalGroup,
-    Knn,
 }
 
 impl Threshold {
-    pub const ALL: [Threshold; 5] = [
+    pub const ALL: [Threshold; 4] = [
         Threshold::Dup,
         Threshold::Flag,
         Threshold::Restatement,
         Threshold::GlobalGroup,
-        Threshold::Knn,
     ];
 
     /// The `[llm]` key in `~/.mecha-graph/config.toml` that overrides it.
@@ -95,7 +89,6 @@ impl Threshold {
             Threshold::Flag => "embed_flag_threshold",
             Threshold::Restatement => "embed_restatement_threshold",
             Threshold::GlobalGroup => "embed_global_group_threshold",
-            Threshold::Knn => "embed_knn_threshold",
         }
     }
 
@@ -106,7 +99,6 @@ impl Threshold {
             Threshold::Flag => "MECHA_GRAPH_EMBED_FLAG_THRESHOLD",
             Threshold::Restatement => "MECHA_GRAPH_EMBED_RESTATEMENT_THRESHOLD",
             Threshold::GlobalGroup => "MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD",
-            Threshold::Knn => "MECHA_GRAPH_EMBED_KNN_THRESHOLD",
         }
     }
 
@@ -117,7 +109,6 @@ impl Threshold {
             Threshold::Flag => "similar/grouping threshold",
             Threshold::Restatement => "restatement (fold) threshold",
             Threshold::GlobalGroup => "cross-class grouping threshold",
-            Threshold::Knn => "kNN link threshold",
         }
     }
 
@@ -127,7 +118,6 @@ impl Threshold {
             Threshold::Flag => cfg.embed_flag_threshold,
             Threshold::Restatement => cfg.embed_restatement_threshold,
             Threshold::GlobalGroup => cfg.embed_global_group_threshold,
-            Threshold::Knn => cfg.embed_knn_threshold,
         }
     }
 }
@@ -139,7 +129,6 @@ impl CosineThresholds {
             Threshold::Flag => self.flag,
             Threshold::Restatement => self.restatement,
             Threshold::GlobalGroup => self.global_group,
-            Threshold::Knn => self.knn,
         }
     }
 
@@ -149,7 +138,6 @@ impl CosineThresholds {
             Threshold::Flag => &mut self.flag,
             Threshold::Restatement => &mut self.restatement,
             Threshold::GlobalGroup => &mut self.global_group,
-            Threshold::Knn => &mut self.knn,
         }
     }
 
@@ -178,9 +166,7 @@ pub struct KnownModel {
     pub native_dims: usize,
     /// The passage cap (characters) the lines were measured at, and the
     /// cap used when `embed_max_chars` is not set. A longer cap is another
-    /// input, so another vector for every long episode; and the kNN linker
-    /// centres over all centroids, so it moves every centred cosine, not
-    /// only the long nodes' (review of #32).
+    /// input, so another vector for every long episode.
     pub max_chars: usize,
 }
 
@@ -193,22 +179,12 @@ pub const UNMEASURED_SWEEP_FROM_PCT: u32 = 50;
 /// (model, width) like the statement lines it calibrates: a known model at
 /// a width its lines were not measured at is swept as unmeasured, so the
 /// instrument that re-opens its stages can see a compressed scale. The
-/// passage cap is not in the key: it moves only the kNN line, which the
-/// sweep does not calibrate.
+/// passage cap is not in the key: the statement lines compare sentences no
+/// cap reaches.
 pub fn calibration_sweep_from_pct(name: &str, dims: usize) -> u32 {
     known_model(name)
         .filter(|m| m.native_dims == dims)
         .map_or(UNMEASURED_SWEEP_FROM_PCT, |m| m.sweep_from_pct)
-}
-
-/// The table entry for `name` if all its lines hold here: at the width and
-/// the passage cap they were measured at. Another width is another scale
-/// for every line. Another cap reaches only the kNN line: it is other text
-/// for every long episode, and through the centring every centred cosine;
-/// the statement lines compare sentences no cap touches, so
-/// [`resolve_thresholds`] keeps them (review of #32).
-pub fn measured(name: &str, dims: usize, max_chars: usize) -> Option<&'static KnownModel> {
-    known_model(name).filter(|m| m.native_dims == dims && m.max_chars == max_chars)
 }
 
 /// The passage cap in force: the environment, else `[llm] embed_max_chars`,
@@ -249,15 +225,12 @@ pub const DEFAULT_MAX_CHARS: usize = 24_000;
 
 /// Harrier's thresholds: today's numbers, exactly, so a harrier store
 /// behaves as it did before the table existed. The calibration that chose
-/// each lives beside its constant (`precheck.rs`, `similar.rs`,
-/// `linkers.rs`); the kNN floor predates harrier (set on the nomic store on
-/// 2026-08-03) and was carried across the migration unchanged.
+/// each lives beside its constant (`precheck.rs`, `similar.rs`).
 pub const HARRIER_THRESHOLDS: CosineThresholds = CosineThresholds {
     dup: Some(crate::precheck::SEMANTIC_DUP_THRESHOLD),
     flag: Some(crate::precheck::SEMANTIC_FLAG_THRESHOLD),
     restatement: Some(crate::precheck::RESTATEMENT_THRESHOLD),
     global_group: Some(crate::similar::GLOBAL_GROUP_THRESHOLD),
-    knn: Some(crate::linkers::KNN_SIM_THRESHOLD),
 };
 
 /// Unmeasured: every stage that reads a cosine threshold is skipped until
@@ -267,17 +240,14 @@ const UNMEASURED: CosineThresholds = CosineThresholds {
     flag: None,
     restatement: None,
     global_group: None,
-    knn: None,
 };
 
 /// EmbeddingGemma 2's and WeMM-Omni-5B's, rate-matched to harrier's on the
 /// owner's graph (2026-12-11): each line passes the share harrier's passes.
 /// The statement lines by the share of 4,000 candidate statements whose
 /// nearest other clears the line (Document wording, as precheck embeds
-/// them); kNN by the share of same-type centroid pairs, over 362 nodes built
-/// from 22,649 episodes. Harrier passes 1.4%, 8.8% and 27.7% of statements
-/// at dup, restatement and flag, and 25.8% of kNN pairs. Each model's
-/// lines hold at its own `max_chars` (the cap the episodes were embedded at).
+/// them). Harrier passes 1.4%, 8.8% and 27.7% of statements at dup,
+/// restatement and flag.
 /// The two restatement lines are both 0.921 by measurement, not by copy:
 /// 0.9214 each, recomputed from the vectors.
 ///
@@ -292,14 +262,12 @@ const EMBEDDINGGEMMA_2_THRESHOLDS: CosineThresholds = CosineThresholds {
     flag: Some(0.875),
     restatement: Some(0.921),
     global_group: Some(0.921),
-    knn: Some(0.146),
 };
 const WEMM_OMNI_5B_THRESHOLDS: CosineThresholds = CosineThresholds {
     dup: Some(0.976),
     flag: Some(0.858),
     restatement: Some(0.921),
     global_group: Some(0.921),
-    knn: Some(0.123),
 };
 
 pub const KNOWN_MODELS: &[KnownModel] = &[
@@ -393,9 +361,8 @@ pub fn configured_model(cfg: &LlmConfig) -> String {
 /// The thresholds in force for `model` at `dims`: per threshold, the
 /// environment variable, else the config file's `[llm]` key, else the
 /// table — and an unknown model's table entry is all `None`, as is a known
-/// model's at any width or passage cap but the ones its lines were measured
-/// at ([`measured`]). `env` is a parameter so tests do not have to mutate
-/// the process environment.
+/// model's at any width but the one its lines were measured at. `env` is a
+/// parameter so tests do not have to mutate the process environment.
 ///
 /// A value that is not a number in `[-1, 1]` is refused with a warning and
 /// treated as absent, so it falls through to the next source rather than
@@ -406,16 +373,10 @@ pub fn resolve_thresholds(
     cfg: &LlmConfig,
     env: impl Fn(&str) -> Option<String>,
 ) -> CosineThresholds {
-    let cap = resolve_max_chars(model, cfg, &env);
     let mut out = known_model(model)
         .filter(|m| m.native_dims == dims)
         .map(|m| m.thresholds)
         .unwrap_or(UNMEASURED);
-    // The one line a passage cap moves: episodes are long, statements are
-    // not (see [`measured`]).
-    if measured(model, dims, cap).is_none() {
-        out.knn = None;
-    }
     for t in Threshold::ALL {
         let from_env = env(t.env_var()).and_then(|raw| match raw.trim().parse::<f64>() {
             Ok(v) if valid(v) => Some(v),
@@ -483,44 +444,17 @@ fn valid(v: f64) -> bool {
 /// model at a width its lines were not measured at, that the width is why
 /// (found on review: the docs give harrier a dup line, and a message that
 /// says it has none at 512 dims hides the cure).
-pub fn unset_message(
-    model: &str,
-    dims: usize,
-    max_chars: usize,
-    t: Threshold,
-    skipped: &str,
-) -> String {
+pub fn unset_message(model: &str, dims: usize, t: Threshold, skipped: &str) -> String {
     // Only when the native width has this line: telling someone to
     // re-embed at a width that is just as unmeasured is a full rebuild for
     // the same message back (found on review).
-    // Every mismatch at once: naming only the first costs a full rebuild
-    // to learn the second (review of #32).
     let width = match known_model(model).filter(|m| m.thresholds.get(t).is_some()) {
-        Some(m) => {
-            let mut off = Vec::new();
-            if m.native_dims != dims {
-                off.push(format!(
-                    "{dims} dims (measured at {}: set [llm] embed_dims = {})",
-                    m.native_dims, m.native_dims
-                ));
-            }
-            if m.max_chars != max_chars && t == Threshold::Knn {
-                off.push(format!(
-                    "a {max_chars}-character passage cap (measured at {}: unset [llm] \
-                     embed_max_chars and MECHA_GRAPH_EMBED_MAX_CHARS, or set them to {})",
-                    m.max_chars, m.max_chars
-                ));
-            }
-            if off.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " at {} — re-embed after the change, or measure here",
-                    off.join(" and ")
-                )
-            }
-        }
-        None => String::new(),
+        Some(m) if m.native_dims != dims => format!(
+            " at {dims} dims (measured at {}: set [llm] embed_dims = {}) — re-embed after the \
+             change, or measure here",
+            m.native_dims, m.native_dims
+        ),
+        _ => String::new(),
     };
     format!(
         "embedding model '{model}' has no calibrated {}{width} — {skipped} skipped rather than \
@@ -545,11 +479,11 @@ mod tests {
     /// table does not know has no width to be told.
     #[test]
     fn the_width_cure_is_named_only_where_it_cures() {
-        let h = unset_message(HARRIER, 768, 24_000, Threshold::Dup, "x");
+        let h = unset_message(HARRIER, 768, Threshold::Dup, "x");
         assert!(h.contains("embed_dims = 1024"), "{h}");
-        let w = unset_message(WEMM_OMNI_5B, 1024, 24_000, Threshold::Dup, "x");
+        let w = unset_message(WEMM_OMNI_5B, 1024, Threshold::Dup, "x");
         assert!(w.contains("embed_dims = 2560"), "{w}");
-        let u = unset_message("some-new-embedder", 1024, 24_000, Threshold::Dup, "x");
+        let u = unset_message("some-new-embedder", 1024, Threshold::Dup, "x");
         assert!(!u.contains("embed_dims ="), "{u}");
     }
 
@@ -581,7 +515,6 @@ mod tests {
         assert_eq!(t.flag, Some(0.83));
         assert_eq!(t.restatement, Some(0.90));
         assert_eq!(t.global_group, Some(0.90));
-        assert_eq!(t.knn, Some(0.15));
         assert!(t.unset().is_empty());
     }
 
@@ -667,36 +600,24 @@ mod tests {
         assert_eq!(resolve_max_chars(EMBEDDINGGEMMA_2, &zero, no_env), 8_000);
     }
 
-    /// A known model at a passage cap its lines were not measured at is
-    /// unmeasured, exactly as at another width, and the message names the
-    /// cap as the reason (review of #32). Its own cap, set explicitly, is
-    /// still measured.
+    /// The statement lines compare sentences no passage cap touches, so a
+    /// known model at another cap keeps them (review of #32); the cap
+    /// itself resolves env, then config, then the model's own.
     #[test]
-    fn another_passage_cap_is_another_scale() {
+    fn another_passage_cap_keeps_the_statement_lines() {
         let cfg = LlmConfig {
             embed_max_chars: Some(24_000),
             ..LlmConfig::default()
         };
-        // Only the kNN line reads episode vectors; the statement lines
-        // compare sentences no cap touches, and stay (review of #32).
         let t = resolve_thresholds(EMBEDDINGGEMMA_2, 768, &cfg, no_env);
-        assert_eq!(t.knn, None);
-        assert_eq!(t.dup, EMBEDDINGGEMMA_2_THRESHOLDS.dup);
-        assert_eq!(t.global_group, EMBEDDINGGEMMA_2_THRESHOLDS.global_group);
+        assert_eq!(t, EMBEDDINGGEMMA_2_THRESHOLDS);
         assert_eq!(calibration_sweep_from_pct(EMBEDDINGGEMMA_2, 768), 80);
-        let flag = unset_message(EMBEDDINGGEMMA_2, 768, 24_000, Threshold::Flag, "x");
-        assert!(!flag.contains("passage cap"), "{flag}");
         let env = |k: &str| (k == "MECHA_GRAPH_EMBED_MAX_CHARS").then(|| "8000".to_string());
         assert_eq!(
             resolve_max_chars(EMBEDDINGGEMMA_2, &cfg, env),
             8_000,
             "env wins"
         );
-        assert!(resolve_thresholds(EMBEDDINGGEMMA_2, 768, &cfg, env)
-            .knn
-            .is_some());
-        let m = unset_message(EMBEDDINGGEMMA_2, 768, 24_000, Threshold::Knn, "x");
-        assert!(m.contains("measured at 8000"), "{m}");
         assert_eq!(
             resolve_max_chars(EMBEDDINGGEMMA_2, &LlmConfig::default(), no_env),
             8_000
@@ -783,7 +704,6 @@ mod tests {
         assert_eq!(t.flag, Some(0.72), "the env var beats the file");
         assert_eq!(t.restatement, None, "unset stays unset");
         assert_eq!(t.global_group, None);
-        assert_eq!(t.knn, None);
 
         // An override on harrier moves only that one number.
         let h = resolve_thresholds(HARRIER, native(HARRIER), &cfg, no_env);
@@ -797,14 +717,18 @@ mod tests {
     fn an_impossible_value_is_ignored() {
         let cfg = LlmConfig {
             embed_dup_threshold: Some(1.5),
-            embed_knn_threshold: Some(0.2),
+            embed_global_group_threshold: Some(0.2),
             ..LlmConfig::default()
         };
         let t = resolve_thresholds(HARRIER, native(HARRIER), &cfg, |k| {
-            (k == "MECHA_GRAPH_EMBED_KNN_THRESHOLD").then(|| "high".to_string())
+            (k == "MECHA_GRAPH_EMBED_GLOBAL_GROUP_THRESHOLD").then(|| "high".to_string())
         });
         assert_eq!(t.dup, Some(0.97), "1.5 refused, table value kept");
-        assert_eq!(t.knn, Some(0.2), "unparsable env refused, config used");
+        assert_eq!(
+            t.global_group,
+            Some(0.2),
+            "unparsable env refused, config used"
+        );
     }
 
     #[test]
@@ -812,7 +736,6 @@ mod tests {
         let m = unset_message(
             EMBEDDINGGEMMA_2,
             768,
-            8_000,
             Threshold::Restatement,
             "the fold lane",
         );
@@ -825,7 +748,7 @@ mod tests {
             "at its native width the width is not the cause"
         );
         // A known model at another width is told the width is why.
-        let m = unset_message(HARRIER, 512, 24_000, Threshold::Dup, "semantic dedup");
+        let m = unset_message(HARRIER, 512, Threshold::Dup, "semantic dedup");
         assert!(
             m.contains("at 512 dims") && m.contains("embed_dims = 1024"),
             "{m}"
@@ -845,6 +768,28 @@ mod tests {
             let want = format!("0.{}", i + 1).parse::<f64>().unwrap();
             assert_eq!(t.config_value(&cfg.llm), Some(want), "{}", t.config_key());
         }
+    }
+
+    /// `embed_knn_threshold` fed the kNN linker, removed on 2026-12-14. A
+    /// config that still sets it loads, moves no threshold, and keeps the
+    /// line when the file is saved again (`source add` rewrites it whole).
+    #[test]
+    fn a_config_setting_the_removed_knn_threshold_still_loads_inert() {
+        let text = "[llm]\nembed_model = \"harrier-oss-v1-0.6b\"\nembed_knn_threshold = 0.15\n";
+        let cfg: crate::integrations::Config = toml::from_str(text).unwrap();
+        let plain = LlmConfig {
+            embed_model: cfg.llm.embed_model.clone(),
+            ..LlmConfig::default()
+        };
+        for model in [HARRIER, "embed"] {
+            assert_eq!(
+                resolve_thresholds(model, native(model), &cfg.llm, no_env),
+                resolve_thresholds(model, native(model), &plain, no_env),
+                "{model}: the key moves nothing"
+            );
+        }
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(saved.contains("embed_knn_threshold = 0.15"), "{saved}");
     }
     /// The sweep must start at or below every line it calibrates, or
     /// `calibrate-groups` shows an empty curve that reads as "no

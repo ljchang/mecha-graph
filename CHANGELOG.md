@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed, prechecked, accepted and rejected like any other. A
   `BEE_PULL_LIMIT` left in `nightly.env` is ignored, with one line in the
   log.
+- **The candidate-staging linker tiers: embedding kNN, structural link
+  prediction (Adamic-Adar / resource allocation) and the Horn rules.**
+  They had been opt-in and off since they measured 4–14% human accept.
+  `link` runs the deterministic tiers (alias, temporal, NPMI) as before,
+  and `link --propose` is now an error (unknown argument). A `LINK_PROPOSE`
+  left in `nightly.env` is ignored, with one line in the log, and the
+  `KNN TIER OFF` ALERT is gone. `[llm] embed_knn_threshold` still loads,
+  is kept when the config is saved, and sets nothing; the
+  `MECHA_GRAPH_EMBED_KNN_THRESHOLD` variable is no longer read. Candidates
+  the tiers staged (`linker:knn`, `linker:aa+ra`, `linker:adamic_adar`,
+  `linker:resource_allocation`, `rule:<name>`) stay in the queue and are
+  listed, prechecked, accepted, rejected and counted like any other.
 
 ### Fixed
 - `precheck` no longer accepts or mints when its semantic tiers cannot look
