@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minted or accepted had no vector until the next night, and the morning
   pass compared candidates against a graph missing all of it: a near-twin
   of one was neither deduped nor flagged. The morning job now runs `embed`
-  first, and ALERTs if facts are still unvectored when precheck starts.
+  first, skips the precheck when that embed fails (retrying both once), and
+  ALERTs on a cut passage and when facts are still unvectored as precheck
+  starts.
 - `precheck` no longer accepts or mints when its semantic tiers cannot look
   (no embedding server, a stale index, live facts of which none has a
   vector, an uncalibrated threshold, a mid-run embed failure). It leaves

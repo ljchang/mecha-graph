@@ -214,24 +214,50 @@ run_precheck() {
     fi
 }
 # Vectors for what the night pass minted or accepted. nightly.sh embeds
-# BEFORE its own precheck, so every fact that pass writes has no
-# vector until the next night; without this step the morning precheck
-# compared candidates against a graph missing all of them, and a near-twin
-# of last night's fact was neither deduped nor flagged (review of #34).
-# A failed embed does not stop the precheck: the unvectored alert in
-# run_precheck says how many facts it could not see.
-log "embed (last night's facts, before the morning precheck)"
-"$PKG" embed >>"$LOG" 2>&1 || log "embed FAILED (exit $?) — precheck runs without the facts it could not embed"
-log "precheck (banking tonight's verdicts)"
-run_precheck
-# A blind run writes no fact, accepted or minted, so trying again is safe
-# (it may still mint a recurring subject's node, which the second pass then
-# resolves); the embedding server that failed to start under a full GPU is
-# restarted by systemd within seconds (2026-12-14). Once, after a pause.
-if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ]; then
-    log "precheck held its queue blind — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
-    sleep "${PRECHECK_RETRY_WAIT:-150}"
+# BEFORE its own precheck, so every fact that pass writes has no vector
+# until the next night; without this step the morning precheck compared
+# candidates against a graph missing all of them, and a near-twin of last
+# night's fact was neither deduped nor flagged (review of #34).
+#
+# The embed and the precheck are one step. A failed embed skips the
+# precheck: a partial gap does not make precheck blind (it holds only on an
+# empty index), so after a failed embed it would accept and mint against a
+# graph missing up to the whole of last night's output. A skipped pass
+# writes nothing and the queue waits for the next run; vet's verdicts stay
+# filed. The retry below re-runs the embed with the precheck, because the
+# usual cause of either failure is an embedding server that could not start
+# under a full GPU and is up again within seconds (2026-12-14).
+embed_then_precheck() {
+    local from rc=0 cut
+    EMBED_FAILED=0
+    PRECHECK_HELD_BLIND=0
+    log "embed (last night's facts, before the morning precheck)"
+    from=$(( $(wc -l <"$LOG") + 1 ))
+    "$PKG" embed >>"$LOG" 2>&1 || rc=$?
+    # A passage the server refused whole is stored as a shortened vector;
+    # embed re-reports every standing cut on each run. Pinned to main.rs's
+    # `EMBED CUT — <n> `, as in nightly.sh.
+    cut="$(tail -n +"$from" "$LOG" | sed -n 's/^EMBED CUT — \([0-9]*\) .*/\1/p' | tail -n 1)"
+    [ -n "$cut" ] && \
+        log "ALERT: $cut stored vector(s) are of shortened passages (the \`EMBED CUT —\` line above names the rows and the repair)"
+    if [ "$rc" -ne 0 ]; then
+        EMBED_FAILED=1
+        log "embed FAILED (exit $rc) — precheck skipped: it would decide against a graph missing last night's facts"
+        return
+    fi
+    log "precheck (banking tonight's verdicts)"
     run_precheck
+}
+embed_then_precheck
+# A blind run, and a skipped one, write no fact, so trying again is safe (a
+# blind run may still mint a recurring subject's node, which the second pass
+# then resolves). Once, after a pause.
+if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ] || [ "${EMBED_FAILED:-0}" = "1" ]; then
+    log "embed or precheck could not see the graph — one retry in ${PRECHECK_RETRY_WAIT:-150}s"
+    sleep "${PRECHECK_RETRY_WAIT:-150}"
+    embed_then_precheck
+    [ "${EMBED_FAILED:-0}" = "1" ] && \
+        log "ALERT: embed failed twice — no precheck this morning; the queue and vet's verdicts wait for the next run"
 fi
 
 # ── 3. gossip, rotating ──────────────────────────────────────────────────────

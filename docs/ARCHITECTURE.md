@@ -180,7 +180,11 @@ fact minted by one pass has no vector until the next `embed`. Each
 nightly therefore embeds immediately before its precheck: `nightly.sh` as
 part of its GPU-gated sweep, and `nightly-mecha.sh` before the 08:00 pass,
 which until 2026-12-15 ran no `embed` and so compared candidates against a
-graph missing everything the night pass had minted or accepted. The run
+graph missing everything the night pass had minted or accepted. There
+the two are one step: a failed `embed` skips the precheck (a partial gap
+does not hold the queue, so after a failed embed the pass would decide
+against up to a whole night's missing facts), and the blind retry re-runs
+both. The run
 reports the count (`unvectored_live_facts`, printed as `<n> live fact(s)
 have no vector yet`), and with an `embed` just before it a non-zero count
 means that embed did not finish: both nightlies raise an ALERT on it, and on
