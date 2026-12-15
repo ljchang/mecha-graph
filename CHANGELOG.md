@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mecha-graph evidence [--json]` reports live fact origins and corroboration,
+  shadow retrieval by age, pending review flags and past human verdicts.
+  It opens the database read-only and prints aggregate counts and rates.
+
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
   step in `nightly.sh`). The device's suggested facts are no longer pulled

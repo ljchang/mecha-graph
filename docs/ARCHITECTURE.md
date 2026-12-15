@@ -192,6 +192,16 @@ have no vector yet`), and with an `embed` just before it a non-zero count
 means that embed did not finish: both nightlies raise an ALERT on it, and on
 the scan-cap line (`queue at or past the 10000-item scan cap`).
 
+`mecha-graph evidence [--json]` opens the store with `db::open_read_only`.
+In one snapshot, `evidence::report` uses the same `fact_current` view and
+`retrieval_touch` keys as `stats::health`. It matches candidate decisions
+to the founding episode and extractor, marking ambiguous routes
+`undetermined`. It counts distinct episodes, sources and UTC dates from
+each fact's citation and asserted or corroborated `fact_observation` rows.
+The report also groups pending candidates by age and precheck flags and
+applies `ladder::HUMAN_VERDICT_SQL` to past decisions, as `review --proposers`
+does. Both formats show aggregates without fact text.
+
 ## Retrieval — filter first, rank second
 
 Embedding "when did I last meet June?" yields a vector about the

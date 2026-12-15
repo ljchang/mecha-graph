@@ -162,6 +162,158 @@ pub fn render_pack(pack: &ContextPack, style: &Style) -> String {
     out
 }
 
+pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &Style) -> String {
+    use std::fmt::Write;
+
+    let mut out = style.bold("Live fact routes\n");
+    let width = 22;
+    writeln!(
+        out,
+        "{:<width$} {:>9} {:>9} {:>9}",
+        "route", "total", "reviewed", "shadow"
+    )
+    .unwrap();
+    for (name, n) in &report.routes {
+        writeln!(
+            out,
+            "{name:<width$} {:>9} {:>9} {:>9}",
+            n.total, n.reviewed, n.shadow
+        )
+        .unwrap();
+    }
+    for (why, n) in &report.undetermined {
+        writeln!(
+            out,
+            "  {:>7} undetermined · {} reviewed, {} shadow · {why}",
+            n.total, n.reviewed, n.shadow
+        )
+        .unwrap();
+    }
+
+    for (name, c) in [("LLM", &report.llm), ("All", &report.all)] {
+        writeln!(
+            out,
+            "\n{}",
+            style.bold(&format!("{name} live facts · distinct sources"))
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{:<width$} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "measure", 0, 1, 2, 3, "4+"
+        )
+        .unwrap();
+        for (label, d) in [
+            ("episodes", &c.episodes),
+            ("source kinds", &c.kinds),
+            ("days", &c.days),
+        ] {
+            writeln!(
+                out,
+                "{label:<width$} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                d.zero, d.one, d.two, d.three, d.four_plus
+            )
+            .unwrap();
+        }
+        let width = c
+            .top_predicates
+            .iter()
+            .map(|(p, _)| p.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(width);
+        writeln!(
+            out,
+            "\n{:<width$} {:>8} {:>11} {:>9} {:>9} {:>8}",
+            "tier / top predicates", "total", "independent", "repeated", "single", "other"
+        )
+        .unwrap();
+        for (label, h) in [
+            ("total", &c.total),
+            ("reviewed", &c.reviewed),
+            ("shadow", &c.shadow),
+        ]
+        .into_iter()
+        .chain(c.top_predicates.iter().map(|(p, n)| (p.as_str(), n)))
+        {
+            writeln!(
+                out,
+                "{label:<width$} {:>8} {:>11} {:>9} {:>9} {:>8}",
+                h.total, h.independent_kinds, h.repeated, h.single_sighting, h.other
+            )
+            .unwrap();
+        }
+    }
+
+    out.push_str(&style.bold("\nShadow facts · ever retrieved\n"));
+    writeln!(out, "{:<width$} {:>9} {:>9}", "age", "yes", "no").unwrap();
+    for s in &report.shadow_age {
+        let age = s
+            .older_than_days
+            .map_or_else(|| "all".into(), |n| format!("> {n} days"));
+        writeln!(
+            out,
+            "{age:<width$} {:>9} {:>9}",
+            s.retrieved, s.never_retrieved
+        )
+        .unwrap();
+    }
+    out.push_str(&style.bold("\nPending candidates · precheck flags\n"));
+    writeln!(
+        out,
+        "{:<width$} {:>9} {:>13} {:>9}",
+        "age", "similar", "contradiction", "none"
+    )
+    .unwrap();
+    let mut lower = None;
+    for p in &report.pending {
+        let age = match (lower, p.through_days) {
+            (None, Some(n)) => format!("<= {n} days"),
+            (Some(m), Some(n)) => format!("> {m} to {n} days"),
+            (Some(m), None) => format!("> {m} days"),
+            _ => "all".into(),
+        };
+        writeln!(
+            out,
+            "{age:<width$} {:>9} {:>13} {:>9}",
+            p.similar_flagged, p.contradiction, p.none
+        )
+        .unwrap();
+        lower = p.through_days;
+    }
+    for (title, rows) in [
+        ("top predicates", &report.human.top_predicates),
+        ("source kind", &report.human.by_source_kind),
+    ] {
+        let width = rows
+            .iter()
+            .map(|v| v.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(width);
+        out.push_str(&style.bold("\nHuman verdicts\n"));
+        writeln!(
+            out,
+            "{title:<width$} {:>9} {:>9} {:>9}",
+            "accepted", "rejected", "accept %"
+        )
+        .unwrap();
+        for v in rows {
+            writeln!(
+                out,
+                "{:<width$} {:>9} {:>9} {:>8.1}%",
+                v.label, v.accepted, v.rejected, v.accept_pct
+            )
+            .unwrap();
+        }
+    }
+    out.push('\n');
+    for note in report.notes {
+        writeln!(out, "{note}").unwrap();
+    }
+    out
+}
+
 pub fn render_stats(h: &HealthStats, style: &Style) -> String {
     let mut out = String::new();
     out.push_str(&style.bold("episodes\n"));

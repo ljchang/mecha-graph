@@ -231,7 +231,7 @@ fn eventive_under_property(predicate: &str, statement: &str) -> bool {
 /// was here from day one. Everything else (episodic `attended`, catch-all
 /// `is`/`has`) still needs a human even in auto-accept mode: noise
 /// compounds, review time does not.
-const DURABLE_CLASSES: &[(&str, &str)] = &[
+pub(crate) const DURABLE_CLASSES: &[(&str, &str)] = &[
     ("llm", "works_at"),
     ("llm", "works_on"),
     ("llm", "collaborates_with"),
