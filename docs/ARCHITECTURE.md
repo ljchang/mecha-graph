@@ -63,6 +63,20 @@ Identity is layered, strongest first:
 Event/document nodes are retrieval *targets*, never query anchors: a
 meeting literally titled "Nadia" must not shadow the person.
 
+An **entity merge** moves the duplicate's links to the kept node, keeps
+its name as an alias and replaces the duplicate with a `node_redirect`
+row in the same savepoint. A later merge points all earlier ids directly
+at the survivor. A live id always wins, even if it was reused. Deleting
+the target removes its redirects. **A merge still has no undo.**
+
+The CLI's `entity` command and MCP's `kg_entity`, `kg_related`, `kg_timeline`,
+`kg_verify`, `kg_pending` and `kg_task_list` try saved ids before names.
+When they follow a redirect, JSON includes the current id and
+`redirected_from`. Name resolution itself is unchanged. `graph::get_node`
+checks only the exact id. Repairs (`merge`, `move-*`, `rename`, `retype`,
+`alias`, `unalias` and `kg_upsert` with `kind=alias`) reject a merged id
+and name its replacement so the caller can review the target before writing.
+
 ### 3. Mentions — the wiring (episode ↔ node, M:N)
 
 `mention` rows connect episodes to the nodes they involve. This table is

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Saved node ids now resolve after a merge in CLI `entity` and MCP entity
+  reads. JSON includes `redirected_from` when a lookup follows a merge.
+  Repairs reject the old id and report the kept id.
 - `mecha-graph org-identity --ror <PATH> [--json]` counts exact matches for
   organisations, text employers and institutional mail domains against a
   ROR v2 dump supplied by the operator from outside the repo. This read-only

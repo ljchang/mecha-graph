@@ -142,6 +142,8 @@ const COPY_TABLES: &[&str] = &[
     // which is the exact noise the table exists to stop.
     "cooccurrence_alarm",
     "node_alias",
+    // A fork or decrypt that drops redirects strands every merged id a caller kept.
+    "node_redirect",
     "node_identifier",
     "episode",
     "episode_raw",
@@ -303,13 +305,13 @@ fn copy_all_tables(conn: &Connection) -> Result<()> {
         // older one — and `SELECT *` at least failed loudly on arity before
         // the intersection made it quiet. Nothing else would catch it:
         // `src` is attached raw and never migrated, no `user_version` is
-        // compared, and `quick_counts` checks four row counts.
+        // compared, and `quick_counts` checks only row counts.
         if !src_only.is_empty() {
             // **Refuse, do not warn.** Replacing `SELECT *` with a column
             // intersection removed the only thing that noticed a source
             // column this build does not know: arity. A warning plus exit 0
             // means `decrypt` produces a verified-looking copy that is
-            // missing a column's data — `quick_counts` compares four row
+            // missing a column's data — `quick_counts` compares row
             // counts and would pass it. A check that cannot faithfully run
             // stops the run; the earlier draft diagnosed this precisely and
             // then chose a log line anyway.
@@ -371,7 +373,7 @@ fn shared_columns(conn: &Connection, table: &str) -> Result<(Vec<String>, Vec<St
     Ok((shared, src_only))
 }
 
-fn quick_counts(conn: &Connection, schema: &str) -> Result<(i64, i64, i64, i64)> {
+fn quick_counts(conn: &Connection, schema: &str) -> Result<[i64; 5]> {
     let c = |t: &str| -> Result<i64> {
         Ok(
             conn.query_row(&format!("SELECT COUNT(*) FROM {schema}.{t}"), [], |r| {
@@ -379,7 +381,26 @@ fn quick_counts(conn: &Connection, schema: &str) -> Result<(i64, i64, i64, i64)>
             })?,
         )
     };
-    Ok((c("episode")?, c("fact")?, c("nodes")?, c("fact_candidate")?))
+    // Sources predating V028 are attached without running migrations.
+    let has_redirects: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM {schema}.sqlite_master
+                 WHERE type = 'table' AND name = 'node_redirect')"
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok([
+        c("episode")?,
+        c("fact")?,
+        c("nodes")?,
+        c("fact_candidate")?,
+        if has_redirects {
+            c("node_redirect")?
+        } else {
+            0
+        },
+    ])
 }
 
 /// Encrypt a plaintext DB in place: generates a keyfile next to it, copies
@@ -616,6 +637,13 @@ pub fn open_memory() -> Result<Connection> {
 mod tests {
     use super::*;
     use crate::episode::{upsert_episode, Episode};
+    use crate::graph::{merge_nodes, resolve_node_id, upsert_node, Node};
+
+    fn sample_merge(conn: &Connection) {
+        upsert_node(conn, &Node::new("keep", "person", "Alice Smith")).unwrap();
+        upsert_node(conn, &Node::new("dup", "person", "Alice")).unwrap();
+        merge_nodes(conn, "keep", "dup").unwrap();
+    }
 
     fn sample_episode(sid: &str) -> Episode {
         Episode {
@@ -692,6 +720,7 @@ mod tests {
             let conn = open(&db_path).unwrap();
             upsert_episode(&conn, &sample_episode("e1")).unwrap();
             upsert_episode(&conn, &sample_episode("e2")).unwrap();
+            sample_merge(&conn);
         }
         let bak = encrypt_in_place(&db_path).unwrap();
         std::fs::remove_file(bak).unwrap();
@@ -706,6 +735,10 @@ mod tests {
 
         // The fork opens via its own sibling keyfile and holds the data.
         let fork_conn = open(&out).unwrap();
+        assert_eq!(
+            resolve_node_id(&fork_conn, "dup").unwrap().as_deref(),
+            Some("keep")
+        );
         let n: i64 = fork_conn
             .query_row("SELECT COUNT(*) FROM episode", [], |r| r.get(0))
             .unwrap();
@@ -793,6 +826,7 @@ mod tests {
             )
             .unwrap();
             crate::episode::store_raw(&conn, id, "the full raw archive").unwrap();
+            sample_merge(&conn);
         }
 
         let bak = encrypt_in_place(&db_path).unwrap();
@@ -840,6 +874,10 @@ mod tests {
         let snap = dir.path().join("analytics.db");
         export_plaintext(&db_path, &snap).unwrap();
         let plain = Connection::open(&snap).unwrap();
+        assert_eq!(
+            resolve_node_id(&plain, "dup").unwrap().as_deref(),
+            Some("keep")
+        );
         let n: i64 = plain
             .query_row("SELECT COUNT(*) FROM episode", [], |r| r.get(0))
             .unwrap();
@@ -855,10 +893,8 @@ mod older_source_tests {
     /// other copy-path test builds `src` from `run_migrations`, so `src`
     /// always has every table and deleting the guard left all 338 green.
     ///
-    /// This drops one table from each list — `cooccurrence_alarm` from
-    /// `COPY_TABLES` and `node_slot` from `SEEDED_TABLES` — which is what a
-    /// `graph.db.pre-*.bak` archived before V013 or V024 actually looks
-    /// like. `src` is attached as-is and never migrated, so an
+    /// This drops `embed_meta` and `node_redirect` from `COPY_TABLES` and
+    /// `node_slot` from `SEEDED_TABLES`. `src` is attached as-is and never migrated, so an
     /// unconditional `INSERT … SELECT * FROM src.<t>` fails the whole copy
     /// with `no such table`, taking `decrypt`, `encrypt_in_place` and
     /// `fork_db` down on exactly the snapshots those commands exist to open.
@@ -867,7 +903,7 @@ mod older_source_tests {
         let dir = tempfile::tempdir().unwrap();
         let src_path = dir.path().join("old.db");
 
-        // An "older" source: full schema, minus one table from each list.
+        // An "older" source with tables missing from both lists.
         {
             let src = crate::db::open_memory().unwrap();
             src.execute_batch(&format!("VACUUM INTO '{}';", src_path.to_string_lossy()))
@@ -876,8 +912,11 @@ mod older_source_tests {
         let src = Connection::open(&src_path).unwrap();
         // Missing from COPY_TABLES, and missing from SEEDED_TABLES: the
         // two halves of the missing-table class.
-        src.execute_batch("DROP TABLE embed_meta; DROP TABLE node_slot;")
-            .unwrap();
+        src.execute_batch(
+            "DROP TABLE embed_meta; DROP TABLE node_slot;
+             DROP TRIGGER nodes_delete_redirects; DROP TABLE node_redirect;",
+        )
+        .unwrap();
         // And the NARROWER-table half, which is a different failure:
         // `SELECT *` takes the source's column list, so a source missing a
         // column a later migration added fails with "table has N columns but
@@ -899,7 +938,7 @@ mod older_source_tests {
         // Assert every part of the fixture is real, or the halves pass
         // vacuously. An earlier draft used `.ok()` on the ALTER and was
         // silently testing nothing: the drop had failed on an index.
-        for t in ["embed_meta", "node_slot"] {
+        for t in ["embed_meta", "node_slot", "node_redirect"] {
             let n: i64 = src
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -931,6 +970,10 @@ mod older_source_tests {
         )
         .unwrap();
         super::copy_all_tables(&dest).expect("an older source must copy, not fail");
+        assert_eq!(
+            super::quick_counts(&dest, "src").unwrap(),
+            super::quick_counts(&dest, "main").unwrap()
+        );
 
         // The copy completed; what "as empty" means differs by list, and
         // the difference is the point of the two lists existing.
