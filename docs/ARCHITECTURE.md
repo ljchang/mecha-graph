@@ -215,6 +215,14 @@ Aggregate derivations provide no sightings, and neither does an episode
 whose source marks it as agent or probe writing (`episode::own_source`).
 Computed tiers never change acceptance, serving, ranking or expiry.
 
+`mecha-graph org-identity --ror <PATH> [--json]` is a read-only dry run that
+writes nothing. The operator supplies a ROR v2 JSON dump from outside the
+repo. The command streams active records into memory and opens the graph
+with `db::open_read_only`. It counts exact normalised name and alias matches
+for organisations and live text employers, then checks institutional mail
+domains using the same whole-label rule as `evidence`. Acronyms alone never
+match. Both formats print only counts and fixed labels.
+
 The agent write door, `kg_upsert` in `mecha-graph-mcp/src/main.rs`, adds two
 guards. Every episode it writes gets `meta.via = "kg_upsert"`
 (`episode::VIA_KEY`, `episode::VIA_AGENT_DOOR`), overwriting the caller's

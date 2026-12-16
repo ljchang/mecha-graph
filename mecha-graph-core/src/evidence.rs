@@ -192,19 +192,18 @@ fn email_domain(email: &str) -> Option<&str> {
 }
 
 fn is_org_email(email: &str) -> bool {
-    email_domain(email).is_some_and(|domain| {
+    org_email_domain(email).is_some()
+}
+
+pub(crate) fn org_email_domain(email: &str) -> Option<&str> {
+    email_domain(email).filter(|domain| {
         !PUBLIC_MAIL_PROVIDERS
             .iter()
             .any(|p| domain.eq_ignore_ascii_case(p))
     })
 }
 
-// Compare whole labels in either direction. Sibling subdomains don't agree.
-fn domain_agrees(email: &str, url: &str) -> bool {
-    let Some(domain) = email_domain(email) else {
-        return false;
-    };
-    let domain = domain.to_ascii_lowercase();
+pub(crate) fn url_host(url: &str) -> String {
     let url = match url.split_once("://") {
         Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
         _ => url.strip_prefix("//").unwrap_or(url),
@@ -218,11 +217,24 @@ fn domain_agrees(email: &str, url: &str) -> bool {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
+    host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
+}
+
+/// The host itself and all parents at whole-label boundaries. Also used
+/// to index both directions of domain_agrees in the registry dry run.
+pub(crate) fn host_suffixes(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(host), |s| s.split_once('.').map(|(_, parent)| parent))
+}
+
+// Compare whole labels in either direction. Sibling subdomains don't agree.
+fn domain_agrees(email: &str, url: &str) -> bool {
+    let Some(domain) = email_domain(email) else {
+        return false;
+    };
+    let domain = domain.to_ascii_lowercase();
+    let host = url_host(url);
     !host.is_empty()
-        && (domain == host
-            || domain.ends_with(&format!(".{host}"))
-            || host.ends_with(&format!(".{domain}")))
+        && (host_suffixes(&domain).any(|s| s == host) || host_suffixes(&host).any(|s| s == domain))
 }
 
 #[derive(Debug, Default, Serialize)]
