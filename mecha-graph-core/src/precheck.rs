@@ -432,7 +432,10 @@ fn fold_observation(
             )?;
             let agent_sourced: bool = conn
                 .query_row(
-                    "SELECT source LIKE 'probe%' OR source LIKE 'agent:%' FROM episode WHERE id = ?1",
+                    &format!(
+                        "SELECT {} FROM episode e WHERE id = ?1",
+                        crate::episode::own_source_sql()
+                    ),
                     params![eid],
                     |r| r.get(0),
                 )

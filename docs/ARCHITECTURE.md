@@ -202,19 +202,33 @@ The report also groups pending candidates by age and precheck flags and
 applies `ladder::HUMAN_VERDICT_SQL` to past decisions, as `review --proposers`
 does. Both formats show aggregates without fact text.
 
-`trust::classify` computes **report-only** tiers from the same
+The report calls `trust::measure` to compute **report-only** tiers from the same
 `trust::sightings` as corroboration. A Bee or Reflect summary shares an
 origin with that family's records for the UTC day. Session imports share
 an origin by session ID. Other sources use the episode key, so mail and
 Slack quotes and forwards can still count separately. The prefix before
 the first dot gives the source kind. Owner verification, structured
-evidence (`trust::STRUCTURED_EXTRACTORS` or a calendar attendee observation)
+evidence (`trust::is_structured_extractor` or a calendar attendee observation)
 or two source kinds confirm a fact. One kind needs
 two dates and two origins for repeated support. The rest are unverified.
 Aggregate derivations provide no sightings, and neither does an episode
-the agent or a probe wrote (`episode::own_source`): a fact extracted only
-from the graph's own writing has no origin and is unverified.
+whose source marks it as agent or probe writing (`episode::own_source`).
 Computed tiers never change acceptance, serving, ranking or expiry.
+
+The agent write door, `kg_upsert` in `mecha-graph-mcp/src/main.rs`, adds two
+guards. Every episode it writes gets `meta.via = "kg_upsert"`
+(`episode::VIA_KEY`, `episode::VIA_AGENT_DOOR`), overwriting the caller's
+value. `trust::sightings` gives a stamped episode no credit whatever
+`source` the caller named. For a fact whose `source` names a structured
+importer (`trust::is_structured_extractor`), the door stores the extractor
+as `agent:<name>`. Every new agent write door must do both.
+
+The stored numbers do not apply the stamp. `fact::assert_fact`,
+`precheck::fold_observation` and `fact::recompute_confidence` identify agent
+or probe writing by the source name alone (`episode::own_source`), so an
+agent-written episode under an importer's source name still raises
+`observation_count` and the stored confidence that retrieval ranks by, while
+the computed tier credits nothing. Only `trust::sightings` reads the stamp.
 
 ## Retrieval — filter first, rank second
 

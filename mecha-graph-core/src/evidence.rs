@@ -7,9 +7,9 @@ use crate::{
     trust::{self, Measures, Tier},
     Result,
 };
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, Statement};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Serialize)]
 pub struct Evidence {
@@ -17,6 +17,7 @@ pub struct Evidence {
     /// Subtotals of the undetermined route, keyed by the reason.
     pub undetermined: BTreeMap<&'static str, Tiers>,
     pub tiers: ComputedTiers,
+    pub works_at: WorksAt,
     pub all: Corroboration,
     pub llm: Corroboration,
     pub shadow_age: Vec<ShadowAge>,
@@ -153,7 +154,7 @@ impl TierReport {
         for (predicate, _) in &all.top_predicates {
             self.counts.top_predicates.push((
                 predicate.clone(),
-                self.predicates.remove(predicate).unwrap(),
+                self.predicates.remove(predicate).unwrap_or_default(),
             ));
         }
         for values in self.pairs.into_values().filter(|v| v.multiple) {
@@ -164,6 +165,149 @@ impl TierReport {
             }
         }
         self.counts
+    }
+}
+
+const PUBLIC_MAIL_PROVIDERS: &[&str] = &[
+    "gmail.com",
+    "googlemail.com",
+    "yahoo.com",
+    "hotmail.com",
+    "outlook.com",
+    "live.com",
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    "aol.com",
+    "proton.me",
+    "protonmail.com",
+    "msn.com",
+    "qq.com",
+    "163.com",
+];
+
+fn email_domain(email: &str) -> Option<&str> {
+    let (_, domain) = email.rsplit_once('@')?;
+    (!domain.is_empty()).then_some(domain)
+}
+
+fn is_org_email(email: &str) -> bool {
+    email_domain(email).is_some_and(|domain| {
+        !PUBLIC_MAIL_PROVIDERS
+            .iter()
+            .any(|p| domain.eq_ignore_ascii_case(p))
+    })
+}
+
+// Compare whole labels in either direction. Sibling subdomains don't agree.
+fn domain_agrees(email: &str, url: &str) -> bool {
+    let Some(domain) = email_domain(email) else {
+        return false;
+    };
+    let domain = domain.to_ascii_lowercase();
+    let url = match url.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
+        _ => url.strip_prefix("//").unwrap_or(url),
+    };
+    let authority = url.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    !host.is_empty()
+        && (domain == host
+            || domain.ends_with(&format!(".{host}"))
+            || host.ends_with(&format!(".{domain}")))
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct WorksAt {
+    /// Live facts where the subject is no person node, or the object is
+    /// text or a node that is not an organisation.
+    pub outside_population: usize,
+    /// Of those, the object is text.
+    pub outside_literal_object: usize,
+    pub facts: usize,
+    pub people: usize,
+    pub orgs: usize,
+    pub by_tier: TierCounts,
+    pub person_has_orcid: usize,
+    pub person_has_email: usize,
+    pub person_has_org_email: usize,
+    pub person_has_no_key: usize,
+    pub org_has_url: usize,
+    pub org_has_no_key: usize,
+    pub org_email_and_org_url: usize,
+    pub domain_agrees: usize,
+    pub domain_agrees_by_tier: TierCounts,
+    pub domain_disagrees: usize,
+}
+
+#[derive(Default)]
+struct WorksAtReport {
+    counts: WorksAt,
+    people: HashSet<String>,
+    orgs: HashSet<String>,
+}
+
+impl WorksAtReport {
+    fn add(&mut self, row: &Row<'_>, keys: &mut Statement<'_>, tier: Tier) -> Result<()> {
+        let c = &mut self.counts;
+        if !row.get::<_, bool>("is_node")? || !row.get::<_, bool>("person_subject")? {
+            c.outside_population += 1;
+            c.outside_literal_object += usize::from(!row.get::<_, bool>("is_node")?);
+            return Ok(());
+        }
+        let person: String = row.get("subject_id")?;
+        let org: String = row.get("value")?;
+        let mut rows = keys.query([&person, &org])?;
+        let mut has_orcid = false;
+        let mut has_email = false;
+        let mut org_emails = Vec::new();
+        let mut urls = Vec::new();
+        while let Some(key) = rows.next()? {
+            match key.get::<_, String>(0)?.as_str() {
+                "orcid" => has_orcid = true,
+                "email" => {
+                    has_email = true;
+                    let email: String = key.get(1)?;
+                    if is_org_email(&email) {
+                        org_emails.push(email);
+                    }
+                }
+                "url" => urls.push(key.get::<_, String>(1)?),
+                _ => {}
+            }
+        }
+
+        c.facts += 1;
+        c.people += usize::from(self.people.insert(person));
+        c.orgs += usize::from(self.orgs.insert(org));
+        c.by_tier.add(tier);
+        c.person_has_orcid += usize::from(has_orcid);
+        c.person_has_email += usize::from(has_email);
+        c.person_has_org_email += usize::from(!org_emails.is_empty());
+        c.person_has_no_key += usize::from(!has_orcid && org_emails.is_empty());
+        c.org_has_url += usize::from(!urls.is_empty());
+        c.org_has_no_key += usize::from(urls.is_empty());
+        if !org_emails.is_empty() && !urls.is_empty() {
+            c.org_email_and_org_url += 1;
+            if org_emails
+                .iter()
+                .any(|email| urls.iter().any(|url| domain_agrees(email, url)))
+            {
+                c.domain_agrees += 1;
+                c.domain_agrees_by_tier.add(tier);
+            } else {
+                c.domain_disagrees += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -408,6 +552,11 @@ fn live_sql() -> String {
 SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
        f.id, f.subject_id, f.object_id IS NOT NULL AS is_node,
        COALESCE(f.object_id, f.object_value) AS value,
+       CASE WHEN f.predicate='works_at' THEN EXISTS (
+           SELECT 1 FROM nodes WHERE id=f.subject_id AND node_type='person'
+       ) AND (f.object_id IS NULL OR EXISTS (
+           SELECT 1 FROM nodes WHERE id=f.object_id AND node_type='org'
+       )) END AS person_subject,
        julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
@@ -436,6 +585,14 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
     let mut routes = BTreeMap::<_, Tiers>::new();
     let mut undetermined = BTreeMap::<_, Tiers>::new();
     let mut tiers = TierReport::default();
+    let mut works_at = WorksAtReport::default();
+    // Keep the two indexed lookups out of live_sql: multiple keys on either
+    // endpoint must never multiply candidate matches or fact counts.
+    let mut keys = conn.prepare(
+        "SELECT kind, value FROM node_identifier WHERE node_id=?1 AND kind IN ('orcid','email')
+         UNION ALL
+         SELECT kind, value FROM node_identifier WHERE node_id=?2 AND kind='url'",
+    )?;
     let mut sightings = trust::sightings(conn, None)?;
     let mut all = Cohort::default();
     let mut llm = Cohort::default();
@@ -457,6 +614,9 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
         let trail = sightings.remove(&id).unwrap_or_default();
         let measures = trust::measure(&trail, &extractor);
         tiers.add(row, &predicate, &extractor, shadow, measures.support.tier)?;
+        if predicate == "works_at" {
+            works_at.add(row, &mut keys, measures.support.tier)?;
+        }
         let name = match route(row, &extractor, &predicate, shadow)? {
             Route::Known(name) => name,
             Route::Undetermined(why) => {
@@ -490,6 +650,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
     let all = all.finish();
     Ok(Evidence {
         routes, undetermined, tiers: tiers.finish(&all), all, llm: llm.finish(), shadow_age,
+        works_at: works_at.counts,
         pending: pending(conn, now)?,
         human: calibration(conn)?,
         notes: &[
@@ -499,6 +660,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             "Historical verdicts follow review --proposers, including legacy accepts without a reviewer.",
             "Days use UTC episode dates. Kinds group sources by prefix. Repetition requires two dates and two origins.",
             "Computed tiers are report-only. Owner verification or structured evidence can confirm even a single sighting.",
+            "The public mail provider list is fixed and small, so person_has_org_email is an upper bound.",
             "Pending contradictions take precedence over similarity. Retrieval is read for facts only; a pending candidate has none.",
         ],
     })
@@ -552,6 +714,124 @@ mod tests {
             extractor,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn public_mail_excludes_only_the_exact_provider_domain() {
+        assert!(!is_org_email("a@GMAIL.COM"));
+        assert!(is_org_email("a@unit.gmail.com"));
+        assert!(!is_org_email("missing-domain"));
+        assert!(!is_org_email("a@"));
+    }
+
+    #[test]
+    fn domain_agreement_requires_a_host_and_whole_labels() {
+        assert!(domain_agrees("a@lab.test", "lab.test"));
+        assert!(domain_agrees("a@unit.lab.test", "https://lab.test"));
+        assert!(domain_agrees("a@lab.test", "http://unit.lab.test"));
+        assert!(domain_agrees(
+            "a@LaB.Test",
+            "HTTPS://WWW.LAB.test:8443/people"
+        ));
+        assert!(!domain_agrees("a@lab.test", "https://other.test/lab.test"));
+        assert!(!domain_agrees("a@lab.test", "https://otherlab.test"));
+        assert!(!domain_agrees("a@one.lab.test", "two.lab.test"));
+        assert!(!domain_agrees("lab.test", "https://lab.test"));
+        assert!(!domain_agrees("a@lab.test", "https:///lab.test"));
+        assert!(!domain_agrees("a@lab.test", "/?next=https://lab.test"));
+        assert!(!domain_agrees(
+            "a@lab.test",
+            "https://lab.test:pw@other.test"
+        ));
+        assert!(!domain_agrees("a@", ""));
+    }
+
+    #[test]
+    fn works_at_counts_live_facts_once_across_all_identifier_pairs() {
+        let conn = fixture();
+        for (id, kind, name) in [
+            ("p1", "person", "Rowan Ellery"),
+            ("p2", "person", "Nadia"),
+            ("p3", "person", "Wren"),
+            ("p4", "person", "Ada"),
+            ("o1", "org", "Westfield"),
+            ("o2", "org", "Hidden Lab"),
+            ("o3", "org", "Hidden Studio"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, name)).unwrap();
+        }
+        for (id, kind, value) in [
+            ("p1", "email", "first@unrelated.test"),
+            ("p1", "email", "second@westfield.test"),
+            ("p1", "orcid", "hidden-orcid-one"),
+            ("p2", "email", "one@unit.westfield.test"),
+            ("p2", "email", "two@hidden-lab.test"),
+            ("p3", "email", "public-only@GmAiL.CoM"),
+            ("p4", "orcid", "hidden-orcid-two"),
+            ("o1", "url", "https://alternate.test"),
+            ("o1", "url", "https://www.westfield.test/staff"),
+            ("o2", "url", "hidden-lab.test"),
+        ] {
+            graph::upsert_identifier(&conn, kind, value, id, "fixture").unwrap();
+        }
+        let work = |person, org: Option<&str>, ep, extractor| {
+            fact::assert_fact(
+                &conn,
+                person,
+                "works_at",
+                org,
+                org.is_none().then_some("hidden-literal"),
+                "hidden-statement",
+                ep,
+                None,
+                0.8,
+                extractor,
+            )
+            .unwrap()
+        };
+        for org in ["o1", "o2", "o3"] {
+            work("p1", Some(org), None, "llm");
+        }
+        for day in ["2026-01-01", "2026-01-02"] {
+            work(
+                "p2",
+                Some("o1"),
+                Some(episode(&conn, "bee.daily", day)),
+                "llm",
+            );
+        }
+        work("p2", Some("o2"), None, "manual");
+        work("p3", Some("o1"), None, "llm");
+        work("p4", Some("o1"), None, "llm");
+        work("p1", None, None, "manual");
+        work("widget", Some("o1"), None, "manual");
+        // An employer that is a node, but no organisation, is outside too.
+        work("p3", Some("widget"), None, "manual");
+        let closed = work("p2", Some("o3"), None, "llm");
+        fact::close_valid_time(&conn, &closed, None).unwrap();
+        let denied = work("p4", Some("o2"), None, "llm");
+        conn.execute("UPDATE fact SET polarity='negative' WHERE uid=?1", [denied])
+            .unwrap();
+
+        let before = conn.total_changes();
+        let w = report(&conn).unwrap().works_at;
+        assert_eq!(conn.total_changes(), before);
+        assert_eq!(w.outside_population, 3);
+        assert_eq!(w.outside_literal_object, 1);
+        assert_eq!((w.facts, w.people, w.orgs), (7, 4, 3));
+        let t = w.by_tier;
+        assert_eq!((t.unverified, t.repeated, t.confirmed), (5, 1, 1));
+        assert_eq!(w.person_has_orcid, 4);
+        assert_eq!(w.person_has_email, 6);
+        assert_eq!(w.person_has_org_email, 5);
+        assert_eq!(w.person_has_no_key, 1);
+        assert_eq!(w.org_has_url, 6);
+        assert_eq!(w.org_has_no_key, 1);
+        assert_eq!(w.org_email_and_org_url, 4);
+        assert_eq!(w.domain_agrees, 3);
+        assert_eq!(w.domain_disagrees, 1);
+        let t = w.domain_agrees_by_tier;
+        assert_eq!((t.unverified, t.repeated, t.confirmed), (1, 1, 1));
     }
 
     #[test]
