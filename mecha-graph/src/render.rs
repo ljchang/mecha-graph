@@ -310,6 +310,7 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
 
     out.push_str(&style.bold("\nworks_at: what a check could use\n"));
     let w = &report.works_at;
+    out.push_str("people and orgs count distinct nodes; every other row counts facts\n");
     writeln!(
         out,
         "{:<width$} {:>9} {:>12} {:>10} {:>10}",

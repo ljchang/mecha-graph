@@ -223,9 +223,12 @@ value. `trust::sightings` gives a stamped episode no credit whatever
 importer (`trust::is_structured_extractor`), the door stores the extractor
 as `agent:<name>`. Every new agent write door must do both.
 
-`fact::recompute_confidence` checks only the source name to identify agent
-or probe writing. It ignores the stamp, so stored confidence and computed
-tiers can disagree for an agent-written episode under an importer's source name.
+The stored numbers do not apply the stamp. `fact::assert_fact`,
+`precheck::fold_observation` and `fact::recompute_confidence` identify agent
+or probe writing by the source name alone (`episode::own_source`), so an
+agent-written episode under an importer's source name still raises
+`observation_count` and the stored confidence that retrieval ranks by, while
+the computed tier credits nothing. Only `trust::sightings` reads the stamp.
 
 ## Retrieval — filter first, rank second
 

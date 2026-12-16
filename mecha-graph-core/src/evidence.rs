@@ -227,8 +227,10 @@ fn domain_agrees(email: &str, url: &str) -> bool {
 
 #[derive(Debug, Default, Serialize)]
 pub struct WorksAt {
+    /// Live facts where the subject is no person node, or the object is
+    /// text or a node that is not an organisation.
     pub outside_population: usize,
-    /// Of those, the object is text and names no organisation node.
+    /// Of those, the object is text.
     pub outside_literal_object: usize,
     pub facts: usize,
     pub people: usize,
@@ -552,7 +554,9 @@ SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
        COALESCE(f.object_id, f.object_value) AS value,
        CASE WHEN f.predicate='works_at' THEN EXISTS (
            SELECT 1 FROM nodes WHERE id=f.subject_id AND node_type='person'
-       ) END AS person_subject,
+       ) AND (f.object_id IS NULL OR EXISTS (
+           SELECT 1 FROM nodes WHERE id=f.object_id AND node_type='org'
+       )) END AS person_subject,
        julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
@@ -801,6 +805,8 @@ mod tests {
         work("p4", Some("o1"), None, "llm");
         work("p1", None, None, "manual");
         work("widget", Some("o1"), None, "manual");
+        // An employer that is a node, but no organisation, is outside too.
+        work("p3", Some("widget"), None, "manual");
         let closed = work("p2", Some("o3"), None, "llm");
         fact::close_valid_time(&conn, &closed, None).unwrap();
         let denied = work("p4", Some("o2"), None, "llm");
@@ -810,7 +816,7 @@ mod tests {
         let before = conn.total_changes();
         let w = report(&conn).unwrap().works_at;
         assert_eq!(conn.total_changes(), before);
-        assert_eq!(w.outside_population, 2);
+        assert_eq!(w.outside_population, 3);
         assert_eq!(w.outside_literal_object, 1);
         assert_eq!((w.facts, w.people, w.orgs), (7, 4, 3));
         let t = w.by_tier;
