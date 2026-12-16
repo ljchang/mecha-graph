@@ -4881,6 +4881,59 @@ mod tests {
         assert!(!db.exists());
     }
 
+    /// A record with no host cannot disagree with a mail domain, and a string
+    /// a record types as an acronym is never its name, whatever else it is.
+    #[test]
+    fn org_identity_keeps_missing_hosts_and_acronyms_apart() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        let ror = std::env::temp_dir().join(format!("fixture-dump-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &ror,
+            r#"[
+              {"id":"r1","status":"active","names":[{"value":"Harbor Lab","types":["ror_display","label"]}]},
+              {"id":"r2","status":"active","names":[{"value":"WFX","types":["acronym","ror_display"]}]},
+              {"id":"r3","status":"active","names":[
+                {"value":"HWX","types":["acronym"]},{"value":"HWX","types":["label"]}]}
+            ]"#,
+        )
+        .unwrap();
+        for (id, kind, name) in [
+            ("p1", "person", "Ada"),
+            ("o1", "org", "Harbor Lab"),
+            ("o2", "org", "WFX"),
+            ("o3", "org", "HWX"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, name)).unwrap();
+        }
+        graph::upsert_identifier(&conn, "email", "ada@harbor.test", "p1", "fixture").unwrap();
+        fact::assert_fact(
+            &conn,
+            "p1",
+            "works_at",
+            Some("o1"),
+            None,
+            "s",
+            None,
+            None,
+            0.8,
+            "manual",
+        )
+        .unwrap();
+        let o = mecha_graph_core::orgid::report(&conn, &ror)
+            .unwrap()
+            .org_nodes;
+        std::fs::remove_file(&ror).unwrap();
+        assert_eq!((o.unique, o.acronym_only), (1, 2));
+        assert_eq!(o.unique_with_people_domains, 1);
+        assert_eq!(
+            (
+                o.unique_and_domain_disagrees,
+                o.unique_and_record_has_no_host
+            ),
+            (0, 1)
+        );
+    }
+
     #[test]
     fn org_identity_counts_only_in_both_formats_without_writes() {
         let path = std::env::temp_dir().join(format!("hidden-dump-{}.json", uuid::Uuid::new_v4()));
@@ -5100,6 +5153,7 @@ mod tests {
             "org_nodes": {
                 "total":8, "already_keyed":3, "unique":3, "ambiguous":3, "acronym_only":1, "none":1,
                 "unique_with_people_domains":2, "unique_and_domain_agrees":1, "unique_and_domain_disagrees":1,
+                "unique_and_record_has_no_host":0,
                 "ambiguous_resolved_by_domain":2, "ambiguous_unresolved":1
             },
             "text_employers": {

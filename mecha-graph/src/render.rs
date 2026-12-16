@@ -242,6 +242,10 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
             org.unique_and_domain_disagrees,
         ),
         (
+            "unique_and_record_has_no_host",
+            org.unique_and_record_has_no_host,
+        ),
+        (
             "ambiguous_resolved_by_domain",
             org.ambiguous_resolved_by_domain,
         ),

@@ -60,6 +60,9 @@ const MAX_PARENT_DEPTH: usize = 32;
 
 #[derive(Default)]
 struct Registry {
+    /// Records the dump gives any host. Without one, a mail domain can
+    /// neither agree nor disagree with the record.
+    with_host: HashSet<RecordId>,
     names: HashMap<String, Candidates>,
     // Only presence matters. Acronyms never contribute candidate ids.
     acronyms: HashSet<String>,
@@ -93,15 +96,27 @@ impl<'de> Visitor<'de> for RegistryVisitor {
                     parents.push((id, relationship.id));
                 }
             }
-            for name in record.names {
+            // A string the record types as an acronym anywhere is never a
+            // name for it, even where the same string is also its display name.
+            let names: Vec<(String, bool)> = record
+                .names
+                .iter()
+                .map(|n| (normalize(&n.value), n.types.iter().any(|t| t == "acronym")))
+                .filter(|(key, _)| !key.is_empty())
+                .collect();
+            let acronyms: HashSet<&str> = names
+                .iter()
+                .filter(|(_, acronym)| *acronym)
+                .map(|(key, _)| key.as_str())
+                .collect();
+            for name in &record.names {
                 let key = normalize(&name.value);
                 if key.is_empty() {
                     continue;
                 }
-                if name.types.iter().any(|t| t == "acronym") {
-                    registry.acronyms.insert(key.clone());
-                }
-                if name
+                if acronyms.contains(key.as_str()) {
+                    registry.acronyms.insert(key);
+                } else if name
                     .types
                     .iter()
                     .any(|t| matches!(t.as_str(), "ror_display" | "label" | "alias"))
@@ -125,6 +140,7 @@ impl<'de> Visitor<'de> for RegistryVisitor {
                             .push(id);
                     }
                     registry.hosts.entry(host).or_default().push(id);
+                    registry.with_host.insert(id);
                 }
             }
         }
@@ -295,6 +311,8 @@ pub struct OrgNodes {
     pub unique_with_people_domains: usize,
     pub unique_and_domain_agrees: usize,
     pub unique_and_domain_disagrees: usize,
+    /// The matched record has no host in the dump, so nothing to compare.
+    pub unique_and_record_has_no_host: usize,
     pub ambiguous_resolved_by_domain: usize,
     pub ambiguous_unresolved: usize,
 }
@@ -449,10 +467,17 @@ impl Orgs {
                     c.unique += 1;
                     if org.has_domains {
                         c.unique_with_people_domains += 1;
-                        if org.agreeing.ids.is_empty() {
+                        if !org.agreeing.ids.is_empty() {
+                            c.unique_and_domain_agrees += 1;
+                        } else if org
+                            .names
+                            .ids
+                            .iter()
+                            .all(|id| registry.with_host.contains(id))
+                        {
                             c.unique_and_domain_disagrees += 1;
                         } else {
-                            c.unique_and_domain_agrees += 1;
+                            c.unique_and_record_has_no_host += 1;
                         }
                     }
                 }
