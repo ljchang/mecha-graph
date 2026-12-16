@@ -37,6 +37,7 @@ pub mod ledger;
 pub mod linkers;
 pub mod llm;
 pub mod migrations;
+pub mod orgid;
 pub mod precheck;
 pub mod probe;
 pub mod redact;

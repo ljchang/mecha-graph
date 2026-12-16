@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mecha-graph org-identity --ror <PATH> [--json]` counts exact matches for
+  organisations, text employers and institutional mail domains against a
+  ROR v2 dump supplied by the operator from outside the repo. This read-only
+  dry run writes nothing.
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.

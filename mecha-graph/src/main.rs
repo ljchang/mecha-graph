@@ -310,6 +310,12 @@ enum Command {
     Stats,
     /// Read-only counts of fact origins, corroboration, queue age and human verdicts
     Evidence,
+    /// Dry run of exact organisation and mail domain matches against active ROR records
+    OrgIdentity {
+        /// Local ROR v2 JSON dump supplied by the operator
+        #[arg(long, value_name = "PATH")]
+        ror: PathBuf,
+    },
     /// Review pending fact candidates
     Review {
         #[arg(long, default_value_t = 10)]
@@ -1443,7 +1449,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         _ => {}
     }
 
-    let conn = if matches!(cli.command, Command::Evidence) {
+    let conn = if matches!(cli.command, Command::Evidence | Command::OrgIdentity { .. }) {
         db::open_read_only(&db_path)?
     } else {
         db::open(&db_path)?
@@ -1953,6 +1959,15 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", render::render_evidence(&report, &style()));
+            }
+        }
+
+        Command::OrgIdentity { ror } => {
+            let report = mecha_graph_core::orgid::report(&conn, &ror)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render::render_org_identity(&report, &style()));
             }
         }
 
@@ -4847,6 +4862,349 @@ reject: it was never true (retracted; the class learns)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn org_identity_does_not_create_a_missing_database() {
+        let db = std::env::temp_dir().join(format!("missing-{}.db", uuid::Uuid::new_v4()));
+        let cli = Cli::try_parse_from([
+            "mecha-graph",
+            "--db",
+            db.to_str().unwrap(),
+            "org-identity",
+            "--ror",
+            "missing.json",
+            "--text",
+        ])
+        .unwrap();
+        assert!(cli.text);
+        assert!(matches!(run(cli), Err(mecha_graph_core::Error::Db(_))));
+        assert!(!db.exists());
+    }
+
+    /// A record with no host cannot disagree with a mail domain, and a string
+    /// a record types as an acronym is never its name, whatever else it is.
+    #[test]
+    fn org_identity_keeps_missing_hosts_and_acronyms_apart() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        let ror = std::env::temp_dir().join(format!("fixture-dump-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &ror,
+            r#"[
+              {"id":"r1","status":"active","names":[{"value":"Harbor Lab","types":["ror_display","label"]}]},
+              {"id":"r2","status":"active","names":[{"value":"WFX","types":["acronym","ror_display"]}]},
+              {"id":"r3","status":"active","names":[
+                {"value":"HWX","types":["acronym"]},{"value":"HWX","types":["label"]}]}
+            ]"#,
+        )
+        .unwrap();
+        for (id, kind, name) in [
+            ("p1", "person", "Ada"),
+            ("o1", "org", "Harbor Lab"),
+            ("o2", "org", "WFX"),
+            ("o3", "org", "HWX"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, name)).unwrap();
+        }
+        graph::upsert_identifier(&conn, "email", "ada@harbor.test", "p1", "fixture").unwrap();
+        fact::assert_fact(
+            &conn,
+            "p1",
+            "works_at",
+            Some("o1"),
+            None,
+            "s",
+            None,
+            None,
+            0.8,
+            "manual",
+        )
+        .unwrap();
+        let o = mecha_graph_core::orgid::report(&conn, &ror)
+            .unwrap()
+            .org_nodes;
+        std::fs::remove_file(&ror).unwrap();
+        assert_eq!((o.unique, o.acronym_only), (1, 2));
+        assert_eq!(o.unique_with_people_domains, 1);
+        assert_eq!(
+            (
+                o.unique_and_domain_disagrees,
+                o.unique_and_record_has_no_host
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn org_identity_counts_only_in_both_formats_without_writes() {
+        let path = std::env::temp_dir().join(format!("hidden-dump-{}.json", uuid::Uuid::new_v4()));
+        let cli = Cli::try_parse_from([
+            "mecha-graph",
+            "org-identity",
+            "--ror",
+            path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let Command::OrgIdentity { ror } = cli.command else {
+            panic!()
+        };
+        assert!(cli.json);
+        assert_eq!(ror, path);
+        std::fs::write(
+            &ror,
+            r#"[
+            {"id":"private-registry-west","status":"active","domains":["westfield.test"],
+             "names":[{"value":"Westfield","types":["ror_display"]},
+                      {"value":"Harbor Lab","types":["label"]},
+                      {"value":"Hidden Lab","types":["alias"]},
+                      {"value":"Summit Lab","types":["alias"]},
+                      {"value":"Acme","types":["label"]},
+                      {"value":"Y Labs","types":["alias"]},
+                      {"value":"HWX","types":["acronym"]},
+                      {"value":"WFX","types":["acronym"]}]},
+            {"id":"private-registry-bay","status":"active",
+             "links":[{"type":"website","value":"https://www.unit.bayview.test/private-site"}],
+             "names":[{"value":"Bayview Institute","types":["ror_display"]},
+                      {"value":"Sigma Lab","types":["label"]},
+                      {"value":"Hidden Lab","types":["alias"]},
+                      {"value":"Y Labs","types":["label"]}]},
+            {"id":"private-registry-child","status":"active",
+             "names":[{"value":"Hidden Grove","types":["label"]},
+                      {"value":"Private Grove","types":["alias"]}],
+             "domains":["private-tree.test","unit.private-branch.test"],
+             "links":[{"type":"website","value":"https://www.Private-Leaf.test:443/about"}],
+             "relationships":[{"type":"parent","id":"private-registry-parent"}]},
+            {"id":"private-registry-parent","status":"active",
+             "names":[{"value":"Hidden Grove","types":["label"]},
+                      {"value":"Private Grove","types":["alias"]}],
+             "domains":["private-tree.test","private-branch.test","unit.private-leaf.test"]}
+        ]"#,
+        )
+        .unwrap();
+
+        let conn = db::open_memory().unwrap();
+        for (id, kind, name) in [
+            ("hidden-p1", "person", "Rowan Ellery"),
+            ("hidden-p2", "person", "Nadia"),
+            ("hidden-p3", "person", "Wren"),
+            ("hidden-p4", "person", "Ada"),
+            ("hidden-p5", "person", "June"),
+            ("hidden-p6", "person", "Tess"),
+            ("hidden-p7", "person", "Iris"),
+            ("hidden-p8", "person", "Private Eight"),
+            ("hidden-p9", "person", "Private Nine"),
+            ("hidden-p10", "person", "Private Ten"),
+            ("hidden-p11", "person", "Private Eleven"),
+            ("hidden-p12", "person", "Private Twelve"),
+            ("hidden-o1", "org", "Westfield"),
+            ("hidden-o2", "org", "Hidden Studio"),
+            ("hidden-o3", "org", "Harbor Lab"),
+            ("hidden-o4", "org", "Hidden Lab"),
+            ("hidden-o5", "org", "Bayview Institute"),
+            ("hidden-o6", "org", "HWX"),
+            ("hidden-o7", "org", "Widgetxyz"),
+            ("hidden-o8", "org", "Hidden Grove"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, name)).unwrap();
+        }
+        for (id, alias) in [
+            ("hidden-o1", "The Westfield!"),
+            ("hidden-o1", "The Institute"),
+            ("hidden-o7", "Institute"),
+            ("hidden-o2", "Sigma Lab"),
+            ("hidden-o5", "Summit Lab"),
+        ] {
+            graph::add_alias(&conn, id, alias, "fixture").unwrap();
+        }
+        for (id, kind, value) in [
+            ("hidden-o1", "url", "https://private-site.test"),
+            ("hidden-o2", "ror", "private-key-two"),
+            ("hidden-o3", "ror", "private-key-three"),
+            ("hidden-o3", "url", "https://harbor.test"),
+            ("hidden-o3", "email", "private-org@westfield.test"),
+            ("hidden-p1", "email", "private-first@unit.Westfield.test"),
+            ("hidden-p1", "email", "private-second@westfield.test"),
+            ("hidden-p2", "email", "private-third@bayview.test"),
+            // Only Westfield is exact across these two domains.
+            ("hidden-p3", "email", "private-fourth@westfield.test"),
+            ("hidden-p3", "email", "private-fifth@bayview.test"),
+            ("hidden-p4", "email", "private-sixth@unrelated.test"),
+            ("hidden-p5", "email", "private-seventh@westfield.test"),
+            ("hidden-p6", "email", "private-eighth@bayview.test"),
+            // Shared exact host, agreeing rules, then conflicting rules.
+            ("hidden-p8", "email", "private-ninth@private-tree.test"),
+            ("hidden-p9", "email", "private-tenth@private-branch.test"),
+            ("hidden-p10", "email", "private-eleventh@private-leaf.test"),
+            // Two unrelated exact records, then a root with no exact host.
+            ("hidden-p11", "email", "private-twelfth@westfield.test"),
+            (
+                "hidden-p11",
+                "email",
+                "private-thirteenth@unit.bayview.test",
+            ),
+            (
+                "hidden-p12",
+                "email",
+                "private-fourteenth@unit.private-tree.test",
+            ),
+        ] {
+            graph::upsert_identifier(&conn, kind, value, id, "fixture").unwrap();
+        }
+        let work = |subject, object, literal| {
+            fact::assert_fact(
+                &conn,
+                subject,
+                "works_at",
+                object,
+                literal,
+                "private-statement",
+                None,
+                None,
+                0.8,
+                "manual",
+            )
+            .unwrap()
+        };
+        for (person, org) in [
+            ("hidden-p1", "hidden-o1"),  // unique, agrees
+            ("hidden-p4", "hidden-o2"),  // unique, unrelated domain
+            ("hidden-p7", "hidden-o3"),  // unique, no mail
+            ("hidden-p1", "hidden-o4"),  // ambiguous, one candidate agrees
+            ("hidden-p1", "hidden-o5"),  // ambiguous across name and alias
+            ("hidden-p2", "hidden-o5"),  // both agree, one exact across people
+            ("hidden-p8", "hidden-o4"),  // live employment, unrelated to settled root
+            ("hidden-p10", "hidden-o8"), // exact and root conflict
+        ] {
+            work(person, Some(org), None);
+        }
+        for (person, value) in [
+            ("hidden-p1", "The Westfield"),
+            ("hidden-p7", "Sigma-Lab"),
+            ("hidden-p1", "The Institute"),
+            ("hidden-p1", "Acme"),
+            ("hidden-p2", "THE ACME!"),
+            ("hidden-p2", "Y Labs"),
+            ("hidden-p3", "Y-Labs"),
+            ("hidden-p9", "Private Grove"),
+            ("hidden-p10", "Private Grove"),
+            ("hidden-p6", "WFX"),
+            ("hidden-p7", "private-literal"),
+            ("hidden-o1", "private-nonperson"),
+        ] {
+            work(person, None, Some(value));
+        }
+        let closed = work("hidden-p5", None, Some("private-past"));
+        fact::close_valid_time(&conn, &closed, None).unwrap();
+        fact::assert_negative_fact(
+            &conn,
+            "hidden-p5",
+            "works_at",
+            Some("hidden-o3"),
+            None,
+            "private-denial",
+            None,
+            1.0,
+            "manual",
+        )
+        .unwrap();
+
+        let before = conn.total_changes();
+        let report = mecha_graph_core::orgid::report(&conn, &ror).unwrap();
+        assert_eq!(conn.total_changes(), before);
+        std::fs::remove_file(&ror).unwrap();
+        let text = render::render_org_identity(&report, &render::Style { enabled: false });
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        for output in [&text, &json] {
+            let lower = output.to_lowercase();
+            for marker in [
+                "private",
+                "hidden",
+                ".test",
+                "@",
+                "rowan",
+                "ellery",
+                "nadia",
+                "wren",
+                "ada",
+                "june",
+                "tess",
+                "iris",
+                "westfield",
+                "harbor",
+                "bayview",
+                "institute",
+                "widgetxyz",
+                "sigma",
+                "summit",
+                "acme",
+                "labs",
+                "hwx",
+                "wfx",
+                "unrelated",
+                &closed,
+            ] {
+                assert!(
+                    !lower.contains(marker),
+                    "identifying fixture value in output"
+                );
+            }
+        }
+        let expected = serde_json::json!({
+            "org_nodes": {
+                "total":8, "already_keyed":3, "unique":3, "ambiguous":3, "acronym_only":1, "none":1,
+                "unique_with_people_domains":2, "unique_and_domain_agrees":1, "unique_and_domain_disagrees":1,
+                "unique_and_record_has_no_host":0,
+                "ambiguous_resolved_by_domain":2, "ambiguous_unresolved":1
+            },
+            "text_employers": {
+                "resolves_to_one_org_node":{"facts":2,"distinct_strings":2},
+                "resolves_to_several_org_nodes":{"facts":1,"distinct_strings":1},
+                "unique":{"facts":2,"distinct_strings":1},
+                "ambiguous":{"facts":4,"distinct_strings":2},
+                "acronym_only":{"facts":1,"distinct_strings":1},
+                "none":{"facts":1,"distinct_strings":1},
+                "subject_domain_agrees":4
+            },
+            "mail_domains": {
+                "people":11, "names_one_record":4, "names_several_records":6, "names_no_record":1,
+                "several_one_exact_host":3, "several_one_root":4, "several_settled":4,
+                "several_rules_conflict":1, "settled_has_works_at":3, "settled_no_works_at":1,
+                "has_works_at":3, "works_at_org_node_matches":1, "no_works_at":1
+            },
+            "notes":["Matching is exact after normalisation.", "Acronyms never match.",
+                     "Only active records are used.",
+                     "A mail domain often agrees with a parent record and its children; the settled counts use exact host equality and the registry's parent links only.",
+                     "Counts only."]
+        });
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            expected
+        );
+        let mut tables = text.split("\n\n");
+        for section in ["org_nodes", "text_employers", "mail_domains"] {
+            let mut lines = tables.next().unwrap().lines();
+            assert!(lines.next().unwrap().starts_with(section));
+            let mut rows = expected[section].as_object().unwrap().clone();
+            for line in lines {
+                let mut cells = line.split_whitespace();
+                let value = rows.remove(cells.next().unwrap()).unwrap();
+                let counts = cells
+                    .map(|n| n.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>();
+                if value.is_number() {
+                    assert_eq!(serde_json::json!(counts), serde_json::json!([value]));
+                } else {
+                    assert_eq!(
+                        serde_json::json!(counts),
+                        serde_json::json!([value["facts"], value["distinct_strings"]])
+                    );
+                }
+            }
+            assert!(rows.is_empty());
+        }
+        assert_eq!(tables.next().unwrap().trim(), report.notes.join(" "));
+        assert!(tables.next().is_none());
+    }
 
     #[test]
     fn evidence_supports_both_formats_without_fact_text() {

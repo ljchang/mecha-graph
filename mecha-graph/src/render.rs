@@ -222,6 +222,91 @@ fn render_tiers(out: &mut String, tiers: &mecha_graph_core::evidence::ComputedTi
     .unwrap();
 }
 
+pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Style) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let org = &report.org_nodes;
+    out.push_str(&style.bold(&format!("{:<32} {:>10}\n", "org_nodes", "nodes")));
+    for (label, count) in [
+        ("total", org.total),
+        ("already_keyed", org.already_keyed),
+        ("unique", org.unique),
+        ("ambiguous", org.ambiguous),
+        ("acronym_only", org.acronym_only),
+        ("none", org.none),
+        ("unique_with_people_domains", org.unique_with_people_domains),
+        ("unique_and_domain_agrees", org.unique_and_domain_agrees),
+        (
+            "unique_and_domain_disagrees",
+            org.unique_and_domain_disagrees,
+        ),
+        (
+            "unique_and_record_has_no_host",
+            org.unique_and_record_has_no_host,
+        ),
+        (
+            "ambiguous_resolved_by_domain",
+            org.ambiguous_resolved_by_domain,
+        ),
+        ("ambiguous_unresolved", org.ambiguous_unresolved),
+    ] {
+        writeln!(out, "{label:<32} {count:>10}").unwrap();
+    }
+
+    let text = &report.text_employers;
+    out.push_str(&style.bold(&format!(
+        "\n{:<32} {:>10} {:>18}\n",
+        "text_employers", "facts", "distinct_strings"
+    )));
+    for (label, count) in [
+        ("resolves_to_one_org_node", &text.resolves_to_one_org_node),
+        (
+            "resolves_to_several_org_nodes",
+            &text.resolves_to_several_org_nodes,
+        ),
+        ("unique", &text.unique),
+        ("ambiguous", &text.ambiguous),
+        ("acronym_only", &text.acronym_only),
+        ("none", &text.none),
+    ] {
+        writeln!(
+            out,
+            "{label:<32} {:>10} {:>18}",
+            count.facts, count.distinct_strings
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "{:<32} {:>10}",
+        "subject_domain_agrees", text.subject_domain_agrees
+    )
+    .unwrap();
+
+    let mail = &report.mail_domains;
+    out.push_str(&style.bold(&format!("\n{:<32} {:>10}\n", "mail_domains", "people")));
+    for (label, count) in [
+        ("people", mail.people),
+        ("names_one_record", mail.names_one_record),
+        ("names_several_records", mail.names_several_records),
+        ("several_one_exact_host", mail.several_one_exact_host),
+        ("several_one_root", mail.several_one_root),
+        ("several_settled", mail.several_settled),
+        ("several_rules_conflict", mail.several_rules_conflict),
+        ("settled_has_works_at", mail.settled_has_works_at),
+        ("settled_no_works_at", mail.settled_no_works_at),
+        ("names_no_record", mail.names_no_record),
+        ("has_works_at", mail.has_works_at),
+        ("works_at_org_node_matches", mail.works_at_org_node_matches),
+        ("no_works_at", mail.no_works_at),
+    ] {
+        writeln!(out, "{label:<32} {count:>10}").unwrap();
+    }
+    writeln!(out, "\n{}", report.notes.join(" ")).unwrap();
+    out
+}
+
 pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &Style) -> String {
     use std::fmt::Write;
 
