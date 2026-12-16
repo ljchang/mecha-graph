@@ -162,6 +162,64 @@ pub fn render_pack(pack: &ContextPack, style: &Style) -> String {
     out
 }
 
+fn render_tiers(out: &mut String, tiers: &mecha_graph_core::evidence::ComputedTiers) {
+    use mecha_graph_core::evidence::TierCounts;
+    use std::fmt::Write;
+
+    fn table<'a>(
+        out: &mut String,
+        title: &str,
+        rows: impl IntoIterator<Item = (&'a str, &'a TierCounts)> + Clone,
+    ) {
+        let width = rows
+            .clone()
+            .into_iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(22);
+        writeln!(
+            out,
+            "{title:<width$} {:>12} {:>10} {:>10}",
+            "unverified", "repeated", "confirmed"
+        )
+        .unwrap();
+        for (label, n) in rows {
+            writeln!(
+                out,
+                "{label:<width$} {:>12} {:>10} {:>10}",
+                n.unverified, n.repeated, n.confirmed
+            )
+            .unwrap();
+        }
+    }
+    table(
+        out,
+        "stored tier",
+        [
+            ("total", &tiers.total),
+            ("reviewed", &tiers.reviewed),
+            ("shadow", &tiers.shadow),
+        ],
+    );
+    table(
+        out,
+        "extractor family",
+        tiers.by_extractor.iter().map(|(&k, v)| (k, v)),
+    );
+    table(
+        out,
+        "top predicates",
+        tiers.top_predicates.iter().map(|(k, v)| (k.as_str(), v)),
+    );
+    writeln!(
+        out,
+        "Conflicting single-valued pairs · {} same tier, {} different tiers",
+        tiers.conflicts.same_tier, tiers.conflicts.different_tiers
+    )
+    .unwrap();
+}
+
 pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &Style) -> String {
     use std::fmt::Write;
 
@@ -245,6 +303,9 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
         }
     }
 
+    out.push_str(&style.bold("\nComputed evidence tiers · live facts\n"));
+    render_tiers(&mut out, &report.tiers);
+
     out.push_str(&style.bold("\nShadow facts · ever retrieved\n"));
     writeln!(out, "{:<width$} {:>9} {:>9}", "age", "yes", "no").unwrap();
     for s in &report.shadow_age {
@@ -281,6 +342,7 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
         .unwrap();
         lower = p.through_days;
     }
+    out.push_str(&style.bold("\nHuman verdicts\n"));
     for (title, rows) in [
         ("top predicates", &report.human.top_predicates),
         ("source kind", &report.human.by_source_kind),
@@ -291,7 +353,6 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
             .max()
             .unwrap_or(0)
             .max(width);
-        out.push_str(&style.bold("\nHuman verdicts\n"));
         writeln!(
             out,
             "{title:<width$} {:>9} {:>9} {:>9}",

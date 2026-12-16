@@ -1,20 +1,22 @@
-//! Count the evidence on file without recomputing trust, resolving names or
+//! Count the evidence on file without changing trust, resolving names or
 //! comparing statements. Only predicate and episode source labels leave the store.
 
 use crate::{
     ladder::{HUMAN_VERDICT_SQL, KEY_SQL},
-    precheck::DURABLE_CLASSES,
+    precheck::{DURABLE_CLASSES, SINGLE_VALUED},
+    trust::{self, Measures, Tier},
     Result,
 };
 use rusqlite::{Connection, Row};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Serialize)]
 pub struct Evidence {
     pub routes: BTreeMap<&'static str, Tiers>,
     /// Subtotals of the undetermined route, keyed by the reason.
     pub undetermined: BTreeMap<&'static str, Tiers>,
+    pub tiers: ComputedTiers,
     pub all: Corroboration,
     pub llm: Corroboration,
     pub shadow_age: Vec<ShadowAge>,
@@ -41,6 +43,130 @@ impl Tiers {
     }
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct TierCounts {
+    pub unverified: usize,
+    pub repeated: usize,
+    pub confirmed: usize,
+}
+
+impl TierCounts {
+    fn add(&mut self, tier: Tier) {
+        match tier {
+            Tier::Unverified => self.unverified += 1,
+            Tier::Repeated => self.repeated += 1,
+            Tier::Confirmed => self.confirmed += 1,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Conflicts {
+    pub same_tier: usize,
+    pub different_tiers: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ComputedTiers {
+    pub total: TierCounts,
+    pub reviewed: TierCounts,
+    pub shadow: TierCounts,
+    pub by_extractor: BTreeMap<&'static str, TierCounts>,
+    pub top_predicates: Vec<(String, TierCounts)>,
+    pub conflicts: Conflicts,
+}
+
+fn extractor_family(extractor: &str) -> &'static str {
+    if extractor == "llm" || extractor.starts_with("llm:") {
+        "llm"
+    } else if trust::structured_extractor(extractor).is_some() {
+        "structured"
+    } else if crate::fact::is_aggregate_method(extractor) {
+        "aggregate"
+    } else {
+        "other"
+    }
+}
+
+// One entry per single-valued (subject, predicate). Compare against the
+// first value and tier so a three-way conflict still counts exactly once.
+struct Values {
+    first: (bool, String),
+    tier: Tier,
+    multiple: bool,
+    mixed: bool,
+}
+
+#[derive(Default)]
+struct TierReport {
+    counts: ComputedTiers,
+    predicates: BTreeMap<String, TierCounts>,
+    pairs: HashMap<(String, String), Values>,
+}
+
+impl TierReport {
+    fn add(
+        &mut self,
+        row: &Row<'_>,
+        predicate: &str,
+        extractor: &str,
+        shadow: bool,
+        tier: Tier,
+    ) -> Result<()> {
+        let c = &mut self.counts;
+        c.total.add(tier);
+        if shadow {
+            c.shadow.add(tier);
+        } else {
+            c.reviewed.add(tier);
+        }
+        c.by_extractor
+            .entry(extractor_family(extractor))
+            .or_default()
+            .add(tier);
+        self.predicates
+            .entry(predicate.to_owned())
+            .or_default()
+            .add(tier);
+        if SINGLE_VALUED.contains(&predicate) {
+            // Keep node ids distinct from literals. An absent object supplies no value.
+            if let Some(value) = row.get::<_, Option<String>>("value")? {
+                let value = (row.get("is_node")?, value);
+                self.pairs
+                    .entry((row.get("subject_id")?, predicate.to_owned()))
+                    .and_modify(|v| {
+                        v.multiple |= v.first != value;
+                        v.mixed |= v.tier != tier;
+                    })
+                    .or_insert(Values {
+                        first: value,
+                        tier,
+                        multiple: false,
+                        mixed: false,
+                    });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, all: &Corroboration) -> ComputedTiers {
+        for (predicate, _) in &all.top_predicates {
+            self.counts.top_predicates.push((
+                predicate.clone(),
+                self.predicates.remove(predicate).unwrap(),
+            ));
+        }
+        for values in self.pairs.into_values().filter(|v| v.multiple) {
+            if values.mixed {
+                self.counts.conflicts.different_tiers += 1;
+            } else {
+                self.counts.conflicts.same_tier += 1;
+            }
+        }
+        self.counts
+    }
+}
+
 // An auto decision has no record of which branch fired. Give counts for
 // the observable signals, keeping overlapping explanations out of the
 // definitive routes. In particular, today's class_ledger is not history.
@@ -55,12 +181,11 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
         return Ok(Known("shadow_minted"));
     }
     let decision = match row.get::<_, i64>("matches")? {
-        0 => match extractor {
-            "attendee" => Known("calendar_attendee"),
-            "cv" => Known("cv"),
-            "reflect" => Known("reflect"),
-            "npmi" => Known("npmi"),
-            "manual" => Known("manual"),
+        0 => match trust::structured_extractor(extractor) {
+            Some("attendee") => Known("calendar_attendee"),
+            Some(name) => Known(name),
+            None if extractor == "reflect" => Known("reflect"),
+            None if extractor == "npmi" => Known("npmi"),
             _ if row.get::<_, bool>("verified")? => Known("human_accepted"),
             _ => Undetermined(
                 "No matching candidate, user verification or recognized direct extractor.",
@@ -148,7 +273,8 @@ struct Cohort {
 }
 
 impl Cohort {
-    fn add(&mut self, predicate: &str, shadow: bool, episodes: usize, kinds: usize, days: usize) {
+    fn add(&mut self, predicate: &str, shadow: bool, m: &Measures) {
+        let (episodes, kinds, days) = (m.episodes, m.support.kinds, m.days);
         let c = &mut self.counts;
         c.episodes.add(episodes);
         c.kinds.add(kinds);
@@ -161,14 +287,11 @@ impl Cohort {
         let pred = self.predicates.entry(predicate.to_owned()).or_default();
         for counts in [&mut c.total, tier, pred] {
             counts.total += 1;
-            if kinds >= 2 {
-                counts.independent_kinds += 1;
-            } else if kinds == 1 && episodes >= 2 && days >= 2 {
-                counts.repeated += 1;
-            } else if episodes == 1 {
-                counts.single_sighting += 1;
-            } else {
-                counts.other += 1;
+            match m.corroboration {
+                Tier::Confirmed => counts.independent_kinds += 1,
+                Tier::Repeated => counts.repeated += 1,
+                Tier::Unverified if episodes == 1 => counts.single_sighting += 1,
+                Tier::Unverified => counts.other += 1,
             }
         }
     }
@@ -279,52 +402,28 @@ fn calibration(conn: &Connection) -> Result<Calibration> {
 
 /// One row per live fact. A candidate can merely corroborate an existing
 /// belief, so match the founding extractor and episode as well as the uid.
-/// Aggregate observations separately to keep multiple candidates from
-/// multiplying sightings. UNION also covers older facts with only a citation.
-///
-/// Support is counted the way `fact::recompute_confidence` counts it: an
-/// episode the agent or a probe wrote is the graph's own words coming back,
-/// and an aggregate method is one derivation, so neither is a sighting.
+/// Sightings are read separately, so a candidate join cannot multiply them.
 fn live_sql() -> String {
-    format!(
-        "
-WITH sightings AS (
-    SELECT id AS fact_id, episode_id FROM fact_current
-    WHERE episode_id IS NOT NULL AND {founding}
-    UNION
-    SELECT o.fact_id, o.episode_id FROM fact_observation o JOIN fact_current f ON f.id=o.fact_id
-    WHERE o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL AND {observed}
-), support AS (
-    SELECT s.fact_id, COUNT(*) AS episodes, COUNT(DISTINCT e.source) AS kinds,
-           COUNT(DISTINCT date(e.occurred_at)) AS days
-    FROM sightings s JOIN episode e ON e.id=s.episode_id
-    WHERE e.source NOT LIKE 'probe%' AND e.source NOT LIKE 'agent:%'
-    GROUP BY s.fact_id
-){LIVE_ROWS}",
-        founding = crate::fact::not_aggregate_expr("COALESCE(extractor,'')"),
-        observed = crate::fact::not_aggregate_expr("o.method"),
-    )
-}
-
-const LIVE_ROWS: &str = "
+    format!("
 SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
-       COALESCE(s.episodes,0), COALESCE(s.kinds,0), COALESCE(s.days,0),
-       julianday(?1) - julianday(f.ingested_at), t.ref_id IS NOT NULL,
+       f.id, f.subject_id, f.object_id IS NOT NULL AS is_node,
+       COALESCE(f.object_id, f.object_value) AS value,
+       julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
        EXISTS (SELECT 1 FROM class_ledger l
-               WHERE l.proposer=c.proposed_by AND l.predicate=json_extract(c.payload,'$.predicate')
+               WHERE l.proposer=COALESCE(c.proposed_by,'?') AND l.predicate={KEY_SQL}
                  AND (l.promoted_at IS NOT NULL OR l.rung <> 'staged')) AS ever_promoted,
        EXISTS (SELECT 1 FROM agent_verdict v WHERE v.candidate_id=c.id
                AND v.mechanism='verification' AND v.verdict='supported') AS supported,
        EXISTS (SELECT 1 FROM fact_observation o WHERE o.fact_id=f.id
                AND o.kind='verified' AND o.method='user' AND o.episode_id IS f.episode_id) AS verified
 FROM fact_current f
-LEFT JOIN support s ON s.fact_id=f.id
 LEFT JOIN retrieval_touch t ON t.kind='fact' AND t.ref_id=f.uid
 LEFT JOIN fact_candidate c ON c.fact_uid=f.uid AND c.status IN ('accepted','shadow')
     AND c.episode_id IS f.episode_id AND COALESCE(c.proposed_by,'candidate')=f.extractor
-GROUP BY f.id";
+GROUP BY f.id")
+}
 
 /// Pin one read snapshot and one clock across all three populations.
 pub fn report(conn: &Connection) -> Result<Evidence> {
@@ -336,6 +435,8 @@ pub fn report(conn: &Connection) -> Result<Evidence> {
 fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
     let mut routes = BTreeMap::<_, Tiers>::new();
     let mut undetermined = BTreeMap::<_, Tiers>::new();
+    let mut tiers = TierReport::default();
+    let mut sightings = trust::sightings(conn, None)?;
     let mut all = Cohort::default();
     let mut llm = Cohort::default();
     let mut shadow_age: Vec<_> = [None]
@@ -352,7 +453,10 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
         let predicate: String = row.get(0)?;
         let extractor: String = row.get(1)?;
         let shadow: bool = row.get(2)?;
-        let (episodes, kinds, days) = (row.get(3)?, row.get(4)?, row.get(5)?);
+        let id: i64 = row.get("id")?;
+        let trail = sightings.remove(&id).unwrap_or_default();
+        let measures = trust::measure(&trail, &extractor);
+        tiers.add(row, &predicate, &extractor, shadow, measures.support.tier)?;
         let name = match route(row, &extractor, &predicate, shadow)? {
             Route::Known(name) => name,
             Route::Undetermined(why) => {
@@ -361,13 +465,13 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             }
         };
         routes.entry(name).or_default().add(shadow);
-        all.add(&predicate, shadow, episodes, kinds, days);
+        all.add(&predicate, shadow, &measures);
         if extractor == "llm" {
-            llm.add(&predicate, shadow, episodes, kinds, days);
+            llm.add(&predicate, shadow, &measures);
         }
         if shadow {
-            let age: f64 = row.get(6)?;
-            let retrieved: bool = row.get(7)?;
+            let age: f64 = row.get("age")?;
+            let retrieved: bool = row.get("retrieved")?;
             for bucket in &mut shadow_age {
                 if bucket
                     .older_than_days
@@ -383,8 +487,9 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             }
         }
     }
+    let all = all.finish();
     Ok(Evidence {
-        routes, undetermined, all: all.finish(), llm: llm.finish(), shadow_age,
+        routes, undetermined, tiers: tiers.finish(&all), all, llm: llm.finish(), shadow_age,
         pending: pending(conn, now)?,
         human: calibration(conn)?,
         notes: &[
@@ -392,7 +497,8 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             "Durable and agent routes require no recorded ladder promotion for the class.",
             "Human acceptance includes confirmed shadows. Confirmation replaces the original status.",
             "Historical verdicts follow review --proposers, including legacy accepts without a reviewer.",
-            "Days use UTC episode dates. Other covers missing episodes and same-kind sightings without two dates.",
+            "Days use UTC episode dates. Kinds group sources by prefix. Repetition requires two dates and two origins.",
+            "Computed tiers are report-only. Owner verification or structured evidence can confirm even a single sighting.",
             "Pending contradictions take precedence over similarity. Retrieval is read for facts only; a pending candidate has none.",
         ],
     })
@@ -553,6 +659,29 @@ mod tests {
         let r = report(&conn).unwrap();
         assert_eq!(r.all.total.total, 6);
         assert_eq!(r.all.episodes.zero, 1);
+        let t = &r.tiers;
+        let live: usize = conn
+            .query_row("SELECT COUNT(*) FROM fact_current", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            t.total.unverified + t.total.repeated + t.total.confirmed,
+            live
+        );
+        assert_eq!(
+            (t.total.unverified, t.total.repeated, t.total.confirmed),
+            (2, 1, 3)
+        );
+        assert_eq!((t.reviewed.unverified, t.reviewed.confirmed), (1, 1));
+        assert_eq!(
+            (t.shadow.unverified, t.shadow.repeated, t.shadow.confirmed),
+            (1, 1, 2)
+        );
+        assert_eq!(
+            t.by_extractor["llm"].confirmed,
+            r.llm.total.independent_kinds
+        );
+        assert_eq!(t.by_extractor["llm"].repeated, r.llm.total.repeated);
+        assert_eq!(t.by_extractor["structured"].confirmed, 1);
         let llm = r.llm;
         assert_eq!(llm.total.total, 5);
         assert_eq!(llm.reviewed.single_sighting, 1);
@@ -565,6 +694,139 @@ mod tests {
         assert_eq!(llm.kinds.one, 3);
         assert_eq!(llm.days.one, 3);
         assert_eq!(llm.top_predicates[0].1.independent_kinds, 2);
+    }
+
+    #[test]
+    fn shared_trail_includes_citation_only_facts_attendees_and_episodeless_verification() {
+        let conn = fixture();
+        let cal = episode(&conn, "calendar.event", "2026-01-01");
+        let id = |extractor, value| {
+            let uid = sighting(&conn, extractor, value, Some(cal));
+            fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap().id
+        };
+        let legacy = id("llm", "legacy");
+        conn.execute("DELETE FROM fact_observation WHERE fact_id=?1", [legacy])
+            .unwrap();
+        let verified = id("llm", "owner");
+        fact::record_observation(&conn, verified, None, "verified", "user", None).unwrap();
+        let attended = id("llm", "meeting");
+        fact::record_observation(&conn, attended, Some(cal), "corroborated", "attendee", None)
+            .unwrap();
+        let derived = id("npmi", "derived");
+        let other = id("unknown", "other");
+        fact::record_observation(&conn, other, Some(cal), "corrected", "user", None).unwrap();
+        for (id, origins, tier) in [
+            (legacy, 1, Tier::Unverified),
+            (verified, 1, Tier::Confirmed),
+            (attended, 1, Tier::Confirmed),
+            (derived, 0, Tier::Unverified),
+            (other, 1, Tier::Unverified),
+        ] {
+            let support = trust::support_for(&conn, id).unwrap();
+            assert_eq!((support.origins, support.tier), (origins, tier));
+        }
+        let r = report(&conn).unwrap();
+        assert_eq!(r.all.episodes.one, 4);
+        assert_eq!(r.all.episodes.zero, 1);
+        assert_eq!(r.tiers.by_extractor["llm"].confirmed, 2);
+        assert_eq!(r.tiers.by_extractor["aggregate"].unverified, 1);
+        assert_eq!(r.tiers.by_extractor["other"].unverified, 1);
+    }
+
+    #[test]
+    fn report_collapses_daily_sources_and_session_copies_in_both_sections() {
+        let conn = fixture();
+        for (source, at, value) in [
+            ("bee.conversation", "2026-02-01", "daily"),
+            ("bee.daily", "2026-02-01", "daily"),
+            ("session.claude", "2026-02-01", "session"),
+            ("session.hermes", "2026-02-02", "session"),
+        ] {
+            let ep = episode(&conn, source, at);
+            conn.execute("UPDATE episode SET source_id='same' WHERE id=?1", [ep])
+                .unwrap();
+            sighting(&conn, "llm", value, Some(ep));
+        }
+        let r = report(&conn).unwrap();
+        assert_eq!(r.all.episodes.two, 2);
+        assert_eq!(r.all.kinds.one, 2);
+        assert_eq!(r.all.total.other, 2);
+        assert_eq!(r.tiers.total.unverified, 2);
+    }
+
+    #[test]
+    fn conflicts_count_pairs_once_for_distinct_live_literals_and_nodes() {
+        let conn = fixture();
+        for node in ["hidden-a", "hidden-b"] {
+            graph::upsert_node(&conn, &graph::Node::new(node, "org", node)).unwrap();
+            fact::assert_fact(
+                &conn,
+                "widget",
+                "works_at",
+                Some(node),
+                None,
+                "hidden-statement",
+                None,
+                None,
+                0.8,
+                "llm",
+            )
+            .unwrap();
+        }
+        for (value, extractor) in [
+            ("hidden-x", "llm"),
+            ("hidden-y", "llm"),
+            ("hidden-z", "manual"),
+        ] {
+            fact::assert_fact(
+                &conn,
+                "widget",
+                "has_role",
+                None,
+                Some(value),
+                "hidden-statement",
+                None,
+                None,
+                0.8,
+                extractor,
+            )
+            .unwrap();
+            sighting(&conn, extractor, value, None); // uses is multi-valued
+        }
+        let tiers = report(&conn).unwrap().tiers;
+        assert_eq!(
+            (tiers.conflicts.same_tier, tiers.conflicts.different_tiers),
+            (1, 1)
+        );
+        let json = serde_json::to_string(&tiers).unwrap();
+        assert!(!json.contains("hidden-") && !json.contains("widget"));
+        conn.execute(
+            "UPDATE fact SET valid_to='2026-02-02' WHERE object_value='hidden-z'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE fact SET object_value='hidden-x' WHERE object_value='hidden-y'",
+            [],
+        )
+        .unwrap();
+        let conflicts = report(&conn).unwrap().tiers.conflicts;
+        assert_eq!((conflicts.same_tier, conflicts.different_tiers), (1, 0));
+    }
+
+    #[test]
+    fn promotion_history_uses_the_ladder_fallback_key() {
+        let conn = fixture();
+        let id = propose(&conn, "agent:fixture", "widget", None);
+        fact::accept_candidate_opts(&conn, id, false, false).unwrap();
+        conn.execute(
+            "UPDATE fact_candidate SET payload=json_object('kind','fixture') WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO class_ledger(proposer,predicate,rung) VALUES ('agent:fixture','(fixture)','sampled')", []).unwrap();
+        let r = report(&conn).unwrap();
+        assert_eq!(r.routes["undetermined"].total, 1);
     }
 
     #[test]
@@ -684,6 +946,10 @@ mod tests {
         assert_eq!(r.llm.top_predicates.len(), 15);
         assert_eq!(r.llm.top_predicates[0].0, "relation_21");
         assert_eq!(r.llm.top_predicates[1].0, "relation_00");
+        assert_eq!(r.tiers.top_predicates.len(), 15);
+        assert_eq!(r.tiers.top_predicates[0].0, "relation_21");
+        assert_eq!(r.tiers.top_predicates[0].1.confirmed, 2);
+        assert_eq!(r.tiers.top_predicates[1].0, "relation_00");
         assert_eq!(r.human.top_predicates.len(), 20);
         assert_eq!(r.human.top_predicates[0].accepted, 2);
         assert_eq!(r.human.top_predicates[1].label, "relation_00");

@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.
+- `mecha-graph evidence` now counts unverified, repeated and confirmed
+  facts by stored tier, extractor family and the 15 most common predicates.
+  It also counts conflicts within and across evidence tiers for single-valued
+  predicates. These counts have no effect on which facts the graph accepts,
+  serves, ranks or expires. Its corroboration counts now group sources by
+  kind (the name before the first dot), so two sources of one kind no
+  longer count as independent.
+- `kg_upsert` marks a fact whose `source` names a structured importer
+  (`attendee`, `cv`, `manual`) as an agent's (`agent:<name>`), so a caller's
+  label cannot stand in for a structured source.
+- `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
+  over anything the caller sent. The evidence tiers give a stamped episode
+  no credit as a sighting, whatever `source` the caller named. Episodes
+  written before this change carry no stamp.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its

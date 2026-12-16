@@ -7,6 +7,40 @@ use crate::ids::{content_hash, new_uid};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+// An agent's summaries and the graph's probes cannot corroborate the graph.
+const OWN_PREFIXES: &[&str] = &["agent:", "probe"];
+
+pub(crate) fn own_source(source: &str) -> bool {
+    // Match SQLite LIKE's ASCII case folding in the existing support counts.
+    OWN_PREFIXES.iter().any(|prefix| {
+        source
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// `meta.via` on an episode an agent wrote through `kg_upsert`. The door
+/// stamps it over anything the caller sent: the caller also chooses `source`,
+/// so a source name alone cannot say who wrote the episode.
+pub const VIA_KEY: &str = "via";
+pub const VIA_AGENT_DOOR: &str = "kg_upsert";
+
+/// SQL over an `episode` aliased `e`: an agent wrote it through `kg_upsert`.
+pub(crate) fn agent_door_sql() -> String {
+    format!(
+        "(CASE WHEN json_valid(e.meta) THEN json_extract(e.meta,'$.{VIA_KEY}') END) IS '{VIA_AGENT_DOOR}'"
+    )
+}
+
+/// SQL counterpart for queries with episode aliased as e.
+pub(crate) fn own_source_sql() -> String {
+    OWN_PREFIXES
+        .iter()
+        .map(|p| format!("e.source LIKE '{p}%'"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Episode {
     #[serde(default)]
