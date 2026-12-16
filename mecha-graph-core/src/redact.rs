@@ -662,9 +662,9 @@ fn purge_one(
 }
 
 /// Does a sighting from this source move a fact's corroboration counter?
-/// The rule in `fact::assert_fact`: probe and agent evidence never does.
+/// Exclude probe and agent sources using the same rule as `episode::own_source_sql`.
 pub(crate) fn source_counts(source: &str) -> bool {
-    !(source.starts_with("probe") || source.starts_with("agent:"))
+    !crate::episode::own_source(source)
 }
 
 /// `retrieval_touch` and `event_log` rows naming an episode or its facts.
@@ -2066,9 +2066,9 @@ mod tests {
         assert_eq!((restored.0, restored.2), (2, 2));
         assert!((restored.1 - corroborated.1).abs() < 1e-9);
 
-        // An agent's sighting never moved the counter, so taking it back
-        // does not either.
-        let (a, _) = upsert_episode(&conn, &ep("agent:mecha", "s", "Ada, Westfield")).unwrap();
+        // Match SQLite's case folding when taking back an agent sighting
+        // that never moved the counter.
+        let (a, _) = upsert_episode(&conn, &ep("Agent:mecha", "s", "Ada, Westfield")).unwrap();
         assert_fact(
             &conn,
             "ada",
@@ -2083,7 +2083,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state(&conn).0, 2);
-        redact_source(&conn, "agent:mecha", "s", false).unwrap();
+        redact_source(&conn, "Agent:mecha", "s", false).unwrap();
         assert_eq!(state(&conn).0, 2);
     }
 

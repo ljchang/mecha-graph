@@ -202,11 +202,13 @@ fn render_tiers(out: &mut String, tiers: &mecha_graph_core::evidence::ComputedTi
             ("shadow", &tiers.shadow),
         ],
     );
+    out.push('\n');
     table(
         out,
         "extractor family",
         tiers.by_extractor.iter().map(|(&k, v)| (k, v)),
     );
+    out.push('\n');
     table(
         out,
         "top predicates",
@@ -306,6 +308,46 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
     out.push_str(&style.bold("\nComputed evidence tiers · live facts\n"));
     render_tiers(&mut out, &report.tiers);
 
+    out.push_str(&style.bold("\nworks_at: what a check could use\n"));
+    let w = &report.works_at;
+    writeln!(
+        out,
+        "{:<width$} {:>9} {:>12} {:>10} {:>10}",
+        "measure", "count", "unverified", "repeated", "confirmed"
+    )
+    .unwrap();
+    for (label, count, tiers) in [
+        ("facts", w.facts, Some(&w.by_tier)),
+        ("people", w.people, None),
+        ("orgs", w.orgs, None),
+        ("outside_population", w.outside_population, None),
+        ("outside_literal_object", w.outside_literal_object, None),
+        ("person_has_orcid", w.person_has_orcid, None),
+        ("person_has_email", w.person_has_email, None),
+        ("person_has_org_email", w.person_has_org_email, None),
+        ("person_has_no_key", w.person_has_no_key, None),
+        ("org_has_url", w.org_has_url, None),
+        ("org_has_no_key", w.org_has_no_key, None),
+        ("org_email_and_org_url", w.org_email_and_org_url, None),
+        (
+            "domain_agrees",
+            w.domain_agrees,
+            Some(&w.domain_agrees_by_tier),
+        ),
+        ("domain_disagrees", w.domain_disagrees, None),
+    ] {
+        write!(out, "{label:<width$} {count:>9}").unwrap();
+        if let Some(t) = tiers {
+            write!(
+                out,
+                " {:>12} {:>10} {:>10}",
+                t.unverified, t.repeated, t.confirmed
+            )
+            .unwrap();
+        }
+        out.push('\n');
+    }
+
     out.push_str(&style.bold("\nShadow facts · ever retrieved\n"));
     writeln!(out, "{:<width$} {:>9} {:>9}", "age", "yes", "no").unwrap();
     for s in &report.shadow_age {
@@ -367,8 +409,8 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
             )
             .unwrap();
         }
+        out.push('\n');
     }
-    out.push('\n');
     for note in report.notes {
         writeln!(out, "{note}").unwrap();
     }

@@ -4854,6 +4854,32 @@ mod tests {
         assert!(matches!(cli.command, Command::Evidence) && cli.json);
         let conn = db::open_memory().unwrap();
         graph::upsert_node(&conn, &graph::Node::new("fixture", "topic", "Widgetxyz")).unwrap();
+        for (id, kind, name) in [
+            ("hidden-person", "person", "Rowan Ellery"),
+            ("hidden-org", "org", "Westfield"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, name)).unwrap();
+        }
+        for (id, kind, value) in [
+            ("hidden-person", "email", "private-mail@unique-lab.test"),
+            ("hidden-person", "orcid", "private-orcid"),
+            ("hidden-org", "url", "https://unique-lab.test/private-path"),
+        ] {
+            graph::upsert_identifier(&conn, kind, value, id, "fixture").unwrap();
+        }
+        let uid = fact::assert_fact(
+            &conn,
+            "hidden-person",
+            "works_at",
+            Some("hidden-org"),
+            None,
+            "private-employment",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
         fact::assert_fact(
             &conn,
             "fixture",
@@ -4872,6 +4898,23 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(text.matches("Human verdicts").count(), 1);
         assert!(text.contains("Computed evidence tiers"));
+        assert!(text.contains("\n\nworks_at: what a check could use\n"));
+        for heading in ["extractor family", "top predicates", "source kind"] {
+            assert!(text.contains(&format!("\n\n{heading} ")));
+        }
+        let agrees = text
+            .lines()
+            .find(|line| line.starts_with("domain_agrees "))
+            .unwrap();
+        assert_eq!(
+            agrees.split_whitespace().collect::<Vec<_>>(),
+            ["domain_agrees", "1", "1", "0", "0"]
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["works_at"]["domain_agrees_by_tier"]
+                ["unverified"],
+            1
+        );
         assert_eq!(
             serde_json::to_value(&report).unwrap()["tiers"]["total"]["confirmed"],
             1
@@ -4883,7 +4926,17 @@ mod tests {
                     && output.contains("confirmed")
             );
             assert!(output.contains("manual") && output.contains("uses"));
-            assert!(!output.contains("Widgetxyz") && !output.contains("hidden-"));
+            for private in [
+                "Widgetxyz",
+                "hidden-",
+                "Rowan Ellery",
+                "Westfield",
+                "unique-lab.test",
+                "private-",
+                &uid,
+            ] {
+                assert!(!output.contains(private));
+            }
         }
     }
 
