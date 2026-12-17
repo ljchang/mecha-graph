@@ -403,7 +403,7 @@ pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> Ev
     let mut evidence_off = false;
     let measures = measure_facts(conn, Some(ids)).unwrap_or_else(|err| {
         evidence_off = true;
-        eprintln!("mecha-graph: measure_facts failed ({err}), treating facts as unverified");
+        read_warning!("mecha-graph: measure_facts failed ({err}), treating facts as unverified");
         HashMap::new()
     });
     let needs_quote: Vec<_> = ids
@@ -419,7 +419,7 @@ pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> Ev
     let mut quotes =
         quotes(conn, &needs_quote, policy == Quotes::IncludePrivate).unwrap_or_else(|err| {
             evidence_off = true;
-            eprintln!("mecha-graph: quotes failed ({err}), omitting excerpts");
+            read_warning!("mecha-graph: quotes failed ({err}), omitting excerpts");
             HashMap::new()
         });
     let by_id = ids

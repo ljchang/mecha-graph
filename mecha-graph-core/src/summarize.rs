@@ -91,6 +91,10 @@ pub fn summary_evidence(conn: &Connection, node_id: &str) -> Result<Option<Strin
     if !facts.is_empty() {
         out.push_str("\nKnown facts:\n");
         for f in &facts {
+            // Persisting a fallback tier would mark this summary fresh.
+            if f.evidence_off {
+                return Err(Error::EvidenceUnavailable);
+            }
             // Denials are marked structurally, not left to the model
             // noticing a "not" mid-sentence: a summary that inverts one
             // would assert the opposite of a recorded answer, and
@@ -172,6 +176,8 @@ pub fn refresh_summaries(
         match summarize_node(conn, chat, &id) {
             Ok(true) => report.refreshed += 1,
             Ok(false) => {}
+            // Local failure before generation. No server canary needed.
+            Err(e @ Error::EvidenceUnavailable) => report.errors.push(format!("{id}: {e}")),
             // Whose failure is it? Ask the server (`ChatClient::canary`): if
             // it cannot answer a trivial request either, every later node
             // would wait out the same timeout (900 s each) for the same
@@ -296,6 +302,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale_summary_nodes(&conn, 10).unwrap(), vec!["aim2"]);
+    }
+
+    #[test]
+    fn refresh_retries_unmeasured_facts_without_overwriting_the_summary() {
+        use crate::llm::test_http::{answer, stub_recording};
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("kiln", "project", "Kiln")).unwrap();
+        seed(&conn, "kiln", 3, "personal");
+        crate::fact::assert_fact(
+            &conn,
+            "kiln",
+            "uses",
+            None,
+            Some("clay"),
+            "Uses clay",
+            None,
+            None,
+            0.8,
+            "manual",
+        )
+        .unwrap();
+        let (url, requests) = stub_recording(vec![
+            answer(r#"{"summary":"Uses clay."}"#),
+            answer(r#"{"summary":"Bad replacement."}"#),
+        ]);
+        let chat = ChatClient::at(&url);
+        let read = || context::get_node_context(&conn, "kiln").unwrap().unwrap();
+        let report = refresh_summaries(&conn, &chat, 1).unwrap();
+        assert_eq!(report.refreshed, 1);
+        assert_eq!(read().summary, "Uses clay.");
+        assert!(read().summary_updated_at.is_some());
+        assert!(stale_summary_nodes(&conn, 1).unwrap().is_empty());
+
+        conn.execute_batch(
+            "UPDATE node_context SET summary_updated_at='2020-01-01';
+             DROP TABLE fact_observation",
+        )
+        .unwrap();
+        let report = refresh_summaries(&conn, &chat, 1).unwrap();
+        assert_eq!(read().summary, "Uses clay.");
+        assert_eq!(read().summary_updated_at.as_deref(), Some("2020-01-01"));
+        assert_eq!(stale_summary_nodes(&conn, 1).unwrap(), ["kiln"]);
+        assert_eq!((report.refreshed, report.errors.len()), (0, 1));
+        assert!(report.errors[0].contains("kiln"));
+        assert!(summary_evidence(&conn, "kiln").is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[test]

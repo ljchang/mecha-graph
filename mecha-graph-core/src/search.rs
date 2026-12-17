@@ -302,7 +302,14 @@ pub fn hybrid_facts(
     include_private: bool,
     k: usize,
 ) -> Result<Vec<FactHit>> {
-    let mut hits = fact_pool(conn, embedder, query, include_private, k)?;
+    let mut hits = fact_pool(
+        conn,
+        embedder,
+        query,
+        include_private,
+        k,
+        Quotes::for_read(include_private),
+    )?;
     rank_facts(&mut hits);
     hits.truncate(k);
     Ok(hits)
@@ -314,6 +321,7 @@ fn fact_pool(
     query: &str,
     include_private: bool,
     k: usize,
+    quotes: Quotes,
 ) -> Result<Vec<FactHit>> {
     let pool = k * 3;
     let bm25 = bm25_ranked(conn, "fts_fact", query, None, pool)?;
@@ -348,7 +356,7 @@ fn fact_pool(
             },
         )?
         .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-    fact::attach_evidence(conn, facts.values_mut(), Quotes::for_read(include_private));
+    fact::attach_evidence(conn, facts.values_mut(), quotes);
     Ok(hits
         .into_iter()
         .filter_map(|h| facts.remove(&h.id).map(|f| FactHit::new(f, h.score, h.via)))
@@ -357,6 +365,8 @@ fn fact_pool(
 
 #[derive(serde::Serialize)]
 pub struct Comparison {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     pub old: TierCounts,
     pub new: TierCounts,
     pub positions_changed: usize,
@@ -368,7 +378,8 @@ pub struct Comparison {
 /// touching the demand ledger, or exposing identifiers to the caller.
 pub fn compare_facts(conn: &Connection, query: &str, k: usize) -> Result<Comparison> {
     const OLD_SHADOW_WEIGHT: f64 = 0.8;
-    let mut hits = fact_pool(conn, None, query, false, k)?;
+    let mut hits = fact_pool(conn, None, query, false, k, Quotes::Omit)?;
+    let evidence_off = hits.iter().any(|hit| hit.fact.evidence_off);
     let mut old: Vec<_> = hits
         .iter()
         .map(|h| {
@@ -395,6 +406,7 @@ pub fn compare_facts(conn: &Connection, query: &str, k: usize) -> Result<Compari
     let previous: std::collections::HashSet<_> = old.iter().map(|h| h.0).collect();
     let current: std::collections::HashSet<_> = hits.iter().map(|h| h.id).collect();
     Ok(Comparison {
+        evidence_off,
         old: before,
         new: after,
         positions_changed: old.iter().zip(&hits).filter(|(a, b)| a.0 != b.id).count(),
@@ -884,7 +896,8 @@ mod serving_tests {
         let conn = fixture();
         let shadow = add_shadow(&conn);
         let accepted = add(&conn, "glaze samples", None, "llm");
-        let mut hits = super::fact_pool(&conn, None, "glaze", false, 2).unwrap();
+        let mut hits =
+            super::fact_pool(&conn, None, "glaze", false, 2, crate::trust::Quotes::Omit).unwrap();
         for hit in &mut hits {
             hit.score = 1.0;
         }

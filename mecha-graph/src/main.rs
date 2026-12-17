@@ -1993,10 +1993,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             } else {
                 println!("old_confirmed old_repeated old_unverified new_confirmed new_repeated new_unverified positions_changed entered left");
                 for r in rows {
-                    println!("{} {} {} {} {} {} {} {} {}",
+                    println!("{} {} {} {} {} {} {} {} {}{}",
                         r.old.confirmed, r.old.repeated, r.old.unverified,
                         r.new.confirmed, r.new.repeated, r.new.unverified,
-                        r.positions_changed, r.entered, r.left);
+                        r.positions_changed, r.entered, r.left,
+                        if r.evidence_off { " evidence_off=true" } else { "" });
                 }
             }
         }

@@ -416,7 +416,7 @@ impl Embedder {
                 Ok(v) => {
                     // Position and sizes only, never the passage: this lands
                     // in the nightly log, and the writer reports the row id.
-                    eprintln!(
+                    read_warning!(
                         "embed: input {} of {total} refused as too long; kept its first {keep} \
                          of {original} chars ({:.0}%) after {cut} cut(s)",
                         index + 1,

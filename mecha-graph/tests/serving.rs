@@ -2,8 +2,7 @@ use mecha_graph_core::{db, fact, graph};
 use serde_json::json;
 use std::process::Command;
 
-#[test]
-fn compare_only_emits_counts_and_preserves_the_database() {
+fn compare_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fixture.db");
     let queries = dir.path().join("queries.txt");
@@ -30,15 +29,24 @@ fn compare_only_emits_counts_and_preserves_the_database() {
             .unwrap();
         }
     }
+    dir
+}
+
+fn compare(dir: &tempfile::TempDir, format: &str) -> std::process::Output {
+    let queries = dir.path().join("queries.txt");
+    let file = queries.to_str().unwrap();
+    cli(
+        &dir.path().join("fixture.db"),
+        &["evidence-compare", format, "--k", "1", "--queries", file],
+    )
+}
+
+#[test]
+fn compare_only_emits_counts_and_preserves_the_database() {
+    let dir = compare_fixture();
+    let db = dir.path().join("fixture.db");
     let before = std::fs::read(&db).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
-        .arg("--db")
-        .arg(&db)
-        .args(["evidence-compare", "--json", "--k", "1", "--queries"])
-        .arg(queries)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{:?}", result.stderr);
+    let result = compare(&dir, "--json");
     assert_eq!(std::fs::read(&db).unwrap(), before);
     let empty = json!({"confirmed":0,"repeated":0,"unverified":0});
     assert_eq!(
@@ -48,6 +56,33 @@ fn compare_only_emits_counts_and_preserves_the_database() {
             {"old":empty,"new":empty,"positions_changed":0,"entered":0,"left":0}
         ])
     );
+
+    // The quote query depends on fact_candidate. Counting tiers must not run it.
+    db::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE fact_candidate")
+        .unwrap();
+    let counts = compare(&dir, "--json");
+    assert_eq!(counts.stdout, result.stdout);
+    assert!(!String::from_utf8_lossy(&counts.stderr).contains("quotes failed"));
+}
+
+#[test]
+fn compare_marks_only_unmeasured_queries() {
+    let dir = compare_fixture();
+    let conn = db::open(&dir.path().join("fixture.db")).unwrap();
+    let json =
+        || serde_json::from_slice::<serde_json::Value>(&compare(&dir, "--json").stdout).unwrap();
+    let text = || String::from_utf8(compare(&dir, "--text").stdout).unwrap();
+    assert!(json()[0].get("evidence_off").is_none());
+    assert!(!text().contains("evidence_off"));
+    conn.execute_batch("DROP TABLE fact_observation").unwrap();
+    let rows = json();
+    assert_eq!(rows[0]["evidence_off"], true);
+    assert!(rows[1].get("evidence_off").is_none());
+    let text = text();
+    assert!(text.lines().nth(1).unwrap().contains("evidence_off"));
+    assert!(!text.lines().nth(2).unwrap().contains("evidence_off"));
 }
 
 fn cli(db: &std::path::Path, args: &[&str]) -> std::process::Output {

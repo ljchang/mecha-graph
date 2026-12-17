@@ -107,7 +107,7 @@ pub fn flag_pack(conn: &Connection, pack: &mut ContextPack, include_private: boo
         .collect();
     let evidence = crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::Omit)
         .unwrap_or_else(|err| {
-            eprintln!(
+            read_warning!(
                 "mecha-graph: flag evidence lookup failed ({err}), treating facts as unverified"
             );
             crate::trust::EvidenceBatch {

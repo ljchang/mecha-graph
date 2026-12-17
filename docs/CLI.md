@@ -64,6 +64,8 @@ order. `old` and `new` count the evidence tiers among the first k facts.
 `positions_changed` counts slots containing a different fact, including
 replacements. `entered` and `left` count changes in membership. The command
 prints no queries, names, ids or statements and records no retrievals.
+It skips quote retrieval. If measurement fails for a query, its row carries
+`evidence_off=true` and the unverified counts represent unknown support.
 
 ## Curate — the review loop
 

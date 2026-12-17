@@ -345,7 +345,7 @@ pub(crate) fn warn_once(key: &str, msg: impl FnOnce() -> String) {
         .map(|mut s| s.insert(key.to_string()))
         .unwrap_or(true);
     if first {
-        eprintln!("{}", msg());
+        read_warning!("{}", msg());
     }
 }
 

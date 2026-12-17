@@ -66,12 +66,16 @@ fn main() {
     }
 }
 
+const FACT_EVIDENCE: &str = "For each fact, `evidence_tier` measures independent support in the graph \
+    (unverified, repeated, confirmed), `quote` shows the cited passage without proving the claim true, \
+    and `evidence_off` means the tier could not be computed, so `unverified` means unknown.";
+
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "kg_search",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Search the personal knowledge graph. Routes the query (entity detection → filter → rank) and returns a token-bounded context pack. `#tag` tokens in the query filter to episodes the user hand-tagged with ALL of those tags (e.g. '#recommendation restaurants'); a tag-only query lists that tag's episodes newest-first. If `ambiguous` is non-empty, ask the user which entity they meant instead of guessing. If `flags` is non-empty (contradiction | denial | staleness, ≤2), the pack itself is warning you about what it serves — weigh the flagged facts accordingly and surface the issue to the user when it changes the answer. If `vector_search_off` is present, the pack was ranked by keywords alone because the stored embeddings do not match the configured model: a thin or empty result may be a retrieval gap rather than an absence, so say so when it matters. If `evidence_off` is true, evidence measurement or quote retrieval failed. Unknown support defaults to unverified and excerpts may be missing.",
+            "description": format!("Search the personal knowledge graph. Routes the query (entity detection → filter → rank) and returns a token-bounded context pack. `#tag` tokens in the query filter to episodes the user hand-tagged with ALL of those tags (e.g. '#recommendation restaurants'); a tag-only query lists that tag's episodes newest-first. If `ambiguous` is non-empty, ask the user which entity they meant instead of guessing. If `flags` is non-empty (contradiction | denial | staleness, ≤2), the pack itself is warning you about what it serves — weigh the flagged facts accordingly and surface the issue to the user when it changes the answer. If `vector_search_off` is present, the pack was ranked by keywords alone because the stored embeddings do not match the configured model: a thin or empty result may be a retrieval gap rather than an absence, so say so when it matters. {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -93,7 +97,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_entity",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Resolve a name/alias/email to an entity and return its current facts, per-channel interaction recency, scope context, recent episodes, `sources` — which episode sources cover this entity, how many episodes each holds and over what span — and `tasks`, this entity's board split into `open` and `closed`. Multiple matches are returned for disambiguation. Facts carry a `polarity`: 'negative' is a recorded denial — this was already asked and answered no, so treat it as settled and do not propose it again. Each task's `about` links carry `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses (`unreviewed: true`) and check evidence separately. Direct MCP links start unverified.",
+            "description": format!("Resolve a name/alias/email to an entity and return its current facts, per-channel interaction recency, scope context, recent episodes, `sources` — which episode sources cover this entity, how many episodes each holds and over what span — and `tasks`, this entity's board split into `open` and `closed`. Multiple matches are returned for disambiguation. Facts carry a `polarity`: 'negative' is a recorded denial — this was already asked and answered no, so treat it as settled and do not propose it again. Each task's `about` links carry `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses (`unreviewed: true`) and check evidence separately. Direct MCP links start unverified. {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -105,7 +109,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_verify",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Check what the graph BELIEVES against what its evidence actually says — deterministic dereference, no model in the loop. Give a `node` (name/alias/id) for every live claim about it, or a `fact` uid for one. Each verdict is one of: supported (a cited episode literally contains the claim), rederived (a computed claim recomputed from current data and still holds), refuted (a computed claim whose basis has collapsed), contradicted (two live values where one is allowed), denied (a live negation contests it), stale (past its predicate's half-life), residue (evidence exists but does not literally match — PARAPHRASE OR ERROR, needs a reader, NOT a refutation), unrooted (cites nothing), unverifiable (cited evidence is gone), missing. Use it before trusting a fact you are about to act on, and before proposing a correction. Note the division of labour: `residue` is the graph handing the question to you, not an answer.",
+            "description": format!("Check what the graph BELIEVES against what its evidence actually says — deterministic dereference, no model in the loop. Give a `node` (name/alias/id) for every live claim about it, or a `fact` uid for one. Each verdict is one of: supported (a cited episode literally contains the claim), rederived (a computed claim recomputed from current data and still holds), refuted (a computed claim whose basis has collapsed), contradicted (two live values where one is allowed), denied (a live negation contests it), stale (past its predicate's half-life), residue (evidence exists but does not literally match — PARAPHRASE OR ERROR, needs a reader, NOT a refutation), unrooted (cites nothing), unverifiable (cited evidence is gone), missing. Use it before trusting a fact you are about to act on, and before proposing a correction. Note the division of labour: `residue` is the graph handing the question to you, not an answer. {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -138,7 +142,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_shadow_queue",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The surfaced-verdict queue (review-on-use): live UNREVIEWED (shadow) facts that are about to matter — each with the reasons it surfaced (contradicts a reviewed fact / was served in a context pack N times / spot-check of a sampled class). Shadow facts are already retrievable, rank-discounted and labeled 'unreviewed'; this queue is what a human should look at next. Read-only, and deliberately so: show the owner what surfaced, but the verdict itself (confirm/refute) is a human act on a human surface — `mecha-graph shadow --confirm/--refute` or the TUI.",
+            "description": format!("The surfaced-verdict queue (review-on-use): live UNREVIEWED (shadow) facts that are about to matter — each with the reasons it surfaced (contradicts a reviewed fact / was served in a context pack N times / spot-check of a sampled class). Shadow facts are already retrievable, rank-discounted and labeled 'unreviewed'; this queue is what a human should look at next. Read-only, and deliberately so: show the owner what surfaced, but the verdict itself (confirm/refute) is a human act on a human surface — `mecha-graph shadow --confirm/--refute` or the TUI. {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -165,7 +169,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_timeline",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Bi-temporal history for an entity, including superseded facts and episode timeline. Set `include_private` to true to include private facts and episodes (default false).",
+            "description": format!("Bi-temporal history for an entity, including superseded facts and episode timeline. Set `include_private` to true to include private facts and episodes (default false). {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -222,7 +226,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_related",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Bounded graph neighborhood around a node: 1-2 hops over current facts.",
+            "description": format!("Bounded graph neighborhood around a node: 1-2 hops over current facts. {FACT_EVIDENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3318,18 +3322,38 @@ mod serving_tests {
     }
 
     #[test]
-    fn timeline_description_mentions_private_opt_in() {
+    fn fact_descriptions_explain_evidence_and_timeline_private_opt_in() {
         let tools = tool_definitions();
-        let timeline = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "kg_timeline")
-            .unwrap();
-        assert!(timeline["description"]
-            .as_str()
-            .unwrap()
-            .contains("include_private"));
+        for name in [
+            "kg_search",
+            "kg_entity",
+            "kg_timeline",
+            "kg_related",
+            "kg_verify",
+            "kg_shadow_queue",
+        ] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.ends_with(FACT_EVIDENCE), "{name}");
+            if name == "kg_timeline" {
+                assert!(description.contains("include_private"));
+            }
+        }
+        for term in [
+            "evidence_tier",
+            "quote",
+            "evidence_off",
+            "independent support",
+            "cited passage",
+            "unknown",
+        ] {
+            assert!(FACT_EVIDENCE.contains(term), "missing {term}");
+        }
     }
 
     #[test]
