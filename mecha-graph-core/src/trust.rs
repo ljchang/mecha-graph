@@ -70,6 +70,7 @@ pub fn origin_key(s: &Sighting) -> Option<String> {
 fn origin(s: &Sighting, day: Option<NaiveDate>) -> Option<String> {
     if !matches!(s.kind.as_str(), "asserted" | "corroborated")
         || episode::own_source(&s.source)
+        || episode::own_source(&s.method)
         || fact::is_aggregate_method(&s.method)
     {
         return None;
@@ -149,13 +150,22 @@ pub(crate) fn measure(sightings: &[Sighting], extractor: &str) -> Measures {
     }
 }
 
+/// A proposal can carry its provenance only in the method, with no episode.
+pub(crate) fn sighting_method_sql(method: &str) -> String {
+    format!(
+        "{} AND {}",
+        episode::not_own_sql(method),
+        fact::not_aggregate_expr(method)
+    )
+}
+
 /// The episode and method must both be independent evidence. The caller
 /// supplies a SQL method expression and aliases the episode as `e`.
 pub(crate) fn sighting_sql(method: &str) -> String {
     format!(
         "{} AND {}",
         episode::can_corroborate_sql(),
-        fact::not_aggregate_expr(method)
+        sighting_method_sql(method)
     )
 }
 
@@ -321,6 +331,8 @@ mod tests {
             ("agent:fixture", "llm", "asserted"),
             ("probe.web", "llm", "corroborated"),
             ("probe", "attendee", "asserted"),
+            ("note", "Agent:fixture", "asserted"),
+            ("note", "probe.web", "corroborated"),
             ("slack.thread", "npmi", "asserted"),
             ("calendar.event", "linker:knn", "corroborated"),
             ("bee.daily", "rule:fixture", "corroborated"),

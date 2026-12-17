@@ -1822,6 +1822,40 @@ mod tests {
     }
 
     #[test]
+    fn an_episodeless_agent_proposal_cannot_supply_its_own_shadow_prior() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("p1", "person", "Fixture One")).unwrap();
+        let result = kg_upsert(
+            &conn,
+            &json!({
+                "kind": "fact", "source": "agent:fixture", "subject": "Fixture One",
+                "predicate": "uses", "object_value": "kiln",
+                "statement": "Fixture One uses a kiln.", "confidence": 0.99
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "staged");
+        let report = mecha_graph_core::precheck::precheck_pending(&conn, None, false).unwrap();
+        assert_eq!(report.shadow_minted, 1);
+        let uid: String = conn
+            .query_row(
+                "SELECT fact_uid FROM fact_candidate WHERE id=?1 AND status='shadow'",
+                [result["candidate_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let f = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert!(f.is_shadow());
+        assert_eq!(f.episode_id, None);
+        assert_eq!(f.extractor.as_deref(), Some("agent:fixture"));
+        assert_eq!(
+            fact::observations_for_fact(&conn, &uid).unwrap()[0].confidence,
+            Some(0.99)
+        );
+        assert_eq!((f.observation_count, f.confidence), (0, 0.5));
+    }
+
+    #[test]
     fn a_caller_cannot_name_itself_a_structured_source() {
         for name in ["manual", "cv", "attendee", "maildomain"] {
             let conn = open_memory().unwrap();

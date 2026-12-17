@@ -92,7 +92,7 @@ default database. See docs/ARCHITECTURE.md, "Boundaries".
 | `decay` | Re-derive every co-occurrence belief; close the ones whose statistic collapsed (valid time only — decay is not error), refresh drifted numbers, alarm on input-set collapse. Nightly. |
 | `verify` | The deterministic verifier tier: dereference a claim's provenance and report what the rows actually say. A lexical miss is residue for a model to judge — never a refutation by itself. |
 | `probe-targets` | Rank entities by demand × slot-gaps × staleness (SQL only). Feeds the gossip harness. |
-| `recompute-confidence` | Re-derive stored confidence from the observation history. |
+| `recompute-confidence` | Re-derive stored confidence from the observation history. The command does not backfill historical `observation_count` values on existing rows. |
 | `invalidate-phantoms` | One-shot repair: retract co-occurrence beliefs with zero remaining support. |
 | `repair-parents` | Survey tasks filed under a node that is never a parent (a person, the agent, a place, another task, a parent whose row is gone), marking a filing under a place or an event *plausible*, and list tasks detached earlier and not re-filed. `--apply` detaches the slips, recording where each was on the task node, and keeps the plausible ones unless `--include-plausible`; `task-project <task> <its parent's id>` marks a plausible filing as meant and takes it off the survey. Nightly as a survey; `stats` alerts on the slips. |
 | `task-project <task> [<parent>]` | Re-file a task under a container by name or node id, clear its parent with `""`, or with no parent print where it is filed and every detachment recorded on it. |

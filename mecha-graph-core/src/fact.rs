@@ -296,7 +296,8 @@ fn counts_as_new(
     method: &str,
 ) -> Result<bool> {
     let Some(eid) = episode_id else {
-        return Ok(true); // preserve episodeless assertions
+        // Preserve the per-assertion count unless the method marks our own writing.
+        return Ok(!crate::episode::own_source(method));
     };
     Ok(conn.query_row(
         &format!(
@@ -305,7 +306,7 @@ fn counts_as_new(
                  WHERE o.fact_id=?1 AND o.episode_id=?2
                    AND o.kind IN ('asserted','corroborated') AND {independent}))",
             sighting = crate::trust::sighting_sql("?3"),
-            independent = not_aggregate("o"),
+            independent = crate::trust::sighting_method_sql("o.method"),
         ),
         params![fact_id, eid, method],
         |r| r.get(0),
@@ -357,7 +358,7 @@ pub struct Observation {
     pub kind: String,
     pub method: String,
     /// Declared confidence at this sighting (V011); the founding
-    /// 'asserted' value can anchor the prior when the episode is eligible.
+    /// 'asserted' value can anchor the prior when its provenance allows it.
     pub confidence: Option<f64>,
 }
 
@@ -831,13 +832,7 @@ pub fn is_aggregate_method(method: &str) -> bool {
             .any(|p| method.starts_with(p))
 }
 
-/// SQL fragment excluding aggregate-method rows from a support count.
-/// Kept as one string so every consumer of the trail shares the rule.
-fn not_aggregate(alias: &str) -> String {
-    not_aggregate_expr(&format!("{alias}.method"))
-}
-
-/// The same rule over any SQL expression that yields a method or an
+/// Exclude aggregate methods from support counts given a method or an
 /// extractor name (a fact's founding citation carries no observation row
 /// to alias).
 pub(crate) fn not_aggregate_expr(expr: &str) -> String {
@@ -938,9 +933,9 @@ pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
                   + (SELECT COUNT(*) FROM fact_observation o
                      WHERE o.fact_id = ?1 AND o.episode_id IS NULL
                        AND o.kind IN ('asserted','corroborated')
-                       AND {agg})",
+                       AND {independent})",
             sighting = crate::trust::sighting_sql("o.method"),
-            agg = not_aggregate("o")
+            independent = crate::trust::sighting_method_sql("o.method"),
         ),
         params![fact_id],
         |r| r.get(0),
@@ -969,15 +964,18 @@ pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
         match class_prior(conn, extractor.as_deref().unwrap_or("?"), &predicate)? {
             Some(prior) => prior,
             None => {
-                // Founding declared confidence, else uninformative.
+                // A derivation can declare a prior without adding a sighting.
+                // An agent's own number can do neither, even without an episode.
                 let c0: Option<f64> = conn
                     .query_row(
                         &format!(
                             "SELECT o.confidence FROM fact_observation o
                              LEFT JOIN episode e ON e.id=o.episode_id
                              WHERE o.fact_id=?1 AND o.kind='asserted'
+                               AND {}
                                AND (o.episode_id IS NULL OR ({}))
                              ORDER BY o.id LIMIT 1",
+                            crate::episode::not_own_sql("o.method"),
                             crate::episode::can_corroborate_sql()
                         ),
                         params![fact_id],
@@ -1120,9 +1118,9 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
 /// the bottom.
 ///
 /// The narrower rule fixes all five at once and changes what none of them
-/// used to show. Ordering is why it matters: nothing writes `weight` and a
-/// fresh fact has `observation_count = 1`, so this collapses to newest-first
-/// and a bulk producer takes the whole window.
+/// used to show. Nothing writes `weight`, and fresh facts start with zero
+/// or one observation. Ties go newest-first, so a bulk producer can take
+/// the whole window.
 ///
 /// Asking a TASK for its own facts still returns its `about` — there the
 /// association is the subject of the question, not noise crowding it out.
@@ -3204,6 +3202,48 @@ mod tests {
     }
 
     #[test]
+    fn own_methods_cannot_claim_an_imported_episode_or_an_owners_assertion() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash)
+             VALUES ('one', 'note', 'one', 'fixture', '2026-01-01', 'hash')",
+            [],
+        )
+        .unwrap();
+        let ep = conn.last_insert_rowid();
+        let claim = |object, episode, method| {
+            let uid = assert_fact(
+                &conn,
+                "nadia",
+                "uses",
+                None,
+                Some(object),
+                "Uses a tool.",
+                episode,
+                None,
+                0.9,
+                method,
+            )
+            .unwrap();
+            get_fact_by_uid(&conn, &uid).unwrap().unwrap()
+        };
+        for owner in ["manual", "user"] {
+            let f = claim(owner, None, owner);
+            assert_eq!(f.observation_count, 1);
+            assert!(f.confidence > 0.9);
+            let echo = claim(owner, None, "probe.web");
+            assert_eq!((echo.observation_count, echo.confidence), (1, f.confidence));
+        }
+        let f = claim("kiln", Some(ep), "Agent:fixture");
+        assert_eq!((f.observation_count, f.confidence), (0, 0.5));
+        assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 0);
+        let seen = claim("kiln", Some(ep), "llm");
+        assert_eq!(seen.observation_count, 1);
+        assert!(seen.confidence > f.confidence);
+        assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 1);
+    }
+
+    #[test]
     fn stamped_founder_has_provenance_but_no_support() {
         let conn = setup();
         let ep = stamped_episode(&conn);
@@ -4188,6 +4228,6 @@ mod tests {
         assert!(!alias_worthy("they"));
         assert!(!alias_worthy("it"));
         assert!(!alias_worthy("the department"));
-        assert!(alias_worthy("John Kulvicki"));
+        assert!(alias_worthy("Rowan Ellery"));
     }
 }

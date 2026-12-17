@@ -80,10 +80,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fact assertions, restatement folds and confidence recomputation now
-  exclude episodes stamped by `kg_upsert` even under an importer's name.
-  Agent and probe episodes retain provenance and supply zero observations.
-  Redaction and undo follow the same rule.
+- Episodes stamped by `kg_upsert` and observations with an `agent:` or
+  `probe` prefix on the episode source or method supply neither support
+  nor a founding prior. This includes episodeless `agent:<name>` proposals.
+  The trail keeps their provenance. Redaction and undo use the same
+  support rule when adjusting counts.
+- Precheck now records exact and semantic duplicates of live facts in
+  the observation trail. As with restatement folds, it counts only new
+  eligible sightings and recomputes confidence. Existing counters are
+  historical and receive no backfill.
+- Health includes live LLM facts with zero or one observation in
+  `llm_only_facts`.
 - **The 08:00 precheck (`nightly-mecha.sh`) now sees last night's facts.**
   `nightly.sh` embeds before its own precheck, so everything that pass
   minted or accepted had no vector until the next night, and the morning

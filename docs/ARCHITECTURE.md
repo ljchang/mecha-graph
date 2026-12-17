@@ -106,9 +106,11 @@ both, embed the sentence, walk the triple.
   and "what did I believe in March" separately. Supersede, never delete.
 - **Predicates are a controlled vocabulary** (with an alias table), or
   `works_on`/`working_on`/`is_working_on` become three relations.
-- `observation_count` counts distinct supporting episodes on assertion
-  and restatement. The observation trail also preserves sightings that
-  supply no support. Assertions without an episode keep their own count.
+- On assertion, fold or duplicate of a live fact, `observation_count`
+  counts each supporting episode once. Assertions without an episode
+  count individually unless the method marks agent or probe writing.
+  This preserves the owner's `manual` and `user` assertions. The trail
+  also records observations that supply no support.
 - Episode-backed facts cite their source episode. A structured assertion
   from a node identifier, such as a mail-domain affiliation, records its
   extractor and observation without inventing an episode.
@@ -236,8 +238,9 @@ the first dot gives the source kind. Owner verification, structured
 evidence (`trust::is_structured_extractor` or a calendar attendee observation)
 or two source kinds confirm a fact. One kind needs
 two dates and two origins for repeated support. The rest are unverified.
-Aggregate derivations provide no sightings, and neither does an episode
-whose source marks it as agent or probe writing (`episode::own_source`).
+Aggregate derivations provide no sightings. The report also excludes
+episodes stamped by `kg_upsert` and observations whose method or episode
+source marks them as agent or probe writing (`episode::own_source`).
 Computed tiers never change acceptance, serving, ranking or expiry.
 
 `mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
@@ -295,16 +298,24 @@ Every episode the tool writes gets `meta.via = "kg_upsert"`
 value. `trust::sightings` gives a stamped episode no credit whatever
 `source` the caller named. For a fact whose `source` names a structured
 importer (`trust::is_structured_extractor`), the door stores the extractor
-as `agent:<name>`. Every new agent write door must do both.
+as `agent:<name>`. Other fact proposals keep the caller's source label,
+so identifying an episodeless agent proposal depends on its prefix.
+Every new agent write door must stamp episodes and protect importer names.
 
-The evidence report, `fact::assert_fact`, `precheck::fold_observation` and
-`fact::recompute_confidence` share the same episode filter. A stamped
-episode or one with an `agent:` or `probe` source prefix supplies no
-corroboration. Its citation, declared confidence and sensitivity remain
-on file. A fact founded on such an episode starts at zero observations.
-Without a user verification or class prior its confidence starts at the
-uninformative prior (0.5). Redaction and undo apply the same filter when
-adjusting counts. Existing rows are not rewritten.
+The evidence report, fact assertions and confidence recomputation share
+the sighting rules in `trust`. A stamped episode or an `agent:` or `probe`
+prefix on either the episode source or the observation method excludes
+the observation from support. The method check applies even without an
+episode. The trail keeps the declared confidence, but it cannot set the
+founding prior. A fact founded this way starts at zero observations and,
+without user verification or a class prior, confidence 0.5.
+
+Precheck records restatement folds and both exact and semantic duplicates
+of live facts as corroborations. Duplicates keep the candidate's method.
+Only a new eligible sighting increments the counter, and precheck
+recomputes confidence from the trail. Redaction and undo use the same
+filter when adjusting counts. On existing rows, `observation_count` is
+historical and `mecha-graph recompute-confidence` does not backfill it.
 
 ## Retrieval — filter first, rank second
 

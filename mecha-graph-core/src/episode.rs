@@ -25,18 +25,23 @@ pub(crate) fn own_source(source: &str) -> bool {
 pub const VIA_KEY: &str = "via";
 pub const VIA_AGENT_DOOR: &str = "kg_upsert";
 
+/// The same prefixes mark an episode's source and an observation's method.
+pub(crate) fn not_own_sql(expr: &str) -> String {
+    OWN_PREFIXES
+        .iter()
+        .map(|p| format!("{expr} NOT LIKE '{p}%'"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// A supporting episode (aliased `e`) must pass both provenance checks.
 /// Legacy metadata can be absent or malformed. Only an actual stamp excludes it.
 pub(crate) fn can_corroborate_sql() -> String {
-    let own = OWN_PREFIXES
-        .iter()
-        .map(|p| format!("e.source LIKE '{p}%'"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
     format!(
-        "e.id IS NOT NULL AND NOT ({own}) AND
+        "e.id IS NOT NULL AND {} AND
          (CASE WHEN json_valid(e.meta) THEN json_extract(e.meta,'$.{VIA_KEY}') END)
-         IS NOT '{VIA_AGENT_DOOR}'"
+         IS NOT '{VIA_AGENT_DOOR}'",
+        not_own_sql("e.source")
     )
 }
 

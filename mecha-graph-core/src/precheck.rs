@@ -3,8 +3,8 @@
 //! graph already holds, or repeats within the queue itself — neither needs a
 //! human. This pass:
 //!
-//! 1. auto-rejects duplicates of live facts (and bumps the existing fact's
-//!    `observation_count` — a re-observation is evidence, not noise),
+//! 1. auto-rejects duplicates of live facts and records the sighting,
+//!    counting only new independent support,
 //! 2. auto-rejects duplicates within the queue (first occurrence survives),
 //! 3. detects semantic duplicates via embeddings when ollama is up
 //!    (candidates are compared against same-subject live facts; ≥ the dup
@@ -377,26 +377,46 @@ fn resolve_unique(conn: &Connection, name: &str) -> Result<Option<String>> {
     }
 }
 
-/// A fold is a corroboration, so it does everything `fact::propose`'s
-/// re-sighting path does, not a subset of it:
-/// - every sighting is recorded as a `fact_observation` row;
-/// - the counter moves only for a NEW episode from a non-agent source — a
-///   prompt-version bump re-reads the same episode, and the same evidence
-///   read twice is not two observations;
-/// - sensitivity rises to the MAX over contributing evidence — a personal
-///   fact restated in a private transcript becomes private (§10: hops don't
-///   launder, and a fold is a hop that skips the accept path);
-/// - confidence is recomputed from the trail, so the evidence moves the
-///   number retrieval ranks by.
+/// Folds and duplicates of live facts leave a trail even on a re-read.
+/// Apply the same counting and confidence rules as an assertion.
+fn record_sighting(
+    conn: &Connection,
+    fact_id: i64,
+    episode_id: Option<i64>,
+    method: &str,
+    confidence: Option<f64>,
+) -> Result<()> {
+    if fact::record_corroboration(conn, fact_id, episode_id, method, confidence)? {
+        conn.execute(
+            "UPDATE fact SET observation_count = observation_count + 1 WHERE id = ?1",
+            params![fact_id],
+        )?;
+    }
+    fact::recompute_confidence(conn, fact_id)?;
+    Ok(())
+}
+
+/// Unlike the llm-only fold, either duplicate lane can see any proposer.
+/// Its name can be the only record that an agent wrote the claim.
+fn record_duplicate(conn: &Connection, fact_id: i64, c: &FactCandidate) -> Result<()> {
+    record_sighting(
+        conn,
+        fact_id,
+        c.episode_id,
+        c.proposed_by.as_deref().unwrap_or("candidate"),
+        c.confidence,
+    )
+}
+
+/// A fold also inherits sensitivity (§10). A personal fact restated in
+/// a private transcript becomes private even though we skip acceptance.
 fn fold_observation(
     conn: &Connection,
     fact_id: i64,
     episode_id: Option<i64>,
     confidence: Option<f64>,
 ) -> Result<()> {
-    if fact::record_corroboration(conn, fact_id, episode_id, "precheck:fold", confidence)? {
-        bump_observation(conn, fact_id)?;
-    }
+    record_sighting(conn, fact_id, episode_id, "precheck:fold", confidence)?;
     if let Some(eid) = episode_id {
         let episode_sens: Option<String> = conn
             .query_row(
@@ -420,15 +440,6 @@ fn fold_observation(
             }
         }
     }
-    fact::recompute_confidence(conn, fact_id)?;
-    Ok(())
-}
-
-fn bump_observation(conn: &Connection, fact_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE fact SET observation_count = observation_count + 1 WHERE id = ?1",
-        params![fact_id],
-    )?;
     Ok(())
 }
 
@@ -1312,14 +1323,11 @@ pub fn precheck_pending_with(
                 .or_else(|| (!norm.is_empty()).then(|| by_norm.get(&norm_key)).flatten());
             if let Some(&i) = dup_idx {
                 if !dry_run {
-                    bump_observation(conn, live[i].id)?;
+                    record_duplicate(conn, live[i].id, c)?;
                     fact::reject_candidate_opts(
                         conn,
                         c.id,
-                        &format!(
-                            "precheck: duplicate of fact {} (observation bumped)",
-                            live[i].uid
-                        ),
+                        &format!("precheck: duplicate of fact {}", live[i].uid),
                         false,
                     )?;
                 }
@@ -1412,7 +1420,7 @@ pub fn precheck_pending_with(
                 Some((sim, what, idx)) if dup_th.is_some_and(|dup| sim >= dup) => {
                     if !dry_run {
                         if let Some(i) = idx {
-                            bump_observation(conn, live[i].id)?;
+                            record_duplicate(conn, live[i].id, c)?;
                         }
                         fact::reject_candidate_opts(
                             conn,
@@ -2826,6 +2834,82 @@ mod tests {
             obs, 1,
             "a retraction is not an observation of what it retracts"
         );
+    }
+
+    #[test]
+    fn exact_duplicates_record_only_new_independent_support() {
+        check_duplicate_support("kiln", None, (1, 0));
+    }
+
+    #[test]
+    fn semantic_duplicates_record_only_new_independent_support() {
+        check_duplicate_support("the kiln", Some(&stub_embedder(TWIN_VECS)), (0, 1));
+    }
+
+    fn check_duplicate_support(
+        object: &str,
+        embedder: Option<&Embedder>,
+        expected: (usize, usize),
+    ) {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        let id = live_fact_with_vector(&conn, "Nadia uses a kiln.", "kiln", [1.0, 0.0, 0.0]);
+        let read = || {
+            conn.query_row("SELECT * FROM fact WHERE id=?1", [id], fact::row_to_fact)
+                .unwrap()
+        };
+        let proposal = fact::ProposedFact {
+            subject: "Nadia".into(),
+            predicate: "uses".into(),
+            object_value: Some(object.into()),
+            statement: "Nadia uses the shared kiln, twin.".into(),
+            confidence: Some(0.99),
+            ..Default::default()
+        };
+        let episode = |uid: &str, meta: Option<&str>| {
+            conn.execute(
+                "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash, meta)
+                 VALUES (?1, 'note', ?1, 'fixture', '2026-01-01', ?1, ?2)",
+                params![uid, meta],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let door = episode("door", Some(r#"{"via":"kg_upsert"}"#));
+        let note = episode("note", None);
+        for (method, episode, counts) in [
+            ("agent:fixture", None, false),
+            ("llm", Some(door), false),
+            ("agent:fixture", Some(note), false),
+            ("llm", Some(note), true),
+            ("llm", Some(note), false),
+        ] {
+            let before = read();
+            let rows = fact::observations_for_fact(&conn, &before.uid)
+                .unwrap()
+                .len();
+            let cid = fact::propose_fact(&conn, &proposal, method, episode).unwrap();
+            let r = precheck_pending(&conn, embedder, false).unwrap();
+            assert_eq!((r.dup_of_fact, r.semantic_dup), expected);
+            assert_eq!(status_of(&conn, cid), "rejected");
+            let after = read();
+            assert_eq!(
+                after.observation_count,
+                before.observation_count + i64::from(counts)
+            );
+            if counts {
+                assert!(after.confidence > before.confidence);
+            } else {
+                assert_eq!(after.confidence, before.confidence);
+            }
+            let trail = fact::observations_for_fact(&conn, &after.uid).unwrap();
+            assert_eq!(trail.len(), rows + 1);
+            let last = trail.last().unwrap();
+            assert_eq!(last.kind, "corroborated");
+            assert_eq!(last.method, method);
+            assert_eq!(last.episode_id, episode);
+            assert_eq!(last.confidence, proposal.confidence);
+        }
     }
 
     #[test]
