@@ -147,6 +147,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "extract_state_reason_recorded",
         sql: V027_EXTRACT_STATE_REASON_RECORDED,
     },
+    Migration {
+        version: 28,
+        name: "node_redirect",
+        sql: V028_NODE_REDIRECT,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -711,6 +716,10 @@ CREATE TABLE IF NOT EXISTS undo_log (
 "#;
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
+    apply_migrations(conn, MIGRATIONS)
+}
+
+fn apply_migrations(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _migrations (
             version INTEGER PRIMARY KEY,
@@ -719,7 +728,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         );",
     )?;
 
-    for migration in MIGRATIONS {
+    for migration in migrations {
         let already_applied: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM _migrations WHERE version = ?1",
             [migration.version],
@@ -1247,3 +1256,62 @@ UPDATE extract_state SET reason_recorded = 1
  WHERE failure IS NOT NULL
     OR extracted_at >= (SELECT applied_at FROM _migrations WHERE version = 26);
 "#;
+
+/// Merges move incoming redirects before deleting the duplicate. A true
+/// delete drops them, along with any stale forwarding row for a reused id.
+const V028_NODE_REDIRECT: &str = r#"
+CREATE TABLE IF NOT EXISTS node_redirect (
+    old_id    TEXT PRIMARY KEY,
+    new_id    TEXT NOT NULL,
+    merged_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_node_redirect_new ON node_redirect(new_id);
+CREATE TRIGGER IF NOT EXISTS nodes_delete_redirects AFTER DELETE ON nodes
+BEGIN
+    DELETE FROM node_redirect WHERE new_id = OLD.id OR old_id = OLD.id;
+END;
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_redirect_migrates_fresh_and_v027_stores_once() {
+        crate::db::register_vec_extension();
+        for previous in [0, 27] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            if previous > 0 {
+                apply_migrations(&conn, &MIGRATIONS[..previous]).unwrap();
+                let version: usize = conn
+                    .query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(version, previous);
+                assert!(conn.prepare("SELECT * FROM node_redirect").is_err());
+            }
+            run_migrations(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO node_redirect (old_id, new_id) VALUES ('a', 'b')",
+                [],
+            )
+            .unwrap();
+            run_migrations(&conn).unwrap();
+            let name: String = conn
+                .query_row("SELECT name FROM _migrations WHERE version = 28", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(name, "node_redirect");
+            let old: String = conn
+                .query_row(
+                    "SELECT old_id FROM node_redirect INDEXED BY idx_node_redirect_new
+                     WHERE new_id = 'b' AND datetime(merged_at) IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old, "a");
+        }
+    }
+}

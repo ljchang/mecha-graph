@@ -177,6 +177,76 @@ pub fn get_node(conn: &Connection, id: &str) -> Result<Option<Node>> {
     node.map(|n| with_aliases(conn, n)).transpose()
 }
 
+/// Live ids take precedence, including when a previously merged id was reused.
+/// Merges flatten redirects, but a damaged or imported chain must terminate.
+pub fn resolve_node_id(conn: &Connection, id: &str) -> Result<Option<String>> {
+    const MAX_HOPS: usize = 8;
+    let mut live = conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1)")?;
+    let mut current = id.to_owned();
+    let mut seen = Vec::new();
+    loop {
+        if live.query_row([&current], |r| r.get::<_, bool>(0))? {
+            return Ok(Some(current));
+        }
+        if seen.len() == MAX_HOPS || seen.contains(&current) {
+            return Ok(None);
+        }
+        let Some(next) = redirect_target(conn, &current)? else {
+            return Ok(None);
+        };
+        seen.push(current);
+        current = next;
+    }
+}
+
+fn redirect_target(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT new_id FROM node_redirect WHERE old_id = ?1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?)
+}
+
+/// Read a saved id. Repairs and existence checks must use the exact `get_node`.
+pub fn get_node_following(conn: &Connection, id: &str) -> Result<Option<Node>> {
+    match resolve_node_id(conn, id)? {
+        Some(current) => get_node(conn, &current),
+        None => Ok(None),
+    }
+}
+
+/// Read an id before trying names, so even a slug matching an alias round-trips.
+/// Only an actual redirect supplies the original id for the response.
+pub fn lookup_entity<'a>(
+    conn: &Connection,
+    query: &'a str,
+) -> Result<(Vec<Node>, Option<&'a str>)> {
+    if let Some(node) = get_node_following(conn, query)? {
+        let redirected_from = (node.id != query).then_some(query);
+        return Ok((vec![node], redirected_from));
+    }
+    Ok((resolve_entity_all(conn, query)?, None))
+}
+
+/// Reject a stale write target before a name or alias can accidentally match it.
+pub fn reject_merged_node(conn: &Connection, id: &str) -> Result<()> {
+    if let Some(target) = redirect_target(conn, id)? {
+        if get_node(conn, id)?.is_none() {
+            return Err(crate::error::Error::Other(format!(
+                "node {id} was merged into {target}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_node(conn: &Connection, id: &str) -> Result<Node> {
+    if let Some(node) = get_node(conn, id)? {
+        return Ok(node);
+    }
+    reject_merged_node(conn, id)?;
+    Err(crate::error::Error::Other(format!("no node with id {id}")))
+}
+
 /// Deterministic identity lookup (§4.2): email, phone, slack_uid, url, …
 pub fn get_node_by_identifier(conn: &Connection, kind: &str, value: &str) -> Result<Option<Node>> {
     let node = conn
@@ -386,6 +456,7 @@ pub fn increment_node_access(conn: &Connection, id: &str) -> Result<()> {
 // ─── Aliases & Identifiers ───────────────────────────────────────────────────
 
 pub fn add_alias(conn: &Connection, node_id: &str, alias: &str, source: &str) -> Result<()> {
+    reject_merged_node(conn, node_id)?;
     let alias = canonicalize(alias);
     if alias.is_empty() {
         return Ok(());
@@ -738,11 +809,7 @@ pub fn rename_node(conn: &Connection, node_id: &str, new_name: &str) -> Result<N
             "a node needs a name; refusing to rename to nothing".into(),
         ));
     }
-    let Some(node) = get_node(conn, node_id)? else {
-        return Err(crate::error::Error::Other(format!(
-            "no node with id {node_id}"
-        )));
-    };
+    let node = require_node(conn, node_id)?;
     let new_canon = canonicalize(new_name);
     if new_canon == node.canonical_name && new_name == node.name {
         return Err(crate::error::Error::Other(format!(
@@ -889,11 +956,7 @@ pub fn retype_node(
             "node_type '{node_type}' not in closed set {NODE_TYPES:?}"
         )));
     }
-    let Some(node) = get_node(conn, node_id)? else {
-        return Err(crate::error::Error::Other(format!(
-            "no node with id {node_id}"
-        )));
-    };
+    let node = require_node(conn, node_id)?;
     if node.node_type == node_type {
         return Err(crate::error::Error::Other(format!(
             "{} is already a {node_type}",
@@ -940,8 +1003,8 @@ pub fn retype_node(
         if !matches!(status.as_str(), "done" | "dropped") || under > 0 {
             return Err(crate::error::Error::Other(format!(
                 "{} is a task on the board ({status}, {under} task(s) filed under it) — a task \
-                 converts to a {node_type} only once it is done or dropped and nothing sits \
-                 under it; then retype again and the task row is removed with the type",
+                     converts to a {node_type} only once it is done or dropped and nothing sits \
+                     under it; then retype again and the task row is removed with the type",
                 node.name
             )));
         }
@@ -1064,6 +1127,7 @@ pub fn title_case_public(s: &str) -> String {
 /// somebody else**, and keeping it would preserve exactly the conflation
 /// being undone. Two different repairs, so two verbs rather than a flag.
 pub fn remove_alias(conn: &Connection, node_id: &str, alias: &str) -> Result<bool> {
+    reject_merged_node(conn, node_id)?;
     let alias = canonicalize(alias);
     let n = conn.execute(
         "DELETE FROM node_alias WHERE node_id = ?1 AND alias = ?2",
@@ -1084,11 +1148,7 @@ pub fn remove_alias(conn: &Connection, node_id: &str, alias: &str) -> Result<boo
 /// the whole transaction with it at a confusing moment.
 pub fn move_identifier(conn: &Connection, kind: &str, value: &str, to_node: &str) -> Result<()> {
     let value = value.trim().to_lowercase();
-    if get_node(conn, to_node)?.is_none() {
-        return Err(crate::error::Error::Other(format!(
-            "no node with id {to_node}"
-        )));
-    }
+    require_node(conn, to_node)?;
     let n = conn.execute(
         "UPDATE node_identifier SET node_id = ?3 WHERE kind = ?1 AND value = ?2",
         params![kind, value, to_node],
@@ -1121,9 +1181,8 @@ pub fn move_mention(conn: &Connection, episode_uid: &str, from: &str, to: &str) 
             |r| r.get(0),
         )
         .map_err(|_| crate::error::Error::Other(format!("no episode with uid {episode_uid}")))?;
-    if get_node(conn, to)?.is_none() {
-        return Err(crate::error::Error::Other(format!("no node with id {to}")));
-    }
+    require_node(conn, to)?;
+    require_node(conn, from)?;
     let row: Option<(String, f64)> = conn
         .query_row(
             "SELECT extractor, confidence FROM mention WHERE episode_id = ?1 AND node_id = ?2",
@@ -1187,14 +1246,8 @@ pub fn move_facts(conn: &Connection, from: &str, to: &str) -> Result<Reattribute
             "cannot move a node's facts onto itself".into(),
         ));
     }
-    if get_node(conn, to)?.is_none() {
-        return Err(crate::error::Error::Other(format!("no node with id {to}")));
-    }
-    if get_node(conn, from)?.is_none() {
-        return Err(crate::error::Error::Other(format!(
-            "no node with id {from}"
-        )));
-    }
+    require_node(conn, to)?;
+    require_node(conn, from)?;
 
     let tx = conn.is_autocommit();
     if tx {
@@ -1272,9 +1325,8 @@ pub fn move_mentions(
             "cannot move a node's mentions onto itself".into(),
         ));
     }
-    if get_node(conn, to)?.is_none() {
-        return Err(crate::error::Error::Other(format!("no node with id {to}")));
-    }
+    require_node(conn, to)?;
+    require_node(conn, from)?;
     // Both placeholders are always bound and always present in the SQL:
     // rusqlite counts parameters strictly, so a clause built in only when
     // its option is Some leaves the binding list the wrong length. An empty
@@ -1543,40 +1595,33 @@ pub fn get_neighborhood(
 
 // ─── Entity merge (§7 resolution; §9.3 merge review) ─────────────────────────
 
-/// Merge `dup` into `keep`: every identifier, alias, mention, fact endpoint,
-/// and detail row moves to `keep`; `dup`'s name becomes an alias of `keep`;
-/// `dup` is deleted. A wrong merge silently fuses two people's facts and has
-/// no clean undo (§7) — callers gate this behind exact-identity confidence
-/// or human review.
+/// Move `dup`'s identifiers, aliases, mentions, fact endpoints and detail
+/// rows to `keep`. Its name becomes an alias and its id forwards to `keep`.
+/// A wrong merge silently fuses two people's facts and has no clean undo
+/// (§7), so callers require exact identity or human review.
 pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()> {
     if keep_id == dup_id {
         return Err(crate::error::Error::Other(
             "cannot merge a node into itself".into(),
         ));
     }
-    let keep = get_node(conn, keep_id)?
-        .ok_or_else(|| crate::error::Error::Other(format!("no node {keep_id}")))?;
-    let dup = get_node(conn, dup_id)?
-        .ok_or_else(|| crate::error::Error::Other(format!("no node {dup_id}")))?;
-    // A task cannot be merged into a container: the task row would move
-    // onto the kept node, which would then be a task on the board and — its
-    // type still reading `project` — a legal parent the survey cannot see
-    // (found on review). Refused before anything moves; two tasks merge as
-    // before, and a task may absorb a stray node of another type.
-    if keep.node_type != "task" && crate::gtd::is_task(conn, dup_id)? {
-        return Err(crate::error::Error::Other(format!(
-            "{} is a task on the board and {} is a {} — a task row cannot be merged onto another \
-             node; convert it first (`retype` a done or dropped task with nothing filed under \
-             it) or delete the duplicate task",
-            dup.name, keep.name, keep.node_type
-        )));
-    }
+    crate::redact::in_savepoint(conn, "merge_nodes", || {
+        let keep = require_node(conn, keep_id)?;
+        let dup = require_node(conn, dup_id)?;
+        // A task cannot be merged into a container: the task row would move
+        // onto the kept node, which would then be a task on the board and — its
+        // type still reading `project` — a legal parent the survey cannot see
+        // (found on review). Refused before anything moves; two tasks merge as
+        // before, and a task may absorb a stray node of another type.
+        if keep.node_type != "task" && crate::gtd::is_task(conn, dup_id)? {
+            return Err(crate::error::Error::Other(format!(
+                "{} is a task on the board and {} is a {} — a task row cannot be merged \
+                 onto another node; convert it first (`retype` a done or dropped task \
+                 with nothing filed under it) or delete the duplicate task",
+                dup.name, keep.name, keep.node_type
+            )));
+        }
 
-    let tx_active = conn.is_autocommit();
-    if tx_active {
-        conn.execute_batch("BEGIN;")?;
-    }
-    let result = (|| -> Result<()> {
         // Identifiers & aliases: move, ignoring collisions with keep's own.
         conn.execute(
             "UPDATE OR IGNORE node_identifier SET node_id = ?1 WHERE node_id = ?2",
@@ -1690,20 +1735,22 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
              WHERE id = ?1",
             params![keep_id, dup.access_count],
         )?;
-        // Cascades take mention/alias/identifier leftovers and detail rows.
-        conn.execute("DELETE FROM nodes WHERE id = ?1", params![dup_id])?;
+        // A reused keep id is live again. Clear its old route first so
+        // reversing a previous merge cannot produce a self-redirect.
+        conn.execute("DELETE FROM node_redirect WHERE old_id = ?1", [keep_id])?;
+        // Move incoming routes before the delete trigger clears them.
+        // Preserve the time each original id was merged.
+        conn.execute(
+            "UPDATE node_redirect SET new_id = ?1 WHERE new_id = ?2",
+            params![keep_id, dup_id],
+        )?;
+        delete_node(conn, dup_id)?;
+        conn.execute(
+            "INSERT INTO node_redirect (old_id, new_id) VALUES (?1, ?2)",
+            params![dup_id, keep_id],
+        )?;
         Ok(())
-    })();
-
-    if tx_active {
-        match &result {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(_) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-            }
-        }
-    }
-    result
+    })
 }
 
 /// Duplicate-person candidates: same canonical name (≥ 2 tokens — single
@@ -1882,6 +1929,87 @@ mod tests {
         // Aliases are lowercased on storage.
         assert_eq!(fetched.aliases, vec!["alice", "dr. smith"]);
         assert_eq!(fetched.get_property("org"), Some("Acme"));
+    }
+
+    #[test]
+    fn merge_redirects_are_flat_and_removed_with_the_target() {
+        let conn = open_memory().unwrap();
+        for id in ["a", "b", "c"] {
+            upsert_node(&conn, &Node::new(id, "person", "Alice Smith")).unwrap();
+        }
+        assert_eq!(resolve_node_id(&conn, "a").unwrap().as_deref(), Some("a"));
+        merge_nodes(&conn, "b", "a").unwrap();
+        assert!(get_node(&conn, "a").unwrap().is_none());
+        assert_eq!(resolve_node_id(&conn, "a").unwrap().as_deref(), Some("b"));
+        merge_nodes(&conn, "c", "b").unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(redirect_target(&conn, id).unwrap().as_deref(), Some("c"));
+            assert_eq!(get_node_following(&conn, id).unwrap().unwrap().id, "c");
+        }
+        delete_node(&conn, "c").unwrap();
+        for id in ["a", "b"] {
+            assert!(redirect_target(&conn, id).unwrap().is_none());
+            assert!(resolve_node_id(&conn, id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn merging_into_a_recreated_id_clears_its_old_route() {
+        let conn = open_memory().unwrap();
+        let a = Node::new("a", "person", "Alice");
+        upsert_node(&conn, &a).unwrap();
+        upsert_node(&conn, &Node::new("b", "person", "Alice Smith")).unwrap();
+        merge_nodes(&conn, "b", "a").unwrap();
+        upsert_node(&conn, &a).unwrap();
+        assert_eq!(resolve_node_id(&conn, "a").unwrap().as_deref(), Some("a"));
+        merge_nodes(&conn, "a", "b").unwrap();
+        assert!(redirect_target(&conn, "a").unwrap().is_none());
+        assert_eq!(redirect_target(&conn, "b").unwrap().as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn failed_merge_rolls_back_redirects_even_in_a_transaction() {
+        let conn = open_memory().unwrap();
+        for id in ["a", "b", "c"] {
+            upsert_node(&conn, &Node::new(id, "person", "Alice Smith")).unwrap();
+        }
+        assert!(merge_nodes(&conn, "a", "a").is_err());
+        assert!(merge_nodes(&conn, "a", "missing").is_err());
+        assert!(redirect_target(&conn, "a").unwrap().is_none());
+        assert!(redirect_target(&conn, "missing").unwrap().is_none());
+
+        conn.execute_batch("BEGIN").unwrap();
+        merge_nodes(&conn, "b", "a").unwrap();
+        let err = merge_nodes(&conn, "c", "a").unwrap_err().to_string();
+        assert!(err.contains("merged into b"), "{err}");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_merge AFTER INSERT ON node_redirect
+             BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+        )
+        .unwrap();
+        assert!(merge_nodes(&conn, "c", "b").is_err());
+        conn.execute_batch("COMMIT").unwrap();
+        assert!(get_node(&conn, "b").unwrap().is_some());
+        assert_eq!(redirect_target(&conn, "a").unwrap().as_deref(), Some("b"));
+        assert!(redirect_target(&conn, "b").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_node_id_stops_at_cycles_missing_targets_and_eight_hops() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO node_redirect (old_id, new_id) VALUES
+             ('a','b'), ('b','a'), ('c','missing'),
+             ('0','1'), ('1','2'), ('2','3'), ('3','4'), ('4','5'),
+             ('5','6'), ('6','7'), ('7','8'), ('8','9');",
+        )
+        .unwrap();
+        upsert_node(&conn, &Node::new("9", "person", "Alice Smith")).unwrap();
+        assert_eq!(resolve_node_id(&conn, "1").unwrap().as_deref(), Some("9"));
+        for id in ["0", "a", "c", "missing"] {
+            assert!(resolve_node_id(&conn, id).unwrap().is_none());
+            assert!(get_node_following(&conn, id).unwrap().is_none());
+        }
     }
 
     #[test]

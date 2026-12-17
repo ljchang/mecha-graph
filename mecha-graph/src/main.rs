@@ -1359,6 +1359,7 @@ fn resolve_one(
     if let Some(node) = graph::get_node(conn, target)? {
         return Ok(node.id);
     }
+    graph::reject_merged_node(conn, target)?;
     let canonical = mecha_graph_core::ids::canonicalize(target);
     let exact: Vec<_> = graph::resolve_entity_all(conn, target)?
         .into_iter()
@@ -1749,7 +1750,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         }
 
         Command::Entity { name, as_of } => {
-            let matches = graph::resolve_entity_all(&conn, &name)?;
+            let (matches, redirected_from) = graph::lookup_entity(&conn, &name)?;
             // JSON first, and it answers `[]` rather than a sentence: a
             // caller parsing this needs "no matches" to be a value, not a
             // line of prose it has to recognise.
@@ -1761,7 +1762,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         None => fact::facts_for_node(&conn, &node.id, 20)?,
                     };
                     let pi = rollup::get_person_interaction(&conn, &node.id)?;
-                    out.push(serde_json::json!({
+                    let mut item = serde_json::json!({
                         "id": node.id,
                         "name": node.name,
                         "node_type": node.node_type,
@@ -1774,7 +1775,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             "polarity": f.polarity,
                             "valid_from": f.valid_from,
                         })).collect::<Vec<_>>(),
-                    }));
+                    });
+                    if let Some(old) = redirected_from {
+                        item["redirected_from"] = old.into();
+                    }
+                    out.push(item);
                 }
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
@@ -4862,6 +4867,19 @@ reject: it was never true (retracted; the class learns)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_reject_a_merged_id_even_when_it_matches_an_alias() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        for (id, name) in [("rowan-1", "Rowan Ellery"), ("rowan", "Rowan")] {
+            graph::upsert_node(&conn, &graph::Node::new(id, "person", name)).unwrap();
+        }
+        graph::merge_nodes(&conn, "rowan-1", "rowan").unwrap();
+        let err = resolve_one(&conn, "rowan").unwrap_err().to_string();
+        assert!(err.contains("merged into rowan-1"), "{err}");
+        assert_eq!(resolve_one(&conn, "rowan-1").unwrap(), "rowan-1");
+        assert_eq!(resolve_one(&conn, "Rowan Ellery").unwrap(), "rowan-1");
+    }
 
     #[test]
     fn org_identity_does_not_create_a_missing_database() {

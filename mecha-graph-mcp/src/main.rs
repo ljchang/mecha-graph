@@ -551,15 +551,30 @@ fn kg_search(
     Ok(v)
 }
 
+/// Single-result readers retain the first-match rule of resolve_entity.
+fn read_entity<'a>(
+    conn: &Connection,
+    query: &'a str,
+    noun: &str,
+) -> mecha_graph_core::Result<(graph::Node, Option<&'a str>)> {
+    let (matches, from) = graph::lookup_entity(conn, query)?;
+    let node = matches
+        .into_iter()
+        .next()
+        .ok_or_else(|| mecha_graph_core::Error::Other(format!("no {noun} '{query}'")))?;
+    Ok((node, from))
+}
+
+fn with_redirect(mut out: Value, from: Option<&str>) -> Value {
+    if let Some(old) = from {
+        out["redirected_from"] = old.into();
+    }
+    out
+}
+
 fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     let name = args["name_or_id"].as_str().unwrap_or_default();
-
-    let mut matches = graph::resolve_entity_all(conn, name)?;
-    if matches.is_empty() {
-        if let Some(n) = graph::get_node(conn, name)? {
-            matches.push(n);
-        }
-    }
+    let (mut matches, from) = graph::lookup_entity(conn, name)?;
     if matches.is_empty() {
         return Ok(json!({ "v": 1, "found": false, "query": name }));
     }
@@ -684,7 +699,7 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         "all": "kg_task_list with `entity` returns the full list, unabridged",
     });
 
-    Ok(json!({
+    let out = json!({
         "v": 1, "found": true,
         "node": { "id": node.id, "name": node.name, "type": node.node_type,
                   "aliases": node.aliases, "identifiers": identifiers,
@@ -695,13 +710,13 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         "tasks": tasks,
         "sources": coverage,
         "episodes": episodes
-    }))
+    });
+    Ok(with_redirect(out, from))
 }
 
 fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     let entity = args["entity"].as_str().unwrap_or_default();
-    let node = graph::resolve_entity(conn, entity)?
-        .ok_or_else(|| mecha_graph_core::Error::Other(format!("no entity '{entity}'")))?;
+    let (node, from) = read_entity(conn, entity, "entity")?;
 
     let facts: Vec<Value> =
         fact::timeline(conn, &node.id, args["from"].as_str(), args["to"].as_str())?
@@ -734,12 +749,13 @@ fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Valu
         })
         .collect();
 
-    Ok(json!({
+    let out = json!({
         "v": 1,
         "entity": { "id": node.id, "name": node.name },
         "facts": facts,
         "episodes": episodes
-    }))
+    });
+    Ok(with_redirect(out, from))
 }
 
 fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
@@ -959,11 +975,7 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
 
 fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     let id_or_name = args["id"].as_str().unwrap_or_default();
-    let node = match graph::get_node(conn, id_or_name)? {
-        Some(n) => n,
-        None => graph::resolve_entity(conn, id_or_name)?
-            .ok_or_else(|| mecha_graph_core::Error::Other(format!("no node '{id_or_name}'")))?,
-    };
+    let (node, from) = read_entity(conn, id_or_name, "node")?;
     let hops = args["hops"].as_i64().unwrap_or(1).clamp(1, 2) as i32;
     let limit = args["limit"].as_u64().unwrap_or(25) as usize;
 
@@ -990,12 +1002,13 @@ fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
         })
         .collect();
 
-    Ok(json!({
+    let out = json!({
         "v": 1,
         "root": { "id": node.id, "name": node.name },
         "items": items,
         "truncated": false
-    }))
+    });
+    Ok(with_redirect(out, from))
 }
 
 /// The Verifier's deterministic tier, over MCP.
@@ -1117,14 +1130,18 @@ fn kg_pending(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
     // FROM — hand the origin episode over rather than making a reader
     // search for what the row already cites.
     let include_evidence = args["include_evidence"].as_bool().unwrap_or(false);
+    let mut out = json!({ "v": 1, "proposed_by": proposer, "predicate": predicate });
     let items = if entity.is_empty() {
         mecha_graph_core::fact::pending_in_class(conn, proposer, predicate, limit, unjudged_by)?
     } else {
         // Resolve to the node so the alias set does the matching — a
         // candidate staged before an alias was learned names the surface
         // form, not the canonical one.
-        let node = graph::resolve_entity(conn, entity)?
-            .ok_or_else(|| mecha_graph_core::Error::Other(format!("no entity '{entity}'")))?;
+        let (node, from) = read_entity(conn, entity, "entity")?;
+        if let Some(old) = from {
+            out["redirected_from"] = old.into();
+            out["entity"] = json!({ "id": node.id, "name": node.name });
+        }
         let mut surfaces = vec![node.name.clone()];
         surfaces.extend(node.aliases.iter().cloned());
         mecha_graph_core::fact::pending_about_entity(conn, &surfaces, limit, unjudged_by)?
@@ -1169,26 +1186,33 @@ fn kg_pending(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
             })
         })
         .collect();
-    Ok(
-        json!({ "v": 1, "proposed_by": proposer, "predicate": predicate, "count": items.len(), "items": items }),
-    )
+    out["count"] = items.len().into();
+    out["items"] = Value::Array(items);
+    Ok(out)
 }
 
 fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
+    let mut out = json!({ "v": 1, "truncated": false });
     let checks = match (args["node"].as_str(), args["fact"].as_str()) {
         (_, Some(uid)) => vec![mecha_graph_core::verify::verify_fact(conn, uid)?],
         (Some(name), None) => {
-            let mut matches = graph::resolve_entity_all(conn, name)?;
-            if matches.is_empty() {
-                if let Some(n) = graph::get_node(conn, name)? {
-                    matches.push(n);
+            let (matches, from) = graph::lookup_entity(conn, name)?;
+            match matches.as_slice() {
+                [] => return Ok(json!({ "v": 1, "found": false, "query": name })),
+                [node] => {
+                    if let Some(old) = from {
+                        out["redirected_from"] = old.into();
+                        out["entity"] = json!({ "id": node.id, "name": node.name });
+                    }
+                    mecha_graph_core::verify::verify_node(
+                        conn,
+                        &node.id,
+                        args["limit"].as_u64().unwrap_or(20) as usize,
+                    )?
                 }
-            }
-            match matches.len() {
-                0 => return Ok(json!({ "v": 1, "found": false, "query": name })),
                 // Ambiguity is a feature (§8.1): say so rather than verifying
                 // the wrong person's beliefs.
-                n if n > 1 => {
+                _ => {
                     return Ok(json!({
                         "v": 1, "found": true,
                         "ambiguous": matches.iter().map(|m| json!({
@@ -1196,11 +1220,6 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
                         })).collect::<Vec<_>>()
                     }))
                 }
-                _ => mecha_graph_core::verify::verify_node(
-                    conn,
-                    &matches[0].id,
-                    args["limit"].as_u64().unwrap_or(20) as usize,
-                )?,
             }
         }
         (None, None) => {
@@ -1237,7 +1256,9 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
             )
         })
         .count();
-    Ok(json!({ "v": 1, "items": items, "findings": findings, "truncated": false }))
+    out["items"] = Value::Array(items);
+    out["findings"] = findings.into();
+    Ok(out)
 }
 
 /// A list-of-names argument, refused rather than coerced.
@@ -1309,7 +1330,7 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
     // for Nadia" and "there is nobody here called Nadia" are opposite
     // findings, and a caller that cannot tell them apart will report the
     // first when the truth is the second.
-    let entity = match args["entity"]
+    let (entity, from) = match args["entity"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1317,13 +1338,18 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
         // `gtd::resolve_about`, not `resolve_entity`: the sentinel writes but
         // did not read, so `entity: "@owner"` failed with "no node matches"
         // on a graph that has one.
-        Some(name) => Some(gtd::resolve_about(conn, name)?.ok_or_else(|| {
-            mecha_graph_core::Error::Other(format!(
-                "no node matches '{name}' — kg_entity resolves names, and \
-                 an unknown one is not an empty task list"
-            ))
-        })?),
-        None => None,
+        Some(gtd::OWNER) => (gtd::resolve_about(conn, gtd::OWNER)?, None),
+        Some(name) => {
+            let (matches, from) = graph::lookup_entity(conn, name)?;
+            let node = matches.into_iter().next().ok_or_else(|| {
+                mecha_graph_core::Error::Other(format!(
+                    "no node matches '{name}' — kg_entity resolves names, and \
+                     an unknown one is not an empty task list"
+                ))
+            })?;
+            (Some(node), from)
+        }
+        None => (None, None),
     };
     let tasks = match &entity {
         Some(node) => gtd::tasks_for_entity(conn, &node.id, include_closed)?,
@@ -1334,7 +1360,7 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
     if let Some(node) = entity {
         out["entity"] = json!({ "id": node.id, "name": node.name });
     }
-    Ok(out)
+    Ok(with_redirect(out, from))
 }
 
 fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
@@ -1872,6 +1898,51 @@ mod tests {
             [0, 1],
             "the stamp wins; an importer's episode counts"
         );
+    }
+
+    #[test]
+    fn saved_ids_follow_merges_on_reads_only() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
+        // The slug also becomes an alias. Only the id lookup reports a redirect.
+        upsert_node(&conn, &Node::new("rowan", "person", "Rowan")).unwrap();
+        graph::merge_nodes(&conn, "rowan-1", "rowan").unwrap();
+
+        for query in ["rowan", "rowan-1", "Rowan"] {
+            let entity = json!({ "entity": query });
+            for (out, key) in [
+                (
+                    kg_entity(&conn, &json!({ "name_or_id": query })).unwrap(),
+                    "node",
+                ),
+                (kg_related(&conn, &json!({ "id": query })).unwrap(), "root"),
+                (kg_timeline(&conn, &entity).unwrap(), "entity"),
+                (kg_task_list(&conn, &entity).unwrap(), "entity"),
+                (kg_pending(&conn, &entity).unwrap(), "entity"),
+                (
+                    kg_verify(&conn, &json!({ "node": query })).unwrap(),
+                    "entity",
+                ),
+            ] {
+                if query == "rowan" {
+                    assert_eq!(out["redirected_from"], "rowan", "{out}");
+                    assert_eq!(out[key]["id"], "rowan-1", "{out}");
+                } else {
+                    assert!(out.get("redirected_from").is_none(), "{out}");
+                }
+            }
+        }
+        for remove in [false, true] {
+            let err = kg_upsert(
+                &conn,
+                &json!({
+                    "kind": "alias", "node_id": "rowan", "alias": "rowan", "remove": remove
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("merged into rowan-1"), "{err}");
+        }
     }
 
     #[test]
