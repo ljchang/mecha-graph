@@ -40,15 +40,25 @@ Extraction output lands as *shadow facts*: retrievable, but marked.
   written to an append-only store is a wire format: unknown tier loads
   as `shadow` (fail-closed: unreviewed).
 - Context packs may include shadow facts but must label provenance
-  (`unreviewed` beside the existing extractor/confidence), and ranking
-  discounts the tier — a shadow fact never outranks a reviewed fact at
-  equal relevance.
+  (`unreviewed` beside the existing extractor/confidence). Ranking
+  discounts by evidence and applies a further 0.8 multiplier to shadows.
 - Accepting a candidate today = minting a `reviewed` fact. The
   fact_candidate queue as a *human surface* disappears; precheck's
   machine tiers keep running against shadow facts at ingest (dedup,
   contradiction, ephemeral) since they cost no attention.
 
 ### 2. Demand-driven review triggers
+
+After fusion, a shadow's score is its relevance times its evidence-tier
+weight times `SHADOW_WEIGHT` (0.8), which equals the Unverified weight.
+At equal relevance, even a Confirmed shadow (relevance × 1.0 × 0.8)
+can only tie the lowest-scoring accepted fact (Unverified, relevance × 0.8).
+The accepted fact wins the tie. Keep
+`SHADOW_WEIGHT <= UNVERIFIED_WEIGHT / CONFIRMED_WEIGHT` when tuning.
+
+A stronger shadow match can still reach the pack, where `ledger::record`
+records the retrieval that triggers review. The router adds demand
+after this comparison without applying the weights again.
 
 A shadow fact is surfaced for verdict only when:
 
@@ -112,8 +122,9 @@ already shipped in phase 1.
    is a different signal with a different owner (the query stream, not
    the reviewer); a human reject still never demotes. Demotion is ONE
    rung per run (`ladder::utility_demotions`), never straight to staged.
-2. Shadow facts in context packs — **on by default, labeled**. The tier
-   discount is `search::SHADOW_DISCOUNT` post-fusion; the label rides
+2. Shadow facts in context packs — **on by default, labeled**. After fusion,
+   `search::rank_facts` applies evidence weights and multiplies shadow scores by 0.8.
+   The acceptance label rides
    `PackItem.tier`, the rendered `[fact · unreviewed]`, the context
    line's `[UNREVIEWED] ` prefix, and `kg_entity`'s `tier` field.
 3. Floor and window — **still deferred on purpose**: `UtilityFloors` are

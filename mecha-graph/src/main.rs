@@ -6,6 +6,7 @@ mod render;
 mod tui;
 
 use clap::{Parser, Subcommand};
+use mecha_graph_core::trust::{with_evidence_status, Quotes};
 use mecha_graph_core::{
     db, embed, entity_audit, episode, eval, fact, graph, gtd, rollup, router, sources, stats,
 };
@@ -258,7 +259,7 @@ enum Command {
         k: usize,
         #[arg(long, default_value_t = 4000)]
         budget: usize,
-        /// Include private-tier episodes
+        /// Include private-tier facts and episodes
         #[arg(long)]
         private: bool,
         /// Bi-temporal: facts as of this date (YYYY-MM-DD)
@@ -285,6 +286,9 @@ enum Command {
         name: String,
         #[arg(long)]
         as_of: Option<String>,
+        /// Include private-tier facts and episode previews in historical reads
+        #[arg(long, visible_alias = "include-private", requires = "as_of")]
+        private: bool,
     },
     /// Quick note capture
     Note { text: String },
@@ -310,6 +314,13 @@ enum Command {
     Stats,
     /// Read-only counts of fact origins, corroboration, queue age and human verdicts
     Evidence,
+    /// Compare keyword fact rankings for one query per line. Read-only, counts only.
+    EvidenceCompare {
+        #[arg(long, value_name = "PATH")]
+        queries: PathBuf,
+        #[arg(short, long, default_value_t = 10)]
+        k: usize,
+    },
     /// Match organisations and mail domains against active ROR records (dry run by default)
     OrgIdentity {
         /// Local ROR v2 JSON dump supplied by the operator
@@ -1454,9 +1465,9 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
     }
 
     let conn = match cli.command {
-        Command::Evidence | Command::OrgIdentity { apply: false, .. } => {
-            db::open_read_only(&db_path)?
-        }
+        Command::Evidence
+        | Command::EvidenceCompare { .. }
+        | Command::OrgIdentity { apply: false, .. } => db::open_read_only(&db_path)?,
         Command::OrgIdentity { apply: true, .. } => db::open_existing(&db_path)?,
         _ => db::open(&db_path)?,
     };
@@ -1726,16 +1737,21 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             let lens = router::Lens { scope, sources, window };
             if let Some(as_of) = &as_of {
                 // as-of queries are entity-scoped: resolve the entity, then facts_as_of.
-                let (entities, _) = router::detect_entities(&conn, &query)?;
-                for e in &entities {
-                    let facts = fact::facts_as_of(&conn, &e.node_id, as_of, 25)?;
-                    println!("# {} as of {as_of}", e.name);
-                    for f in facts {
-                        println!("  - {}", f.statement);
-                    }
-                }
+                let (entities, ambiguous) = router::detect_entities(&conn, &query)?;
                 if entities.is_empty() {
                     eprintln!("--as-of needs a resolvable entity in the query");
+                }
+                if want_json(cli_json, cli_text) {
+                    let pack = router::as_of_json(&conn, &query, &entities, &ambiguous, as_of, private)?;
+                    println!("{pack}");
+                } else {
+                    for e in &entities {
+                        let facts = fact::facts_as_of(&conn, &e.node_id, as_of, router::AS_OF_ENTITY_LIMIT, private)?;
+                        println!("# {} as of {as_of}", e.name);
+                        for f in facts {
+                            println!("  - {}{} {}", f.review_prefix(), f.statement, f.evidence.label());
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1754,7 +1770,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         }
 
-        Command::Entity { name, as_of } => {
+        Command::Entity { name, as_of, private } => {
             let (matches, redirected_from) = graph::lookup_entity(&conn, &name)?;
             // JSON first, and it answers `[]` rather than a sentence: a
             // caller parsing this needs "no matches" to be a value, not a
@@ -1763,8 +1779,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 let mut out = Vec::new();
                 for node in &matches {
                     let facts = match &as_of {
-                        Some(d) => fact::facts_as_of(&conn, &node.id, d, 20)?,
-                        None => fact::facts_for_node(&conn, &node.id, 20)?,
+                        Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
+                        None => fact::facts_for_node(&conn, &node.id, 20, Quotes::PublicAndPersonal)?,
                     };
                     let pi = rollup::get_person_interaction(&conn, &node.id)?;
                     let mut item = serde_json::json!({
@@ -1774,17 +1790,18 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         "aliases": node.aliases,
                         "interactions": pi.as_ref().map(|p| p.interaction_count),
                         "last_seen_at": pi.as_ref().and_then(|p| p.last_seen_at.clone()),
-                        "facts": facts.iter().map(|f| serde_json::json!({
+                        "facts": facts.iter().map(|f| f.evidence.annotate(serde_json::json!({
                             "uid": f.uid,
+                            "tier": f.tier,
                             "statement": f.statement,
                             "polarity": f.polarity,
                             "valid_from": f.valid_from,
-                        })).collect::<Vec<_>>(),
+                        }))).collect::<Vec<_>>(),
                     });
                     if let Some(old) = redirected_from {
                         item["redirected_from"] = old.into();
                     }
-                    out.push(item);
+                    out.push(with_evidence_status(item, facts.iter().any(|f| f.evidence_off)));
                 }
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
@@ -1809,8 +1826,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     );
                 }
                 let facts = match &as_of {
-                    Some(d) => fact::facts_as_of(&conn, &node.id, d, 20)?,
-                    None => fact::facts_for_node(&conn, &node.id, 20)?,
+                    Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
+                    None => fact::facts_for_node(&conn, &node.id, 20, Quotes::PublicAndPersonal)?,
                 };
                 if !facts.is_empty() {
                     println!("facts:");
@@ -1820,11 +1837,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             None => String::new(),
                         };
                         let neg = if f.polarity == "negative" { "✗ " } else { "" };
-                        println!("  - {neg}{}{dated} [{} x{}]", f.statement,
-                            f.extractor.as_deref().unwrap_or("?"), f.observation_count);
+                        println!("  - {}{neg}{}{dated} [{} x{}] {}", f.review_prefix(), f.statement,
+                            f.extractor.as_deref().unwrap_or("?"), f.observation_count, f.evidence.label());
                     }
                 }
-                let eps = episode::episodes_for_node(&conn, &node.id, 5)?;
+                let eps = episode::episodes_for_node_visible(&conn, &node.id, 5, as_of.is_none() || private)?;
                 if !eps.is_empty() {
                     println!("recent episodes:");
                     for e in eps {
@@ -1959,6 +1976,29 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             "\n{due} class(es) have earned a rung their ledger does not hold                              - `mecha-graph ladder --promote` applies them"
                         );
                     }
+                }
+            }
+        }
+
+        Command::EvidenceCompare { queries, k } => {
+            if k == 0 || k > usize::MAX / 3 {
+                return Err(mecha_graph_core::Error::Other("invalid comparison depth".into()));
+            }
+            let input = std::fs::read_to_string(queries)?;
+            let tx = conn.unchecked_transaction()?;
+            let rows = input.lines().map(str::trim).filter(|q| !q.is_empty())
+                .map(|q| mecha_graph_core::search::compare_facts(&tx, q, k))
+                .collect::<mecha_graph_core::Result<Vec<_>>>()?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!("old_confirmed old_repeated old_unverified new_confirmed new_repeated new_unverified positions_changed entered left");
+                for r in rows {
+                    println!("{} {} {} {} {} {} {} {} {}{}",
+                        r.old.confirmed, r.old.repeated, r.old.unverified,
+                        r.new.confirmed, r.new.repeated, r.new.unverified,
+                        r.positions_changed, r.entered, r.left,
+                        if r.evidence_off { " evidence_off=true" } else { "" });
                 }
             }
         }
@@ -2509,8 +2549,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         .map(|v| format!("as of {} · ", &v[..10.min(v.len())]))
                         .unwrap_or_default();
                     println!(
-                        "• {}\n  {}",
-                        f.statement,
+                        "• {}{} {}\n  {}",
+                        f.review_prefix(), f.statement, f.evidence.label(),
                         st.dim(&format!("{dated}tags: {}", f.tags.as_deref().unwrap_or("-")))
                     );
                 }
@@ -2942,7 +2982,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // until now the only way to correct one was to ask an agent —
             // which is no ground-truth path at all.
             for name in &add {
-                let filed = gtd::add_task_about(&conn, &task, name)?;
+                let filed = gtd::add_task_about(&conn, &task, name, "manual")?;
                 println!("filed under {filed}");
             }
             for name in &remove {
@@ -4090,12 +4130,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     // that generic review surfaces read — one schema for
                     // rule proposals, harness candidates, entity proposals
                     // and now shadow verdicts.
-                    let q = mecha_graph_core::shadow::surfaced(&conn, limit)?;
+                    let (q, _) = mecha_graph_core::shadow::surfaced_counted(&conn, limit)?;
                     let rows: Vec<serde_json::Value> = q
                         .iter()
                         .map(|s| {
-                            serde_json::json!({
+                            let row = s.fact.evidence.annotate(serde_json::json!({
                                 "id": s.fact.uid,
+                                "tier": s.fact.tier,
                                 "kind": format!(
                                     "{}·{}",
                                     s.fact.extractor.as_deref().unwrap_or("?"),
@@ -4103,7 +4144,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                                 ),
                                 "title": s.fact.statement,
                                 "detail": s.reasons.join(" · "),
-                            })
+                            }));
+                            with_evidence_status(row, s.fact.evidence_off)
                         })
                         .collect();
                     println!("{}", serde_json::Value::Array(rows));
@@ -4116,12 +4158,13 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         ));
                     };
                     let q = mecha_graph_core::shadow::surfaced(&conn, 1000)?;
-                    let Some(s) = q.iter().find(|s| s.fact.uid == uid) else {
+                    let Some(mut s) = q.into_iter().find(|s| s.fact.uid == uid) else {
                         return Err(mecha_graph_core::Error::Other(format!(
                             "{uid} is not in the surfaced queue (decided already, or no longer triggering)"
                         )));
                     };
-                    println!("{}", s.fact.statement);
+                    fact::attach_evidence(&conn, [&mut s.fact], Quotes::PublicAndPersonal);
+                    println!("{}{} {}", s.fact.review_prefix(), s.fact.statement, s.fact.evidence.label());
                     println!(
                         "
 class:      {} · {}
@@ -4168,10 +4211,10 @@ reject: it was never true (retracted; the class learns)"
                     // not this page's length.
                     println!(
                         "{}",
-                        serde_json::json!({
+                        with_evidence_status(serde_json::json!({
                             "surfaced": q, "surfaced_total": total,
                             "shadow_live": live, "shadow_served": served,
-                        })
+                        }), q.iter().any(|s| s.fact.evidence_off))
                     );
                 } else {
                     if q.is_empty() {
@@ -4183,7 +4226,7 @@ reject: it was never true (retracted; the class learns)"
                             s.fact.extractor.as_deref().unwrap_or("?"),
                             s.fact.predicate
                         );
-                        println!("{}  [{}]", s.fact.statement, class);
+                        println!("{}{}  [{}] {}", s.fact.review_prefix(), s.fact.statement, class, s.fact.evidence.label());
                         for r in &s.reasons {
                             println!("    ↳ {r}");
                         }
@@ -4397,7 +4440,12 @@ reject: it was never true (retracted; the class learns)"
             } else {
                 for c in &checks {
                     let v = format!("{:?}", c.verdict).to_lowercase();
-                    println!("{:>13}  {}", v, c.statement);
+                    if let Some(ev) = &c.evidence {
+                        let unrev = if ev.tier == "reviewed" { "" } else { "[UNREVIEWED] " };
+                        println!("{:>13}  {unrev}{} {}", v, c.statement, ev.evidence.label());
+                    } else {
+                        println!("{v:>13}");
+                    }
                     println!("               {} · cited {:?}", c.detail, c.cited);
                 }
             }
@@ -5493,5 +5541,22 @@ mod tests {
         let mut empty: Vec<usize> = vec![];
         draw_sample(&mut empty, 5, 1);
         assert!(empty.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod serving_tests {
+    use super::*;
+    #[test]
+    fn comparison_accepts_a_file_and_a_depth() {
+        assert!(Cli::try_parse_from([
+            "mecha-graph",
+            "evidence-compare",
+            "--queries",
+            "fixture.txt",
+            "--k",
+            "1"
+        ])
+        .is_ok());
     }
 }

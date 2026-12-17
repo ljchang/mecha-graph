@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::{new_uid, now};
+use crate::trust::Quotes;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -34,14 +35,26 @@ pub struct Fact {
     /// statement text carries the negation.
     pub polarity: String,
     /// V021: 'reviewed' | 'shadow' (review-on-use). A shadow fact is
-    /// retrievable but unvetted: rank-discounted, labeled `unreviewed`
+    /// retrievable but unvetted, capped in rank and labeled `unreviewed`
     /// wherever it is served, and surfaced for a human verdict only when
     /// it is about to matter. Test with [`Fact::is_shadow`], never
     /// `== "shadow"` — an unknown tier must read as unreviewed.
     pub tier: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
 }
 
 impl Fact {
+    pub fn review_prefix(&self) -> &'static str {
+        if self.is_shadow() {
+            "[UNREVIEWED] "
+        } else {
+            ""
+        }
+    }
+
     /// Anything not explicitly reviewed is shadow — fail-closed, so a
     /// tier value this build has never heard of degrades to "unvetted"
     /// rather than impersonating a fact a human stood behind.
@@ -72,6 +85,8 @@ pub fn row_to_fact(row: &rusqlite::Row) -> std::result::Result<Fact, rusqlite::E
         sensitivity: row.get("sensitivity")?,
         polarity: row.get("polarity")?,
         tier: row.get("tier")?,
+        evidence_off: false,
+        evidence: Default::default(),
     })
 }
 
@@ -1086,6 +1101,23 @@ pub fn supersede_fact(conn: &Connection, uid: &str, valid_to: Option<&str>) -> R
     Ok(())
 }
 
+/// Enrich a whole projection together, including fact-backed review rows.
+pub fn attach_evidence<'a>(
+    conn: &Connection,
+    facts: impl IntoIterator<Item = &'a mut Fact>,
+    policy: Quotes,
+) {
+    let facts: Vec<_> = facts.into_iter().collect();
+    let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
+    let evidence = crate::trust::evidence_for(conn, &ids, policy);
+    for f in facts {
+        f.evidence_off = evidence.evidence_off;
+        f.evidence = evidence.by_id.get(&f.id).cloned().unwrap_or_default();
+    }
+}
+
+/// Bare row lookup for mutations and navigation. Readers that serve the
+/// evidence tier or quote must call `attach_evidence` with their quote policy.
 pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
     Ok(conn
         .query_row(
@@ -1134,7 +1166,15 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
 ///
 /// Asking a TASK for its own facts still returns its `about` — there the
 /// association is the subject of the question, not noise crowding it out.
-pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Vec<Fact>> {
+///
+/// Measure and rerank up to three times the requested limit in the
+/// original SQL order. A negative limit keeps SQLite's unlimited read.
+pub fn facts_for_node(
+    conn: &Connection,
+    node_id: &str,
+    limit: i64,
+    quotes: Quotes,
+) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT f.* FROM fact f
          WHERE (f.subject_id = ?1 OR f.object_id = ?1)
@@ -1149,27 +1189,51 @@ pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Ve
                                 WHERE td.node_id = f.subject_id))
          ORDER BY f.weight DESC, f.observation_count DESC, f.ingested_at DESC LIMIT ?2",
     )?;
-    let facts = stmt
-        .query_map(params![node_id, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(facts)
+    let mut facts = stmt
+        .query_map(params![node_id, limit.saturating_mul(3)], row_to_fact)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, quotes);
+    let mut hits: Vec<_> = facts
+        .into_iter()
+        .map(|f| {
+            let weight = f.weight;
+            crate::search::FactHit::new(f, weight, "weight")
+        })
+        .collect();
+    crate::search::rank_facts(&mut hits);
+    if limit >= 0 {
+        hits.truncate(limit as usize);
+    }
+    Ok(hits.into_iter().map(|h| h.fact).collect())
 }
 
 /// Bi-temporal point query: what was true (VALID time) about a node at `as_of`.
 /// Deliberately does NOT filter on `invalidated_at` — supersession sets both
 /// timelines, and a superseded fact was still true during its validity window.
 /// ("What did I believe on date D" is the separate system-time query.)
-pub fn facts_as_of(conn: &Connection, node_id: &str, as_of: &str, limit: i64) -> Result<Vec<Fact>> {
+pub fn facts_as_of(
+    conn: &Connection,
+    node_id: &str,
+    as_of: &str,
+    limit: i64,
+    include_private: bool,
+) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT * FROM fact
          WHERE (subject_id = ?1 OR object_id = ?1)
            AND (valid_from IS NULL OR valid_from <= ?2)
            AND (valid_to IS NULL OR valid_to > ?2)
+           AND (?4 OR sensitivity IN ('public','personal'))
          ORDER BY ingested_at DESC LIMIT ?3",
     )?;
-    let facts = stmt
-        .query_map(params![node_id, as_of, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+    let mut facts = stmt
+        .query_map(params![node_id, as_of, limit, include_private], row_to_fact)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(
+        conn,
+        &mut facts,
+        crate::trust::Quotes::for_read(include_private),
+    );
     Ok(facts)
 }
 
@@ -1179,17 +1243,24 @@ pub fn timeline(
     node_id: &str,
     from: Option<&str>,
     to: Option<&str>,
+    include_private: bool,
 ) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT * FROM fact
          WHERE (subject_id = ?1 OR object_id = ?1)
            AND (?2 IS NULL OR COALESCE(valid_from, ingested_at) >= ?2)
            AND (?3 IS NULL OR COALESCE(valid_from, ingested_at) <= ?3)
+           AND (?4 OR sensitivity IN ('public','personal'))
          ORDER BY COALESCE(valid_from, ingested_at) ASC",
     )?;
-    let facts = stmt
-        .query_map(params![node_id, from, to], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+    let mut facts = stmt
+        .query_map(params![node_id, from, to, include_private], row_to_fact)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(
+        conn,
+        &mut facts,
+        crate::trust::Quotes::for_read(include_private),
+    );
     Ok(facts)
 }
 
@@ -2083,9 +2154,10 @@ pub fn facts_by_tag(conn: &Connection, tag: &str, limit: i64) -> Result<Vec<Fact
         "SELECT * FROM fact_current WHERE LOWER(COALESCE(tags,'')) LIKE ?1
          ORDER BY ingested_at DESC LIMIT ?2",
     )?;
-    let facts = stmt
+    let mut facts = stmt
         .query_map(params![pattern, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     Ok(facts)
 }
 
@@ -2987,7 +3059,7 @@ mod tests {
         .unwrap();
         assert_eq!(uid1, uid2);
 
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].observation_count, 2);
         // V011 posterior: prior (7,3) from founding declared 0.7 (no class
@@ -3654,7 +3726,7 @@ mod tests {
         )
         .unwrap();
 
-        let shown = facts_for_node(&conn, "person-a", 10).unwrap();
+        let shown = facts_for_node(&conn, "person-a", 10, Quotes::Omit).unwrap();
         assert_eq!(
             shown.len(),
             2,
@@ -3689,7 +3761,12 @@ mod tests {
             )
             .unwrap();
         supersede_fact(&conn, &neg_uid, None).unwrap();
-        assert_eq!(facts_for_node(&conn, "person-a", 10).unwrap().len(), 1);
+        assert_eq!(
+            facts_for_node(&conn, "person-a", 10, Quotes::Omit)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -4022,7 +4099,7 @@ mod tests {
             "llm",
         )
         .unwrap();
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts[0].predicate, "works_on", "alias must normalize");
     }
 
@@ -4060,17 +4137,17 @@ mod tests {
         .unwrap();
 
         // Current: only Aim 3.
-        let current = facts_for_node(&conn, "nadia", 10).unwrap();
+        let current = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].object_id.as_deref(), Some("aim3"));
 
         // As of March: Aim 2 was true.
-        let march = facts_as_of(&conn, "nadia", "2026-03-15", 10).unwrap();
+        let march = facts_as_of(&conn, "nadia", "2026-03-15", 10, false).unwrap();
         assert_eq!(march.len(), 1);
         assert_eq!(march[0].object_id.as_deref(), Some("aim2"));
 
         // Timeline shows both.
-        let tl = timeline(&conn, "nadia", None, None).unwrap();
+        let tl = timeline(&conn, "nadia", None, None, false).unwrap();
         assert_eq!(tl.len(), 2);
     }
 
@@ -4094,6 +4171,7 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].predicate, "works_on");
         assert_eq!(edges[0].to_id, "aim2");
+        assert_eq!(serde_json::to_value(&edges[0]).unwrap()["tier"], "reviewed");
     }
 
     #[test]
@@ -4113,10 +4191,12 @@ mod tests {
         let cid = propose_fact(&conn, &proposed, "agent:hermes", None).unwrap();
 
         // Nothing lands in fact until accepted.
-        assert!(facts_for_node(&conn, "nadia", 10).unwrap().is_empty());
+        assert!(facts_for_node(&conn, "nadia", 10, Quotes::Omit)
+            .unwrap()
+            .is_empty());
 
         accept_candidate(&conn, cid).unwrap();
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].object_id.as_deref(), Some("aim2"));
         // Tags flow through acceptance and are queryable.

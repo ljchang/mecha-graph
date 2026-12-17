@@ -237,8 +237,8 @@ once against live `affiliated_with` links to org nodes. A matching org
 wins even if there are other affiliations. The other buckets cover
 only different orgs and no orgs. An address does not establish employment.
 
-The report calls `trust::measure` to compute **report-only** tiers from the same
-`trust::sightings` as corroboration. A Bee or Reflect summary shares an
+The report and serving call `trust::measure_facts` to classify a batch of
+facts from their citations and observation trails. A Bee or Reflect summary shares an
 origin with that family's records for the UTC day. Session imports share
 an origin by session ID. Other sources use the episode key, so mail and
 Slack quotes and forwards can still count separately. The prefix before
@@ -249,7 +249,11 @@ two dates and two origins for repeated support. The rest are unverified.
 Aggregate derivations provide no sightings. The report also excludes
 episodes stamped by `kg_upsert` and observations whose method or episode
 source marks them as agent or probe writing (`episode::own_source`).
-Computed tiers never change acceptance, serving, ranking or expiry.
+The report counts each acceptance route by evidence tier in
+`tiers.by_route`. For example, `precheck_auto.unverified` counts facts
+attributed to the ladder that still lack corroboration. The stored
+`fact.tier` tracks acceptance. It supplies no evidence on its own.
+Reading a fact leaves its history, acceptance and expiry unchanged.
 
 `mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
 operator-supplied ROR v2 dump and counts distinct active registry ids.
@@ -303,7 +307,7 @@ every fact proposal and returns a candidate id. The caller's confidence
 is recorded on the proposal and cannot trigger acceptance.
 Every episode the tool writes gets `meta.via = "kg_upsert"`
 (`episode::VIA_KEY`, `episode::VIA_AGENT_DOOR`), overwriting the caller's
-value. `trust::sightings` gives a stamped episode no credit whatever
+value. `trust::measure_facts` gives a stamped episode no credit whatever
 `source` the caller named. For a fact proposal the door stores the
 extractor through `trust::agent_label`: any label that is not already an
 agent's becomes `agent:<label>`, so a caller can name neither a structured
@@ -311,6 +315,14 @@ importer nor an independent method. A fact an agent's or an aggregate method
 founds starts at zero observations.
 Every new agent write door must stamp episodes and label its proposer with
 `trust::agent_label`.
+
+`kg_task_create` and `kg_task_update` write task associations directly.
+Neither tool takes a proposer label, so both use `agent:task` for new
+`about` and `waiting_on` facts. These links start unverified and appear
+under `agent_task` in the evidence report. The board uses the predicate
+and the link's validity to file a task, independently of its evidence tier.
+The owner's `task-about --add` uses `manual` and starts confirmed.
+Existing links retain their original extractor.
 
 The evidence report, fact assertions and confidence recomputation share
 the sighting rules in `trust`. A stamped episode or an `agent:` or `probe`
@@ -352,8 +364,50 @@ Only *live* beliefs are served: the search indexes cover every row ever
 written, so retrieval filters retracted facts explicitly rather than
 trusting the index to forget them.
 
-The envelope carries three further self-descriptions, each omitted when
-it has nothing to say:
+Search, entity facts and boot memory multiply relevance by 1.0 for
+confirmed facts, 0.95 for repeated facts and 0.8 for unverified facts.
+These weights are provisional. Missing support counts as unverified.
+Shadow facts get one additional multiplier of 0.8 (`SHADOW_WEIGHT`).
+At equal relevance and evidence tier the accepted fact ranks higher.
+A stronger shadow match can still reach the pack and earn review through
+retrieval. The router adds demand and sorts again without reapplying
+either weight. Accepted facts win ties in both sorts. Entity reads
+measure up to three times the requested limit, selected by weight,
+observation count and recency before reranking.
+
+Served facts carry `evidence_tier`. A denial never carries a `quote`
+because its citation may affirm the claim it rejects. Positive facts
+below confirmed can carry a quote when available.
+Prefer a linked candidate's excerpt if it occurs verbatim
+in an eligible cited episode. Otherwise show up to 240 characters from
+the citation, near the statement or object if found. The excerpt shows
+what was cited. It does not establish that the statement is true.
+Search requires an explicit opt-in for private excerpts. Historical
+reads show support on file today.
+
+As-of search and timeline reads include only public and personal facts,
+quotes and episode previews by default. Use `include_private: true` on
+`kg_search` or `kg_timeline`, or `--private` on CLI `query --as-of` and
+`entity --as-of`, to include private material.
+
+For as-of search, CLI and MCP JSON identify each fact's group by the
+resolved entity name in `entity`. Both return up to 25 facts per entity
+and set `truncated` if any group has more. If no entity resolves,
+`unresolved` contains the full query as its only element. A known entity
+with no facts at that date yields empty `items` and omits `unresolved`.
+The TUI entity list shows the evidence tier and omits quotes.
+
+Node context keeps its `facts` strings and pairs them in order with
+`fact_evidence`. Node context and router packs charge fact quotes to
+their token budgets. The 500-token boot digest shows only the tier
+alongside each fact to leave room for people and projects. The router
+adds flags after budgeting, so each flag pairs its `fact_uids` with
+tier-only `fact_evidence` in the same order. Probe targets pair their
+existing tuples with `stale_evidence` and `verify_evidence`. Tasks
+expose evidence on each `about` link and next to the current and past
+`waiting_on` names.
+
+The envelope omits each of the following fields when it has nothing to report.
 
 - **`flags`** (≤2) — problems mecha-graph detected in what it is about to
   return: a contradiction on a single-valued predicate, a denial
@@ -370,6 +424,12 @@ it has nothing to say:
   reason as `scope`: a verifier must be able to tell a thin pack from a
   degraded retriever, and a stale index (unlike a down server) stays
   stale until someone re-embeds.
+- **`evidence_off: true`** means evidence measurement or quote retrieval
+  failed on this read. Facts stay visible. Unknown support defaults to
+  `unverified`. A quote failure leaves measured tiers intact and omits
+  excerpts. The marker appears on each affected JSON envelope, or on
+  affected rows when a CLI command returns an array. Healthy reads omit
+  it even when every fact is unverified. Each failure also warns on stderr.
 
 ## Time, privacy, and ops
 

@@ -12,6 +12,8 @@ pub enum Error {
     Embed(String),
     #[error("parse error: {0}")]
     Parse(String),
+    #[error("fact evidence unavailable")]
+    EvidenceUnavailable,
     #[error("{0}")]
     Other(String),
     /// The model server gave no usable answer — unreachable, timed out, a 5xx

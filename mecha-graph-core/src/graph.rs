@@ -103,6 +103,12 @@ pub struct Edge {
     pub predicate: String,
     pub to_id: String,
     pub weight: f64,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
     pub tags: Option<String>,
 }
 
@@ -141,6 +147,9 @@ fn row_to_node_bare(row: &rusqlite::Row) -> std::result::Result<Node, rusqlite::
 
 fn row_to_edge(row: &rusqlite::Row) -> std::result::Result<Edge, rusqlite::Error> {
     Ok(Edge {
+        tier: String::new(),
+        evidence_off: false,
+        evidence: Default::default(),
         id: row.get("id")?,
         from_id: row.get("from_id")?,
         predicate: row.get("predicate")?,
@@ -1467,19 +1476,38 @@ pub fn search_nodes(
 
 // ─── Edges (read side — writes go through fact::assert_fact) ─────────────────
 
+fn attach_edge_evidence<'a>(
+    conn: &Connection,
+    edges: impl IntoIterator<Item = &'a mut Edge>,
+) -> Result<()> {
+    let edges: Vec<_> = edges.into_iter().collect();
+    let uids: Vec<_> = edges.iter().map(|e| e.id.as_str()).collect();
+    let evidence =
+        crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::PublicAndPersonal)?;
+    for edge in edges {
+        edge.evidence_off = evidence.evidence_off;
+        let labeled = evidence.by_id.get(&edge.id).cloned().unwrap_or_default();
+        edge.tier = labeled.tier;
+        edge.evidence = labeled.evidence;
+    }
+    Ok(())
+}
+
 pub fn get_edges_from(conn: &Connection, node_id: &str) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached("SELECT * FROM edges WHERE from_id = ?1")?;
-    let edges = stmt
+    let mut edges = stmt
         .query_map(params![node_id], row_to_edge)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_edge_evidence(conn, &mut edges)?;
     Ok(edges)
 }
 
 pub fn get_edges_to(conn: &Connection, node_id: &str) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached("SELECT * FROM edges WHERE to_id = ?1")?;
-    let edges = stmt
+    let mut edges = stmt
         .query_map(params![node_id], row_to_edge)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_edge_evidence(conn, &mut edges)?;
     Ok(edges)
 }
 
@@ -1526,6 +1554,9 @@ pub fn get_neighborhood(
 
     let map_row = |row: &rusqlite::Row| -> std::result::Result<(Edge, Node), rusqlite::Error> {
         let edge = Edge {
+            tier: String::new(),
+            evidence_off: false,
+            evidence: Default::default(),
             id: row.get("edge_id")?,
             from_id: row.get("from_id")?,
             predicate: row.get("predicate")?,
@@ -1590,6 +1621,7 @@ pub fn get_neighborhood(
         }
     }
 
+    attach_edge_evidence(conn, results.iter_mut().filter_map(|r| r.edge.as_mut()))?;
     Ok(results)
 }
 
@@ -2097,7 +2129,8 @@ mod tests {
             .unwrap();
         }
         merge_nodes(&conn, "keep", "dup").unwrap();
-        let facts = crate::fact::facts_for_node(&conn, "keep", 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, "keep", 20, crate::trust::Quotes::Omit).unwrap();
         let member = facts.iter().find(|f| f.predicate == "member_of").unwrap();
         assert_eq!(member.observation_count, 1);
         let trail = crate::fact::observations_for_fact(&conn, &member.uid).unwrap();
@@ -2161,7 +2194,8 @@ mod tests {
         merge_nodes(&conn, &keep.id, &dup.id).unwrap();
 
         assert!(get_node(&conn, &dup.id).unwrap().is_none());
-        let facts = crate::fact::facts_for_node(&conn, &keep.id, 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, &keep.id, 20, crate::trust::Quotes::Omit).unwrap();
         let member = facts.iter().find(|f| f.predicate == "member_of").unwrap();
         assert_eq!(
             member.observation_count, 2,
@@ -2866,7 +2900,8 @@ mod tests {
 
         merge_nodes(&conn, &keep.id, &dup.id).unwrap();
 
-        let facts = crate::fact::facts_for_node(&conn, &keep.id, 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, &keep.id, 20, crate::trust::Quotes::Omit).unwrap();
         let positive = facts
             .iter()
             .find(|f| f.predicate == "works_at" && f.polarity == "positive")

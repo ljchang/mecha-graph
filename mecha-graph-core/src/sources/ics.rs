@@ -485,7 +485,8 @@ mod tests {
         assert!(nadia.aliases.contains(&"nadia petrova".to_string()));
 
         // attended fact landed.
-        let facts = crate::fact::facts_for_node(&conn, &nadia.id, 10).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, &nadia.id, 10, crate::trust::Quotes::Omit).unwrap();
         assert!(facts.iter().any(|f| f.predicate == "attended"));
 
         // Rollup has last_meeting_at.

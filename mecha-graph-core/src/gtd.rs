@@ -11,6 +11,8 @@ pub const TASK_STATUSES: &[&str] = &["next", "inbox", "scheduled", "waiting", "d
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskItem {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     pub node_id: String,
     pub name: String,
     pub status: String,
@@ -31,6 +33,8 @@ pub struct TaskItem {
     pub project_id: Option<String>,
     /// Who this waits on (live `waiting_on` fact), if anyone.
     pub waiting_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on_evidence: Option<crate::trust::LabeledEvidence>,
     /// Who held it before — names from `waiting_on` facts that have been
     /// closed in valid time, newest first.
     ///
@@ -41,6 +45,7 @@ pub struct TaskItem {
     /// a finished task appears under anyone. A row whose presence has no
     /// visible cause reads like a bug in the filter.
     pub previously_waiting_on: Vec<String>,
+    pub previously_waiting_on_evidence: Vec<crate::trust::LabeledEvidence>,
     /// The model's `when` when it could not be read as a date, verbatim.
     ///
     /// The task exists and has no due date; this says why, on the task, where
@@ -102,7 +107,8 @@ pub struct TaskItem {
     pub captured_from: Option<serde_json::Value>,
 }
 
-/// One entity a task is filed under, and whether anybody has vetted that.
+/// One entity a task is filed under. Acceptance and evidence are independent.
+/// Direct MCP links have `unreviewed: false` and start unverified.
 ///
 /// `unreviewed` exists because the title scan files associations at tier
 /// `shadow`, and "inference is served, never asserted" is only kept if the
@@ -113,12 +119,18 @@ pub struct TaskItem {
 /// what it is not told.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskAbout {
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
     pub name: String,
     /// True while the association sits at any tier other than `reviewed`.
     /// Fail-closed, matching `Fact::is_shadow`: a tier this build has never
     /// heard of reads as unvetted rather than as fine.
     pub unreviewed: bool,
 }
+
+/// MCP task tools have no caller-supplied proposer. Their links are agent
+/// assertions even when the task itself was captured by the owner.
+pub const TASK_AGENT: &str = "agent:task";
 
 /// The predicates that associate a task with an entity, for the purposes of
 /// "show me this person's tasks".
@@ -219,11 +231,11 @@ fn list_tasks_filtered(
                 json_extract(n.properties, '$.captured_from'),
                 json_extract(n.properties, '$.unreadable_when'),
                 (SELECT p.name FROM nodes p WHERE p.id = td.parent_id),
-                (SELECT pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
+                (SELECT f.id || char(30) || f.tier || char(30) || pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
                  WHERE f.subject_id = n.id AND f.predicate = 'waiting_on' LIMIT 1),
                 -- Name and tier together, so the reviewed flag cannot be lost
                 -- between the two columns that would otherwise carry them.
-                (SELECT group_concat(an.name || char(30) || af.tier, char(31))
+                (SELECT group_concat(af.id || char(30) || af.tier || char(30) || an.name, char(31))
                  FROM fact_current af
                  JOIN nodes an ON an.id = af.object_id
                  WHERE af.subject_id = n.id AND af.predicate = 'about'),
@@ -238,7 +250,7 @@ fn list_tasks_filtered(
                 -- doc promises was not happening and only a second closed
                 -- claim would have shown it.
                 (SELECT group_concat(name, char(31)) FROM (
-                   SELECT pn.name AS name, MAX(pf.valid_to) AS last_held
+                   SELECT pf.id || char(30) || pf.tier || char(30) || pn.name AS name, MAX(pf.valid_to) AS last_held
                    FROM fact pf
                    JOIN nodes pn ON pn.id = pf.object_id
                    WHERE pf.subject_id = n.id AND pf.predicate = 'waiting_on'
@@ -315,9 +327,39 @@ fn list_tasks_filtered(
                   td.completed_at DESC, n.created_at ASC"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let tasks = stmt
+    // Carry ids inside each packed field so same-named links cannot
+    // exchange evidence. Resolve the board in a single batch.
+    let mut links = Vec::new();
+    let mut tasks = stmt
         .query_map(params![include_closed, entity_id, only_task], |r| {
+            let mut unpack = |s: &str| {
+                let (id, name) = s.split_once(FIELD_SEP).unwrap_or(("", s));
+                let (tier, name) = name.split_once(FIELD_SEP).unwrap_or(("", name));
+                links.push((id.parse::<i64>().unwrap_or_default(), tier.to_owned()));
+                (name.to_owned(), tier != "reviewed")
+            };
+            let waiting_on = r.get::<_, Option<String>>(12)?.map(|v| unpack(&v).0);
+            let about = r
+                .get::<_, Option<String>>(13)?
+                .iter()
+                .flat_map(|s| s.split(NAME_SEP))
+                .map(|entry| {
+                    let (name, unreviewed) = unpack(entry);
+                    TaskAbout {
+                        name,
+                        unreviewed,
+                        evidence: Default::default(),
+                    }
+                })
+                .collect();
+            let previously_waiting_on = r
+                .get::<_, Option<String>>(14)?
+                .iter()
+                .flat_map(|s| s.split(NAME_SEP))
+                .map(|v| unpack(v).0)
+                .collect();
             Ok(TaskItem {
+                evidence_off: false,
                 node_id: r.get(0)?,
                 name: r.get(1)?,
                 status: r.get(2)?,
@@ -336,33 +378,11 @@ fn list_tasks_filtered(
                     .and_then(|raw| serde_json::from_str(&raw).ok()),
                 unreadable_when: r.get(10)?,
                 project: r.get(11)?,
-                waiting_on: r.get(12)?,
-                about: r
-                    .get::<_, Option<String>>(13)?
-                    .map(|joined| {
-                        joined
-                            .split(NAME_SEP)
-                            .map(|entry| match entry.split_once(FIELD_SEP) {
-                                // Fail-closed on the tier, like `is_shadow`:
-                                // only an explicit "reviewed" counts as
-                                // vetted, and a missing half reads unvetted
-                                // rather than fine.
-                                Some((name, tier)) => TaskAbout {
-                                    name: name.to_string(),
-                                    unreviewed: tier != "reviewed",
-                                },
-                                None => TaskAbout {
-                                    name: entry.to_string(),
-                                    unreviewed: true,
-                                },
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                previously_waiting_on: r
-                    .get::<_, Option<String>>(14)?
-                    .map(|joined| joined.split(NAME_SEP).map(str::to_string).collect())
-                    .unwrap_or_default(),
+                waiting_on,
+                waiting_on_evidence: None,
+                about,
+                previously_waiting_on,
+                previously_waiting_on_evidence: Vec::new(),
                 project_id: r.get(15)?,
                 created_at: r.get(16)?,
                 // A number or NULL by construction (the `CASE` in the query
@@ -371,7 +391,28 @@ fn list_tasks_filtered(
                 position: r.get(17)?,
             })
         })?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids: Vec<_> = links.iter().map(|(id, _)| *id).collect();
+    let evidence = crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
+    let mut ordered = links
+        .into_iter()
+        .map(|(id, tier)| evidence.labeled(id, tier));
+    for t in &mut tasks {
+        t.evidence_off = evidence.evidence_off
+            && (t.waiting_on.is_some()
+                || !t.about.is_empty()
+                || !t.previously_waiting_on.is_empty());
+        if t.waiting_on.is_some() {
+            t.waiting_on_evidence = ordered.next();
+        }
+        for a in &mut t.about {
+            a.evidence = ordered.next().unwrap_or_default().evidence;
+        }
+        t.previously_waiting_on_evidence = ordered
+            .by_ref()
+            .take(t.previously_waiting_on.len())
+            .collect();
+    }
     Ok(tasks)
 }
 
@@ -1868,8 +1909,14 @@ pub fn resolve_waiting_on(conn: &Connection, who: &str) -> Result<Option<crate::
 /// live fact per (subject, predicate, object) is the schema's rule, and who
 /// used to have the ball is exactly the history a bi-temporal store is for.
 ///
+/// Pass `manual` for the owner's direct input and [`TASK_AGENT`] for MCP.
 /// Returns the resolved name, or `None` when the field was cleared.
-pub fn set_task_waiting_on(conn: &Connection, node_id: &str, who: &str) -> Result<Option<String>> {
+pub fn set_task_waiting_on(
+    conn: &Connection,
+    node_id: &str,
+    who: &str,
+    method: &str,
+) -> Result<Option<String>> {
     require_task(conn, node_id)?;
 
     // **Resolve before retiring anything.** Retiring first and resolving after
@@ -1960,7 +2007,7 @@ pub fn set_task_waiting_on(conn: &Connection, node_id: &str, who: &str) -> Resul
         None,
         None,
         1.0,
-        "manual",
+        method,
     )?;
 
     // **A finished task cannot acquire a live obligation, whoever asks.**
@@ -1992,21 +2039,6 @@ pub fn set_task_waiting_on(conn: &Connection, node_id: &str, who: &str) -> Resul
     Ok(Some(target.name))
 }
 
-/// Associate a task with an entity it concerns, as a live `about` fact.
-///
-/// Multi-valued, unlike [`set_task_waiting_on`]: a task can be about several
-/// people and topics at once, and there is no single answer to retire when a
-/// second one arrives. So this *adds*; [`remove_task_about`] is the inverse.
-///
-/// Same resolution rule as `waiting_on`, for the same reason: the name must
-/// already be a node. Minting one here would let a typo create a plausible
-/// looking person nobody ever meant, and a task filed under them is worse
-/// than a task filed under nobody — it reads as an answer.
-///
-/// Idempotent. The live-fact unique index already forbids a duplicate
-/// (subject, predicate, object), so re-adding the same association returns
-/// the existing name rather than failing; a caller re-running a scan should
-/// not have to care.
 /// Resolve an `about` target, honouring the [`OWNER`] sentinel.
 ///
 /// One definition, used by add, remove and every guard in front of them —
@@ -2092,7 +2124,29 @@ pub fn validate_about_target(conn: &Connection, what: &str) -> Result<crate::gra
     Ok(target)
 }
 
-pub fn add_task_about(conn: &Connection, node_id: &str, what: &str) -> Result<String> {
+/// Associate a task with an entity it concerns, as a live `about` fact.
+///
+/// Multi-valued, unlike [`set_task_waiting_on`]: a task can be about several
+/// people and topics at once, and there is no single answer to retire when a
+/// second one arrives. So this *adds*; [`remove_task_about`] is the inverse.
+///
+/// Same resolution rule as `waiting_on`, for the same reason: the name must
+/// already be a node. Minting one here would let a typo create a plausible
+/// looking person nobody ever meant, and a task filed under them is worse
+/// than a task filed under nobody — it reads as an answer.
+///
+/// Idempotent. The live-fact unique index already forbids a duplicate
+/// (subject, predicate, object), so re-adding the same association returns
+/// the existing name rather than failing; a caller re-running a scan should
+/// not have to care.
+///
+/// Pass `manual` for the owner's direct input and [`TASK_AGENT`] for MCP.
+pub fn add_task_about(
+    conn: &Connection,
+    node_id: &str,
+    what: &str,
+    method: &str,
+) -> Result<String> {
     require_task(conn, node_id)?;
     let what = what.trim();
     if what.is_empty() {
@@ -2114,7 +2168,7 @@ pub fn add_task_about(conn: &Connection, node_id: &str, what: &str) -> Result<St
         None,
         None,
         1.0,
-        "manual",
+        method,
     )?;
     Ok(target.name)
 }
@@ -2578,6 +2632,7 @@ pub fn weekly_review(conn: &Connection) -> Result<GtdReview> {
 /// Generate the boot-injection memory file (§8.3): ~20 facts / ~500 tokens,
 /// always in context. Top-salience current facts + most-interacted people.
 /// valid_from is always rendered — undated personal facts age badly.
+/// Omit excerpts to leave room for people and projects. Keep the tier label.
 pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String> {
     let mut out = String::from(
         "# Knowledge graph — boot context\n\
@@ -2585,26 +2640,47 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
     );
     let mut spent = out.len() / 4;
 
-    // Most-salient current facts: weight × confidence × log(observations),
-    // human-curated (manual) and deterministic extractors first.
+    // Keep the salience formula and tie breakers. Apply the same evidence
+    // weights and shadow discount as search before taking the first 20.
     let mut stmt = conn.prepare(
-        "SELECT statement, valid_from, extractor FROM fact_current
-         ORDER BY (weight * confidence * (1.0 + MIN(observation_count, 10) * 0.1)) DESC,
-                  CASE WHEN extractor IN ('manual','attendee') THEN 0 ELSE 1 END,
-                  ingested_at DESC
-         LIMIT 40",
+        "SELECT *, weight * confidence * (1.0 + MIN(observation_count, 10) * 0.1) AS salience
+         FROM fact_current
+         ORDER BY salience DESC, CASE WHEN extractor IN ('manual','attendee') THEN 0 ELSE 1 END,
+                  ingested_at DESC LIMIT 40",
     )?;
-    let facts: Vec<(String, Option<String>, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<std::result::Result<_, _>>()?;
-
+    let mut facts = stmt
+        .query_map([], |r| {
+            Ok(crate::search::FactHit::new(
+                crate::fact::row_to_fact(r)?,
+                r.get("salience")?,
+                "salience",
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::fact::attach_evidence(
+        conn,
+        facts.iter_mut().map(|h| &mut h.fact),
+        crate::trust::Quotes::Omit,
+    );
+    if facts.iter().any(|hit| hit.fact.evidence_off) {
+        return Err(Error::EvidenceUnavailable);
+    }
+    crate::search::rank_facts(&mut facts);
     if !facts.is_empty() {
         out.push_str("## Facts\n");
-        for (statement, valid_from, _extractor) in facts.into_iter().take(20) {
-            let line = match valid_from {
-                Some(v) => format!("- as of {}: {}\n", &v[..10.min(v.len())], statement),
-                None => format!("- {}\n", statement),
-            };
+        for hit in facts.into_iter().take(20) {
+            let f = hit.fact;
+            let date = f
+                .valid_from
+                .as_deref()
+                .map(|v| format!("as of {}: ", &v[..10.min(v.len())]))
+                .unwrap_or_default();
+            let line = format!(
+                "- {}{date}{} [{}]\n",
+                f.review_prefix(),
+                f.statement,
+                f.evidence.evidence_tier.label()
+            );
             let t = line.len() / 4;
             if spent + t > max_tokens {
                 break;
@@ -3949,8 +4025,8 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("p-ostrander", "person", "Ostrander")).unwrap();
         let id = create_task(&conn, "Draft the SAS award citation", None, None, None).unwrap();
-        add_task_about(&conn, &id, "Ostrander").unwrap();
-        set_task_waiting_on(&conn, &id, "Ostrander").unwrap();
+        add_task_about(&conn, &id, "Ostrander", "manual").unwrap();
+        set_task_waiting_on(&conn, &id, "Ostrander", "manual").unwrap();
 
         // Open: found either way.
         assert_eq!(
@@ -4036,7 +4112,7 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("p-nadia", "person", "Nadia")).unwrap();
         let id = create_task(&conn, "Send the revised figures", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
         set_task_status(&conn, &id, "done").unwrap();
 
         let found = tasks_for_entity(&conn, "p-nadia", true).unwrap();
@@ -4052,7 +4128,7 @@ mod tests {
         // A *refuted* association is different in kind and must not come
         // back: `invalidated_at` means it was never true.
         let other = create_task(&conn, "Book the venue", None, None, None).unwrap();
-        add_task_about(&conn, &other, "Nadia").unwrap();
+        add_task_about(&conn, &other, "Nadia", "manual").unwrap();
         conn.execute(
             "UPDATE fact SET invalidated_at = datetime('now')
               WHERE subject_id = ?1 AND predicate = 'about'",
@@ -4075,10 +4151,10 @@ mod tests {
         upsert_node(&conn, &Node::new("proj-tide", "project", "Tidelab")).unwrap();
 
         let about = create_task(&conn, "Write the intro", None, None, None).unwrap();
-        add_task_about(&conn, &about, "Wren").unwrap();
+        add_task_about(&conn, &about, "Wren", "manual").unwrap();
 
         let waiting = create_task(&conn, "Collect the consent forms", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &waiting, "Wren").unwrap();
+        set_task_waiting_on(&conn, &waiting, "Wren", "manual").unwrap();
 
         let assigned = create_task(&conn, "Book the room", None, None, None).unwrap();
         assert_fact(
@@ -4134,8 +4210,8 @@ mod tests {
         upsert_node(&conn, &Node::new("p-ostrander", "person", "Ostrander")).unwrap();
         let id = create_task(&conn, "Schedule the committee", None, None, None).unwrap();
 
-        add_task_about(&conn, &id, "Ostrander").unwrap();
-        add_task_about(&conn, &id, "Wren").unwrap();
+        add_task_about(&conn, &id, "Ostrander", "manual").unwrap();
+        add_task_about(&conn, &id, "Wren", "manual").unwrap();
         assert_eq!(
             task_about(&conn, &id).unwrap().len(),
             2,
@@ -4143,7 +4219,7 @@ mod tests {
         );
 
         // Re-adding is a no-op, so a re-run of the scan is safe.
-        add_task_about(&conn, &id, "Wren").unwrap();
+        add_task_about(&conn, &id, "Wren", "manual").unwrap();
         assert_eq!(task_about(&conn, &id).unwrap().len(), 2, "idempotent");
 
         assert!(remove_task_about(&conn, &id, "Wren").unwrap());
@@ -4156,7 +4232,7 @@ mod tests {
         );
 
         // A name the graph does not know is an error, never a new node.
-        assert!(add_task_about(&conn, &id, "Nobody At All").is_err());
+        assert!(add_task_about(&conn, &id, "Nobody At All", "manual").is_err());
         let minted: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM nodes WHERE name = 'Nobody At All'",
@@ -4167,7 +4243,7 @@ mod tests {
         assert_eq!(minted, 0, "a typo must not mint a plausible person");
 
         assert!(
-            add_task_about(&conn, "p-wren", "Ostrander").is_err(),
+            add_task_about(&conn, "p-wren", "Ostrander", "manual").is_err(),
             "not a task"
         );
     }
@@ -4345,7 +4421,7 @@ mod tests {
 
         // Editorial close: a human says this is not filed here.
         let unfiled = create_task(&conn, "Write the abstract", None, None, None).unwrap();
-        add_task_about(&conn, &unfiled, "Nadia").unwrap();
+        add_task_about(&conn, &unfiled, "Nadia", "manual").unwrap();
         assert_eq!(tasks_for_entity(&conn, "p-nadia", true).unwrap().len(), 1);
         assert!(remove_task_about(&conn, &unfiled, "Nadia").unwrap());
         assert!(
@@ -4355,7 +4431,7 @@ mod tests {
 
         // Temporal close: the work finished, and it was still theirs.
         let finished = create_task(&conn, "Send the figures", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &finished, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &finished, "Nadia", "manual").unwrap();
         set_task_status(&conn, &finished, "done").unwrap();
         let found = tasks_for_entity(&conn, "p-nadia", true).unwrap();
         assert_eq!(found.len(), 1, "finishing is not unfiling");
@@ -4377,9 +4453,9 @@ mod tests {
 
         // Set in error, then cleared: it should be as if it never was.
         let mistake = create_task(&conn, "Book the venue", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &mistake, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &mistake, "Nadia", "manual").unwrap();
         assert_eq!(tasks_for_entity(&conn, "p-nadia", true).unwrap().len(), 1);
-        set_task_waiting_on(&conn, &mistake, "").unwrap();
+        set_task_waiting_on(&conn, &mistake, "", "manual").unwrap();
         assert!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().is_empty(),
             "clearing a wrongly-set claim has to be able to undo it"
@@ -4387,8 +4463,8 @@ mod tests {
 
         // Handed on: she did hold it, and history keeps that.
         let handed = create_task(&conn, "Collect the forms", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &handed, "Nadia").unwrap();
-        set_task_waiting_on(&conn, &handed, "Wren").unwrap();
+        set_task_waiting_on(&conn, &handed, "Nadia", "manual").unwrap();
+        set_task_waiting_on(&conn, &handed, "Wren", "manual").unwrap();
         assert_eq!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().len(),
             1,
@@ -4414,7 +4490,7 @@ mod tests {
 
         set_task_status(&conn, &id, "done").unwrap();
         // A separate turn, recording who had owed it.
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
 
         let live: i64 = conn
             .query_row(
@@ -4443,7 +4519,9 @@ mod tests {
         let id = create_task(&conn, "Write the abstract", None, None, None).unwrap();
         let other = create_task(&conn, "Book the venue", None, None, None).unwrap();
 
-        let err = add_task_about(&conn, &id, "Wren").unwrap_err().to_string();
+        let err = add_task_about(&conn, &id, "Wren", "manual")
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("matches 2 nodes"),
             "it says what is ambiguous: {err}"
@@ -4457,11 +4535,11 @@ mod tests {
             "an ambiguous name files nothing — `about` is permanent"
         );
         // Naming the id resolves it.
-        add_task_about(&conn, &id, "wren-a").unwrap();
+        add_task_about(&conn, &id, "wren-a", "manual").unwrap();
         assert_eq!(task_about(&conn, &id).unwrap().len(), 1);
 
         // And a task is not something a task is about.
-        let err = add_task_about(&conn, &id, "Book the venue")
+        let err = add_task_about(&conn, &id, "Book the venue", "manual")
             .unwrap_err()
             .to_string();
         assert!(err.contains("is a task"), "{err}");
@@ -4480,7 +4558,7 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("p-nadia", "person", "Nadia")).unwrap();
         let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
         set_task_status(&conn, &id, "done").unwrap();
 
         let found = tasks_for_entity(&conn, "p-nadia", true).unwrap();
@@ -4499,8 +4577,8 @@ mod tests {
         // A RETRACTED claim must not reappear here — the correction removed
         // her from the card, and naming her would put her back on it.
         let other = create_task(&conn, "Book the venue", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &other, "Nadia").unwrap();
-        set_task_waiting_on(&conn, &other, "").unwrap();
+        set_task_waiting_on(&conn, &other, "Nadia", "manual").unwrap();
+        set_task_waiting_on(&conn, &other, "", "manual").unwrap();
         assert!(
             list_tasks(&conn, true)
                 .unwrap()
@@ -4571,21 +4649,22 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("p-nadia", "person", "Nadia")).unwrap();
         let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap();
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
 
-        let seen_before = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10).unwrap();
+        let seen_before =
+            crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10, false).unwrap();
         assert!(
             seen_before.iter().any(|f| f.predicate == "waiting_on"),
             "non-vacuous: the claim is on her timeline to begin with"
         );
 
-        set_task_waiting_on(&conn, &id, "").unwrap();
+        set_task_waiting_on(&conn, &id, "", "manual").unwrap();
 
         assert!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().is_empty(),
             "gone from the board"
         );
-        let after = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10).unwrap();
+        let after = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10, false).unwrap();
         assert!(
             !after.iter().any(|f| f.predicate == "waiting_on"),
             "and gone from the timeline — a retraction that only hides it \
@@ -4681,7 +4760,7 @@ mod tests {
 
         // ...so an as-of query today answers with the obligation, rather than
         // hiding it until it is already due.
-        let today = crate::fact::facts_as_of(&conn, "p-nadia", "2026-09-05", 10).unwrap();
+        let today = crate::fact::facts_as_of(&conn, "p-nadia", "2026-09-05", 10, false).unwrap();
         assert!(
             today.iter().any(|f| f.predicate == "waiting_on"),
             "an obligation is visible while it is still outstanding"
@@ -4760,8 +4839,8 @@ mod tests {
         upsert_node(&conn, &Node::new("p-wren", "person", "Wren")).unwrap();
         let id = create_task(&conn, "Book the venue", None, None, None).unwrap();
 
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap(); // wrong person
-        set_task_waiting_on(&conn, &id, "Wren").unwrap(); // the correction
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap(); // wrong person
+        set_task_waiting_on(&conn, &id, "Wren", "manual").unwrap(); // the correction
         assert_eq!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().len(),
             1,
@@ -4769,7 +4848,7 @@ mod tests {
         );
 
         // Now say it outright: nobody owes this.
-        set_task_waiting_on(&conn, &id, "").unwrap();
+        set_task_waiting_on(&conn, &id, "", "manual").unwrap();
         assert!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().is_empty(),
             "the clear reaches an already-closed row, or nothing ever can"
@@ -4785,7 +4864,7 @@ mod tests {
         upsert_node(&conn, &Node::new("p-nadia", "person", "Nadia")).unwrap();
         let scanned = create_task(&conn, "Ship the Tidelab pilot", None, None, None).unwrap();
         let asserted = create_task(&conn, "Write the summary", None, None, None).unwrap();
-        add_task_about(&conn, &asserted, "Nadia").unwrap();
+        add_task_about(&conn, &asserted, "Nadia", "manual").unwrap();
         propose_task_entities(&conn, true, 0).unwrap();
 
         let by_id = |id: &str| {
@@ -4854,8 +4933,8 @@ mod tests {
         upsert_node(&conn, &Node::new("p-wren", "person", "Wren")).unwrap();
         let id = create_task(&conn, "Collect the consent forms", None, None, None).unwrap();
 
-        set_task_waiting_on(&conn, &id, "Nadia").unwrap();
-        set_task_waiting_on(&conn, &id, "Wren").unwrap();
+        set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
+        set_task_waiting_on(&conn, &id, "Wren", "manual").unwrap();
 
         assert_eq!(
             tasks_for_entity(&conn, "p-nadia", true).unwrap().len(),
@@ -4953,7 +5032,7 @@ mod tests {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("p-nadia", "person", "Nadia")).unwrap();
         let id = create_task(&conn, "Send the revised figures", None, None, None).unwrap();
-        add_task_about(&conn, &id, "Nadia").unwrap();
+        add_task_about(&conn, &id, "Nadia", "manual").unwrap();
         assert_eq!(tasks_for_entity(&conn, "p-nadia", true).unwrap().len(), 1);
 
         // What `corrections::apply` does to a denial with no replacement:
@@ -5057,7 +5136,7 @@ mod tests {
 
         // The valid-time close (`remove_task_about`) is remembered too.
         let other = create_task(&conn, "Tidelab budget review", None, None, None).unwrap();
-        add_task_about(&conn, &other, "Tidelab").unwrap();
+        add_task_about(&conn, &other, "Tidelab", "manual").unwrap();
         remove_task_about(&conn, &other, "Tidelab").unwrap();
         assert_eq!(propose_task_entities(&conn, true, 0).unwrap().minted, 0);
     }

@@ -50,6 +50,8 @@ pub struct PackFlag {
     pub detail: String,
     /// The facts involved — served ones and their off-pack peers alike.
     pub fact_uids: Vec<String>,
+    /// One tier per uid. Flags are added after the pack's quote budget pass.
+    pub fact_evidence: Vec<crate::trust::LabeledEvidence>,
 }
 
 /// A (subject, predicate) key the pack touches, with the serving fact.
@@ -99,6 +101,28 @@ pub fn flag_pack(conn: &Connection, pack: &mut ContextPack, include_private: boo
     }
 
     flags.truncate(MAX_FLAGS_PER_PACK);
+    let uids: Vec<_> = flags
+        .iter()
+        .flat_map(|f| f.fact_uids.iter().map(String::as_str))
+        .collect();
+    let evidence = crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::Omit)
+        .unwrap_or_else(|err| {
+            read_warning!(
+                "mecha-graph: flag evidence lookup failed ({err}), treating facts as unverified"
+            );
+            crate::trust::EvidenceBatch {
+                evidence_off: true,
+                ..Default::default()
+            }
+        });
+    pack.evidence_off |= evidence.evidence_off;
+    for flag in &mut flags {
+        flag.fact_evidence = flag
+            .fact_uids
+            .iter()
+            .map(|uid| evidence.by_id.get(uid).cloned().unwrap_or_default())
+            .collect();
+    }
     pack.flags = flags;
     Ok(())
 }
@@ -167,6 +191,7 @@ fn detect_contradiction(
                 .collect::<Vec<_>>()
                 .join(" ⇄ ")
         ),
+        fact_evidence: vec![],
         fact_uids: rows.into_iter().map(|(u, _)| u).collect(),
     }))
 }
@@ -200,6 +225,7 @@ fn detect_denial(
         subject_id: key.subject_id.clone(),
         predicate: key.predicate.clone(),
         detail: format!("contested: \"{}\" vs \"{}\"", poss[0].1, negs[0].1),
+        fact_evidence: vec![],
         fact_uids: rows.iter().map(|(u, _, _)| u.clone()).collect(),
     }))
 }
@@ -267,6 +293,7 @@ fn detect_staleness(conn: &Connection, key: &PackKey) -> Result<Option<PackFlag>
             std::f64::consts::LN_2 / lambda,
             p_changed * 100.0
         ),
+        fact_evidence: vec![],
         fact_uids: vec![uid],
     }))
 }
@@ -297,6 +324,7 @@ mod tests {
                 source: None,
                 tags: vec![],
                 tier: None,
+                evidence: None,
                 text: String::new(),
             }],
             truncated: false,
@@ -306,6 +334,7 @@ mod tests {
             sources: vec![],
             window: None,
             flags: vec![],
+            evidence_off: false,
             vector_search_off: None,
         }
     }
@@ -321,9 +350,15 @@ mod tests {
     }
 
     #[test]
-    fn test_contradiction_flag_on_served_single_valued_fact() {
+    fn contradiction_flag_carries_tiers_without_quoting_either_fact() {
         let conn = open_memory().unwrap();
         nodes(&conn);
+        conn.execute_batch(
+            "INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash)
+             VALUES (1,'a','note','a','Ada works at X Corp','2026-01-01','a'),
+                    (2,'b','note','b','Ada works at Y Labs','2026-01-02','b');",
+        )
+        .unwrap();
         let uid = assert_fact(
             &conn,
             "person-a",
@@ -331,10 +366,10 @@ mod tests {
             Some("org-x"),
             None,
             "Ada works at X Corp",
-            None,
+            Some(1),
             None,
             0.9,
-            "test",
+            "llm",
         )
         .unwrap();
         assert_fact(
@@ -344,10 +379,10 @@ mod tests {
             Some("org-y"),
             None,
             "Ada works at Y Labs",
-            None,
+            Some(2),
             None,
             0.9,
-            "test",
+            "llm",
         )
         .unwrap();
 
@@ -358,6 +393,21 @@ mod tests {
         assert_eq!(pack.flags[0].fact_uids.len(), 2);
         assert!(pack.flags[0].detail.contains("X Corp"));
         assert!(pack.flags[0].detail.contains("Y Labs"));
+        let evidence = &pack.flags[0].fact_evidence;
+        assert_eq!(evidence.len(), 2);
+        for item in evidence {
+            assert_eq!(item.evidence.evidence_tier, crate::trust::Tier::Unverified);
+            assert!(item.evidence.quote.is_none());
+            assert_eq!(serde_json::to_value(item).unwrap()["tier"], "reviewed");
+        }
+        assert!(!pack.evidence_off);
+        // Staleness still needs the trail. Break just the measurement column.
+        conn.execute_batch(
+            "ALTER TABLE fact_observation RENAME COLUMN method TO unavailable_method",
+        )
+        .unwrap();
+        flag_pack(&conn, &mut pack, true).unwrap();
+        assert!(pack.evidence_off);
     }
 
     #[test]

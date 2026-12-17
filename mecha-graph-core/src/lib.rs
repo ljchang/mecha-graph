@@ -12,6 +12,23 @@
 //! interface returns a token-bounded, provenance-carrying, freshness-stamped
 //! slice — see [`router::ContextPack`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static QUIET_READS: AtomicBool = AtomicBool::new(false);
+
+/// The TUI owns the terminal for the rest of the process and displays read status itself.
+pub fn silence_read_warnings() {
+    QUIET_READS.store(true, Ordering::Relaxed);
+}
+
+macro_rules! read_warning {
+    ($($arg:tt)*) => {
+        if !$crate::QUIET_READS.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 pub mod contacts;
 pub mod context;
 pub mod corrections;

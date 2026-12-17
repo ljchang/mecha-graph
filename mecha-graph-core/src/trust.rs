@@ -1,4 +1,4 @@
-//! Shared sighting rules and report-only evidence tiers.
+//! Shared sighting rules and evidence tiers for reports and serving.
 
 use crate::{episode, fact, Result};
 use chrono::{DateTime, NaiveDate};
@@ -6,11 +6,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Repeated,
     Confirmed,
+    #[default]
     #[serde(other)]
     Unverified,
 }
@@ -112,7 +113,14 @@ pub(crate) struct Measures {
     pub days: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEASURED_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn measure(sightings: &[Sighting], extractor: &str) -> Measures {
+    #[cfg(test)]
+    MEASURED_FACTS.set(MEASURED_FACTS.get() + 1);
     let mut episodes = HashSet::new();
     let mut days = HashSet::new();
     let mut origins = HashSet::new();
@@ -180,22 +188,12 @@ pub(crate) fn sighting_sql(method: &str) -> String {
     )
 }
 
-/// Load the founding citation (including legacy citation-only facts) and
-/// the observation trail together. Keep methods distinct so a later attendee
-/// observation can confirm an existing fact even on the same episode.
-/// A user verification needs no episode and contributes no origin.
-pub(crate) fn sightings(
-    conn: &Connection,
-    fact_id: Option<i64>,
-) -> Result<HashMap<i64, Vec<Sighting>>> {
-    let scope = if fact_id.is_some() {
-        "fact WHERE id=?1"
-    } else {
-        "fact_current"
-    };
-    let mut stmt = conn.prepare(&format!(
+/// Shared input for measurement and excerpts. Preserve citation-only facts
+/// and distinct methods on the same episode. Verification needs no episode.
+fn citations(scope: &str) -> String {
+    format!(
         "WITH facts AS (
-            SELECT id, episode_id, COALESCE(extractor,'') AS extractor FROM {scope}
+            SELECT id, uid, episode_id, COALESCE(extractor,'') AS extractor FROM {scope}
          ), citations AS (
             SELECT id AS fact_id, episode_id, 'asserted' AS kind, extractor AS method
             FROM facts WHERE episode_id IS NOT NULL
@@ -204,38 +202,292 @@ pub(crate) fn sightings(
             FROM fact_observation o JOIN facts f ON f.id=o.fact_id
             WHERE (o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL)
                OR (o.kind='verified' AND o.method='user')
+         )"
+    )
+}
+
+const SELECTED: &str = "fact WHERE id IN (SELECT value FROM json_each(?1))";
+
+/// One query for either the report's live positives or an explicit set
+/// (which can include denials and history). Keep even facts with no
+/// eligible sightings so structured extractors still get their override.
+pub(crate) fn measure_facts(
+    conn: &Connection,
+    ids: Option<&[i64]>,
+) -> Result<HashMap<i64, Measures>> {
+    let scope = if ids.is_some() {
+        SELECTED
+    } else {
+        "fact_current"
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "{}, eligible AS (
+           SELECT c.fact_id, c.kind, c.method, e.source, e.source_id, e.occurred_at
+           FROM citations c LEFT JOIN episode e ON e.id=c.episode_id
+           WHERE c.kind='verified' OR ({})
          )
-         SELECT c.fact_id, c.kind, c.method, e.source, e.source_id, e.occurred_at
-         FROM citations c LEFT JOIN episode e ON e.id=c.episode_id
-         WHERE c.kind='verified'
-            OR ({sighting})",
-        sighting = sighting_sql("c.method"),
+         SELECT f.id, f.extractor, c.kind, c.method, c.source, c.source_id, c.occurred_at
+         FROM facts f LEFT JOIN eligible c ON c.fact_id=f.id ORDER BY f.id",
+        citations(scope),
+        sighting_sql("c.method")
     ))?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(fact_id))?;
-    let mut by_fact = HashMap::<i64, Vec<Sighting>>::new();
+    let mut rows = stmt.query(rusqlite::params_from_iter(
+        ids.map(serde_json::to_string).transpose()?,
+    ))?;
+    let mut result = HashMap::new();
+    let mut current: Option<(i64, String)> = None;
+    let mut trail = Vec::new();
     while let Some(row) = rows.next()? {
-        by_fact.entry(row.get(0)?).or_default().push(Sighting {
-            kind: row.get(1)?,
-            method: row.get(2)?,
-            source: row.get::<_, Option<_>>(3)?.unwrap_or_default(),
-            source_id: row.get::<_, Option<_>>(4)?.unwrap_or_default(),
-            occurred_at: row.get::<_, Option<_>>(5)?.unwrap_or_default(),
-        });
+        let id = row.get(0)?;
+        if current.as_ref().is_none_or(|(prev, _)| *prev != id) {
+            if let Some((prev, extractor)) = current.replace((id, row.get(1)?)) {
+                result.insert(prev, measure(&trail, &extractor));
+                trail.clear();
+            }
+        }
+        if let Some(kind) = row.get(2)? {
+            trail.push(Sighting {
+                kind,
+                method: row.get(3)?,
+                source: row.get::<_, Option<_>>(4)?.unwrap_or_default(),
+                source_id: row.get::<_, Option<_>>(5)?.unwrap_or_default(),
+                occurred_at: row.get::<_, Option<_>>(6)?.unwrap_or_default(),
+            });
+        }
     }
-    Ok(by_fact)
+    if let Some((id, extractor)) = current {
+        result.insert(id, measure(&trail, &extractor));
+    }
+    Ok(result)
 }
 
 pub fn support_for(conn: &Connection, fact_id: i64) -> Result<Support> {
-    let extractor: String = conn.query_row(
-        "SELECT COALESCE(extractor,'') FROM fact WHERE id=?1",
-        [fact_id],
-        |r| r.get(0),
+    Ok(measure_facts(conn, Some(&[fact_id]))?
+        .remove(&fact_id)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+        .support)
+}
+
+/// Additive fields on a served fact. The acceptance label stays separate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactEvidence {
+    #[serde(default)]
+    pub evidence_tier: Tier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+/// Evidence served separately from its fact must carry acceptance too.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LabeledEvidence {
+    pub tier: String,
+    #[serde(flatten)]
+    pub evidence: FactEvidence,
+}
+
+impl FactEvidence {
+    pub fn annotate(&self, mut item: serde_json::Value) -> serde_json::Value {
+        item["evidence_tier"] = self.evidence_tier.label().into();
+        if let Some(quote) = &self.quote {
+            item["quote"] = quote.as_str().into();
+        }
+        item
+    }
+
+    pub fn label(&self) -> String {
+        let tier = self.evidence_tier.label();
+        match &self.quote {
+            Some(q) => format!("[{tier}] {q:?}"),
+            None => format!("[{tier}]"),
+        }
+    }
+}
+
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Repeated => "repeated",
+            Self::Confirmed => "confirmed",
+        }
+    }
+}
+
+/// Never quote a denial. A cited episode can affirm the very object
+/// that the correction rejects. The denial still gets its evidence tier.
+///
+/// Use a linked candidate's exact excerpt when available. Otherwise
+/// prefer the founding episode, then the earliest eligible citation.
+/// Check the episode's sensitivity directly even for a visible fact.
+/// A long episode that holds neither the stored excerpt, the statement
+/// nor the object gives no quote: its opening lines are not the support.
+/// A short one is shown whole.
+fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "{}, excerpts AS (
+          SELECT f.id, e.id AS ep, e.id IS f.episode_id AS founding, e.body,
+                 COALESCE(NULLIF(instr(lower(e.body), lower(NULLIF(trim(claim.statement),''))),0),
+                          NULLIF(instr(lower(e.body), lower(NULLIF(trim(COALESCE(obj.name,claim.object_value)),''))),0)) AS pos,
+                 CASE WHEN json_valid(p.payload) THEN
+                    COALESCE(json_extract(p.payload,'$.evidence'),json_extract(p.payload,'$.quote'))
+                 END AS excerpt
+          FROM facts f JOIN citations c ON c.fact_id=f.id
+          JOIN episode e ON e.id=c.episode_id
+          JOIN fact claim ON claim.id=f.id
+          LEFT JOIN nodes obj ON obj.id=claim.object_id
+          LEFT JOIN fact_candidate p ON p.fact_uid=f.uid AND p.episode_id=e.id
+             AND p.status IN ('accepted','shadow') AND COALESCE(p.proposed_by,'candidate')=c.method
+          WHERE claim.polarity='positive' AND c.kind IN ('asserted','corroborated') AND ({})
+            AND (?2 OR e.sensitivity IN ('public','personal')) AND trim(e.body)<>''
+        ), choices AS (
+          SELECT id, ep, founding,
+                 CASE WHEN pos IS NOT NULL THEN trim(substr(body,MAX(1,pos-80),240))
+                      WHEN length(trim(body))<=240 THEN trim(body) END AS snippet,
+                 CASE WHEN typeof(excerpt)='text' AND trim(excerpt)<>'' AND instr(body,excerpt)>0
+                      THEN substr(trim(excerpt),1,240) END AS exact
+          FROM excerpts
+        )
+        SELECT id, COALESCE(exact,snippet) FROM choices WHERE COALESCE(exact,snippet) IS NOT NULL
+        ORDER BY id, exact IS NULL, founding DESC, ep, exact",
+        citations(SELECTED),
+        sighting_sql("c.method")
+    ))?;
+    let mut rows = stmt.query(rusqlite::params![
+        serde_json::to_string(ids)?,
+        include_private
+    ])?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let quote: String = r.get(1)?;
+        if !quote.trim().is_empty() {
+            out.entry(r.get(0)?).or_insert(quote);
+        }
+    }
+    Ok(out)
+}
+
+/// Surfaces outside the quote budget request tiers only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quotes {
+    Omit,
+    PublicAndPersonal,
+    IncludePrivate,
+}
+
+impl Quotes {
+    pub(crate) fn for_read(include_private: bool) -> Self {
+        if include_private {
+            Self::IncludePrivate
+        } else {
+            Self::PublicAndPersonal
+        }
+    }
+}
+
+/// A fallback tier is indistinguishable from a measured Unverified tier.
+/// Keep the status of this read alongside the data, including for UID lookups.
+#[derive(Default)]
+pub(crate) struct EvidenceBatch<K, V = FactEvidence> {
+    pub by_id: HashMap<K, V>,
+    pub evidence_off: bool,
+}
+
+impl EvidenceBatch<i64> {
+    pub fn labeled(&self, id: i64, tier: String) -> LabeledEvidence {
+        LabeledEvidence {
+            tier,
+            evidence: self.by_id.get(&id).cloned().unwrap_or_default(),
+        }
+    }
+}
+
+/// Object envelopes built with json! follow the same omission rule as ContextPack.
+pub fn with_evidence_status(mut out: serde_json::Value, evidence_off: bool) -> serde_json::Value {
+    if evidence_off {
+        out["evidence_off"] = true.into();
+    }
+    out
+}
+
+/// Serving fails closed on missing evidence while the report propagates errors.
+pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> EvidenceBatch<i64> {
+    if ids.is_empty() {
+        return EvidenceBatch::default();
+    }
+    let mut evidence_off = false;
+    let measures = measure_facts(conn, Some(ids)).unwrap_or_else(|err| {
+        evidence_off = true;
+        read_warning!("mecha-graph: measure_facts failed ({err}), treating facts as unverified");
+        HashMap::new()
+    });
+    let needs_quote: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            policy != Quotes::Omit
+                && measures
+                    .get(id)
+                    .is_none_or(|m| m.support.tier != Tier::Confirmed)
+        })
+        .collect();
+    let quotes =
+        quotes(conn, &needs_quote, policy == Quotes::IncludePrivate).unwrap_or_else(|err| {
+            evidence_off = true;
+            read_warning!("mecha-graph: quotes failed ({err}), omitting excerpts");
+            HashMap::new()
+        });
+    let by_id = ids
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                FactEvidence {
+                    evidence_tier: measures
+                        .get(&id)
+                        .map(|m| m.support.tier)
+                        .unwrap_or_default(),
+                    quote: quotes.get(&id).cloned(),
+                },
+            )
+        })
+        .collect();
+    EvidenceBatch {
+        by_id,
+        evidence_off,
+    }
+}
+
+pub(crate) fn evidence_by_uid(
+    conn: &Connection,
+    uids: &[&str],
+    policy: Quotes,
+) -> Result<EvidenceBatch<String, LabeledEvidence>> {
+    if uids.is_empty() {
+        return Ok(EvidenceBatch::default());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,uid,tier FROM fact WHERE uid IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = sightings(conn, Some(fact_id))?;
-    Ok(classify(
-        rows.get(&fact_id).map_or(&[], Vec::as_slice),
-        &extractor,
-    ))
+    let (ids, keys): (Vec<i64>, Vec<(String, String)>) = stmt
+        .query_map([serde_json::to_string(uids)?], |r| {
+            Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let evidence = evidence_for(conn, &ids, policy);
+    let by_id = keys
+        .into_iter()
+        .zip(ids)
+        .map(|((uid, tier), id)| (uid, evidence.labeled(id, tier)))
+        .collect();
+    Ok(EvidenceBatch {
+        by_id,
+        evidence_off: evidence.evidence_off,
+    })
 }
 
 #[cfg(test)]

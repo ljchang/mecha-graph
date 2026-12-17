@@ -12,6 +12,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use mecha_graph_core::rusqlite::Connection;
+use mecha_graph_core::trust::Quotes;
 use mecha_graph_core::{entity_audit, episode, fact, graph, gtd, precheck, rollup, router, stats};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -468,14 +469,15 @@ fn empty_fact_fields() -> Vec<(&'static str, LineEdit)> {
     ]
 }
 
-pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::Result<()> {
+fn new_app(conn: Connection, db_path: std::path::PathBuf) -> App {
+    mecha_graph_core::silence_read_warnings();
     // Not probed here: the embedding server runs on demand, so a probe at
     // launch would add its cold start to every `mecha-graph tui` and load
     // the model for someone who never presses Ctrl-E. `run_search` probes
     // when a semantic search is asked for (found on review).
     let embedder = Some(mecha_graph_core::embed::Embedder::default());
 
-    let mut app = App {
+    App {
         conn,
         db_path,
         pending_close: None,
@@ -550,7 +552,11 @@ pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::R
         stats_text: None,
         needs_clear: false,
         status: "Tab/S-Tab cycle · 1-7 jump when not typing · Esc backs out · Ctrl-Q quit".into(),
-    };
+    }
+}
+
+pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::Result<()> {
+    let mut app = new_app(conn, db_path);
     app.reload_review()?;
     app.reload_merge()?;
 
@@ -854,6 +860,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
                     source: Some(r.get(1)?),
                     tags: vec![],
                     tier: None,
+                    evidence: None,
                     text: body.chars().take(200).collect(),
                 })
             })?
@@ -885,6 +892,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
             sources: vec![],
             window: None,
             flags: vec![],
+            evidence_off: false,
             vector_search_off: None,
         });
         app.search.list.select(if n == 0 { None } else { Some(0) });
@@ -941,9 +949,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
     // "semantic" only when a vector arm actually ran — never over keyword
     // results, which would be a claim, not just silence. The router drops
     // the arm itself over another model's stored vectors and says so in
-    // the pack; its warning goes to a stderr the alternate screen hides,
-    // so the status line is the only place the owner can see it (found on
-    // review).
+    // the pack. The TUI shows that warning on the status line.
     let stale = pack.vector_search_off.clone();
     app.search.mode = search_mode(embedder.is_some(), semantic_failed.is_some(), &pack);
     app.status = match (&semantic_failed, unavailable) {
@@ -1040,7 +1046,7 @@ impl App {
     }
 
     fn reload_shadow(&mut self) -> mecha_graph_core::Result<()> {
-        self.review.shadow = mecha_graph_core::shadow::surfaced(
+        (self.review.shadow, _) = mecha_graph_core::shadow::surfaced_counted(
             &self.conn,
             mecha_graph_core::shadow::DEFAULT_SURFACE_LIMIT,
         )?;
@@ -1243,7 +1249,7 @@ impl App {
         self.entity.summary = mecha_graph_core::context::get_node_context(&self.conn, node_id)?
             .map(|c| c.summary)
             .filter(|s| !s.is_empty());
-        self.entity.facts = fact::facts_for_node(&self.conn, node_id, 200)?;
+        self.entity.facts = fact::facts_for_node(&self.conn, node_id, 200, Quotes::Omit)?;
         self.entity.episodes = episode::episodes_for_node(&self.conn, node_id, 30)?;
         self.entity.list.select(if self.entity.facts.is_empty() {
             None
@@ -1268,7 +1274,7 @@ impl App {
     fn refresh_entity(&mut self) -> mecha_graph_core::Result<()> {
         if let Some(node) = &self.entity.node {
             let id = node.id.clone();
-            self.entity.facts = fact::facts_for_node(&self.conn, &id, 200)?;
+            self.entity.facts = fact::facts_for_node(&self.conn, &id, 200, Quotes::Omit)?;
             let len = self.entity.facts.len();
             let sel = self.entity.list.selected().unwrap_or(0);
             self.entity.list.select(if len == 0 {
@@ -2376,7 +2382,7 @@ fn handle_search(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph
                     },
                     _ => {
                         app.search.detail = Some(DetailState {
-                            base: format!("{}\n\nkind: {} · id: {}", item.text, item.kind, item.id),
+                            base: format!("{}\nkind: {} · id: {}", item.text, item.kind, item.id),
                             episode_id: None,
                             anns: vec![],
                             annotate: None,
@@ -3067,6 +3073,8 @@ fn handle_gtd(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph_co
 
 // ─── Drawing ─────────────────────────────────────────────────────────────────
 
+const UNKNOWN_TIER: &str = "[unverified?]";
+
 fn draw(f: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -3114,7 +3122,28 @@ fn draw(f: &mut Frame, app: &mut App) {
         Screen::Stats => draw_stats(f, app, chunks[1]),
     }
 
-    let status = Paragraph::new(app.status.as_str()).style(Style::default().fg(Color::DarkGray));
+    let evidence_off = match app.screen {
+        Screen::Review if app.review.shadow_view => {
+            app.review.shadow.iter().any(|s| s.fact.evidence_off)
+        }
+        Screen::Entity if app.entity.mode == EntityMode::View => {
+            app.entity.facts.iter().any(|f| f.evidence_off)
+        }
+        Screen::Search => app.search.pack.as_ref().is_some_and(|p| p.evidence_off),
+        Screen::Gtd => app.gtd.items.iter().any(|t| t.evidence_off),
+        _ => false,
+    };
+    let mut status = Line::default();
+    if evidence_off {
+        status.push_span(Span::styled(
+            "Evidence unavailable · ",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    status.push_span(Span::styled(
+        app.status.as_str(),
+        Style::default().fg(Color::DarkGray),
+    ));
     f.render_widget(status, chunks[2]);
 }
 
@@ -3384,6 +3413,12 @@ fn draw_review_shadow(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("{:.2} ", sf.fact.confidence),
                     Style::default().fg(Color::DarkGray),
                 ),
+                Span::raw(sf.fact.review_prefix()),
+                Span::raw(if sf.fact.evidence_off {
+                    format!("{UNKNOWN_TIER} ")
+                } else {
+                    String::new()
+                }),
                 Span::raw(sf.fact.statement.chars().take(70).collect::<String>()),
                 Span::styled(tag, Style::default().fg(Color::Yellow)),
             ]))
@@ -3418,13 +3453,19 @@ fn draw_review_shadow(f: &mut Frame, app: &mut App, area: Rect) {
             let detail = match app.selected_shadow() {
                 Some(sf) => {
                     let mut text = format!(
-                        "{}
+                        "{}{} {}
 
 class:      {} · {}
 confidence: {:.2}
 since:      {}
 ",
+                        sf.fact.review_prefix(),
                         sf.fact.statement,
+                        if sf.fact.evidence_off {
+                            UNKNOWN_TIER.into()
+                        } else {
+                            sf.fact.evidence.label()
+                        },
                         sf.fact.extractor.as_deref().unwrap_or("?"),
                         sf.fact.predicate,
                         sf.fact.confidence,
@@ -3925,6 +3966,17 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             let src = item.source.clone().unwrap_or_default();
             lines.push(ListItem::new(Line::from(vec![
                 Span::styled(format!("{when} "), Style::default().fg(Color::DarkGray)),
+                Span::raw(if item.tier.is_some() {
+                    "[UNREVIEWED] "
+                } else {
+                    ""
+                }),
+                Span::raw(
+                    item.evidence
+                        .as_ref()
+                        .map(|e| format!("[{}] ", e.evidence_tier.label()))
+                        .unwrap_or_default(),
+                ),
                 Span::raw(
                     item.text
                         .lines()
@@ -4232,6 +4284,11 @@ fn draw_entity(f: &mut Frame, app: &mut App, area: Rect) {
                         Span::styled(arrow, Style::default().fg(Color::Yellow)),
                         Span::styled(mark, Style::default().fg(Color::Red)),
                         Span::styled(unrev, Style::default().fg(Color::Yellow)),
+                        Span::raw(if fact.evidence_off {
+                            format!("{UNKNOWN_TIER} ")
+                        } else {
+                            format!("[{}] ", fact.evidence.evidence_tier.label())
+                        }),
                         Span::styled(fact.statement.chars().take(70).collect::<String>(), body),
                     ]))
                 })
@@ -4492,6 +4549,135 @@ fn draw_stats(f: &mut Frame, app: &mut App, area: Rect) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn aggregate_detail_puts_metadata_on_the_next_line() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        let mut app = new_app(conn, Default::default());
+        let mut results = pack(None);
+        results.items.push(router::PackItem {
+            kind: "aggregate".into(),
+            id: "note".into(),
+            text: "Two notes".into(),
+            score: 2.0,
+            occurred_at: None,
+            valid_from: None,
+            source: None,
+            tags: vec![],
+            tier: None,
+            evidence: None,
+        });
+        app.search.pack = Some(results);
+        app.search.list.select(Some(0));
+        handle_search(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(
+            app.search.detail.unwrap().base,
+            "Two notes\nkind: aggregate · id: note"
+        );
+    }
+
+    fn kiln_app() -> App {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        fact::assert_fact(
+            &conn,
+            "kiln",
+            "uses",
+            None,
+            Some("clay"),
+            "Uses clay",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
+        new_app(conn, Default::default())
+    }
+
+    fn render(app: &mut App) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+        let frame = terminal.draw(|f| draw(f, app)).unwrap();
+        frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn entity_fact_row_shows_tier_without_quote() {
+        let mut app = kiln_app();
+        // Only the quote scan needs candidates. Tier-only reads must still work.
+        app.conn.execute_batch("DROP TABLE fact_candidate").unwrap();
+        app.open_entity("kiln").unwrap();
+        assert!(!app.entity.facts[0].evidence_off);
+        app.refresh_entity().unwrap();
+        assert!(!app.entity.facts[0].evidence_off);
+        app.entity.facts[0].evidence.quote = Some("Sample excerpt".into());
+        let screen = render(&mut app);
+        assert!(screen.contains("[unverified] Uses clay"));
+        assert!(!screen.contains("Sample excerpt"));
+        assert!(!screen.contains("Evidence unavailable"));
+
+        app.conn
+            .execute_batch("DROP TABLE fact_observation")
+            .unwrap();
+        app.refresh_entity().unwrap();
+        let screen = render(&mut app);
+        assert!(screen.contains("[unverified?] Uses clay"));
+        assert_eq!(screen.matches("Evidence unavailable").count(), 1);
+    }
+
+    #[test]
+    fn shadow_review_marks_unmeasured_evidence() {
+        let mut app = kiln_app();
+        app.conn
+            .execute_batch(
+                "UPDATE fact SET tier='shadow';
+                 INSERT INTO retrieval_touch (kind, ref_id, touches, first_at, last_at)
+                 SELECT 'fact', uid, 1, datetime('now'), datetime('now') FROM fact;
+                 DROP TABLE fact_observation",
+            )
+            .unwrap();
+        app.screen = Screen::Review;
+        app.review.shadow_view = true;
+        app.reload_shadow().unwrap();
+        let screen = render(&mut app);
+        assert!(screen.contains("[UNREVIEWED] Uses clay [unverified?]"));
+        assert!(screen.contains("[UNREVIEWED] [unverified?] Uses clay"));
+        assert_eq!(screen.matches("Evidence unavailable").count(), 1);
+    }
+
+    #[test]
+    fn search_marks_shadow_before_evidence() {
+        let mut app = kiln_app();
+        app.conn
+            .execute_batch("UPDATE fact SET tier='shadow'")
+            .unwrap();
+        app.screen = Screen::Search;
+        app.search.input = LineEdit::from("clay");
+        run_search(&mut app, false).unwrap();
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("[UNREVIEWED] [unverified] Uses clay"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn search_reports_one_evidence_warning_on_the_status_line() {
+        let mut app = kiln_app();
+        app.conn
+            .execute_batch("DROP TABLE fact_observation")
+            .unwrap();
+        app.screen = Screen::Search;
+        app.search.input = LineEdit::from("clay");
+        run_search(&mut app, false).unwrap();
+        assert!(app.search.pack.as_ref().unwrap().evidence_off);
+        assert_eq!(render(&mut app).matches("Evidence unavailable").count(), 1);
+    }
+
     fn pack(off: Option<&str>) -> router::ContextPack {
         router::ContextPack {
             v: 1,
@@ -4508,6 +4694,7 @@ mod tests {
             sources: vec![],
             window: None,
             flags: vec![],
+            evidence_off: false,
             vector_search_off: off.map(str::to_string),
         }
     }

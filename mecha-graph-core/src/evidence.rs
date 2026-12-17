@@ -52,7 +52,7 @@ pub struct TierCounts {
 }
 
 impl TierCounts {
-    fn add(&mut self, tier: Tier) {
+    pub(crate) fn add(&mut self, tier: Tier) {
         match tier {
             Tier::Unverified => self.unverified += 1,
             Tier::Repeated => self.repeated += 1,
@@ -72,6 +72,7 @@ pub struct ComputedTiers {
     pub total: TierCounts,
     pub reviewed: TierCounts,
     pub shadow: TierCounts,
+    pub by_route: BTreeMap<&'static str, TierCounts>,
     pub by_extractor: BTreeMap<&'static str, TierCounts>,
     pub top_predicates: Vec<(String, TierCounts)>,
     pub conflicts: Conflicts,
@@ -352,6 +353,11 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
             None if extractor == "reflect" => Known("reflect"),
             None if extractor == "npmi" => Known("npmi"),
             _ if row.get::<_, bool>("verified")? => Known("human_accepted"),
+            None if extractor == crate::gtd::TASK_AGENT
+                && matches!(predicate, "about" | "waiting_on") =>
+            {
+                Known("agent_task")
+            }
             _ => Undetermined(
                 "No matching candidate, user verification or recognized direct extractor.",
             ),
@@ -625,7 +631,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
          UNION ALL
          SELECT kind, value FROM node_identifier WHERE node_id=?2 AND kind='url'",
     )?;
-    let mut sightings = trust::sightings(conn, None)?;
+    let mut measured = trust::measure_facts(conn, None)?;
     let mut all = Cohort::default();
     let mut llm = Cohort::default();
     let mut shadow_age: Vec<_> = [None]
@@ -643,8 +649,9 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
         let extractor: String = row.get(1)?;
         let shadow: bool = row.get(2)?;
         let id: i64 = row.get("id")?;
-        let trail = sightings.remove(&id).unwrap_or_default();
-        let measures = trust::measure(&trail, &extractor);
+        let measures = measured
+            .remove(&id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         tiers.add(row, &predicate, &extractor, shadow, measures.support.tier)?;
         if predicate == "works_at" {
             works_at.add(row, &mut keys, measures.support.tier)?;
@@ -657,6 +664,12 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             }
         };
         routes.entry(name).or_default().add(shadow);
+        tiers
+            .counts
+            .by_route
+            .entry(name)
+            .or_default()
+            .add(measures.support.tier);
         all.add(&predicate, shadow, &measures);
         if extractor == "llm" {
             llm.add(&predicate, shadow, &measures);
@@ -691,7 +704,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             "Human acceptance includes confirmed shadows. Confirmation replaces the original status.",
             "Historical verdicts follow review --proposers, including legacy accepts without a reviewer.",
             "Days use UTC episode dates. Kinds group sources by prefix. Repetition requires two dates and two origins.",
-            "Computed tiers are report-only. Owner verification or structured evidence can confirm even a single sighting.",
+            "Owner verification or structured evidence can confirm even a single sighting.",
             "An affiliation is an address, not employment.",
             "The public mail provider list is fixed and small, so person_has_org_email is an upper bound.",
             "Pending contradictions take precedence over similarity. Retrieval is read for facts only; a pending candidate has none.",
@@ -928,6 +941,24 @@ mod tests {
         assert_eq!(w["affiliation_differs"], 1);
         assert_eq!(w["affiliation_none"], 2);
         assert!(!report.to_string().contains("hidden-"));
+    }
+
+    #[test]
+    fn owner_verified_task_link_routes_to_human_accepted() {
+        use crate::gtd;
+        let conn = fixture();
+        let task = gtd::create_task(&conn, "Inspect widget", None, None, None).unwrap();
+        gtd::add_task_about(&conn, &task, "Widgetxyz", gtd::TASK_AGENT).unwrap();
+        assert_eq!(report(&conn).unwrap().routes["agent_task"].reviewed, 1);
+        let id = conn
+            .query_row("SELECT id FROM fact WHERE predicate='about'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        fact::record_observation(&conn, id, None, "verified", "user", None).unwrap();
+        let r = report(&conn).unwrap();
+        assert!(!r.routes.contains_key("agent_task"));
+        assert_eq!(r.routes["human_accepted"].reviewed, 1);
     }
 
     #[test]

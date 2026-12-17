@@ -292,14 +292,24 @@ pub fn source_coverage(
 }
 
 pub fn episodes_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Vec<Episode>> {
+    episodes_for_node_visible(conn, node_id, limit, true)
+}
+
+/// Historical readers apply the same sensitivity gate to previews as to facts.
+pub fn episodes_for_node_visible(
+    conn: &Connection,
+    node_id: &str,
+    limit: i64,
+    include_private: bool,
+) -> Result<Vec<Episode>> {
     let mut stmt = conn.prepare_cached(
         "SELECT e.* FROM episode e
          JOIN mention m ON m.episode_id = e.id
-         WHERE m.node_id = ?1
+         WHERE m.node_id = ?1 AND (?3 OR e.sensitivity IN ('public','personal'))
          ORDER BY e.occurred_at DESC LIMIT ?2",
     )?;
     let eps = stmt
-        .query_map(params![node_id, limit], row_to_episode)?
+        .query_map(params![node_id, limit, include_private], row_to_episode)?
         .collect::<std::result::Result<_, _>>()?;
     Ok(eps)
 }

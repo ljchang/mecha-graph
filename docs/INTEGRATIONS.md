@@ -193,6 +193,10 @@ isolated.
   context pack carries `vector_search_off: "<why>"` — rather than compare
   across one. `embed` records the identity before the first vector
   lands, so an interrupted run resumes.
+- **`evidence_off: true`** on a pack or other fact-bearing response means
+  evidence measurement or quote retrieval failed. Treat unknown support
+  as unverified. A missing excerpt can reflect that failure. Healthy
+  responses omit the key. Each failure also produces a stderr warning.
 - **The model name decides the prompt wording and the cosine thresholds**
   (`embed_model::KNOWN_MODELS`), matched exactly:
 

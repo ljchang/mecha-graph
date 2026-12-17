@@ -61,10 +61,11 @@ pub struct PackItem {
     pub tags: Vec<String>,
     /// V021 review-on-use: Some(tier) for an UNREVIEWED (shadow) fact —
     /// the label consumers must carry beside the extractor. None for
-    /// reviewed facts and every non-fact item, keeping their serialized
-    /// shape byte-identical to pre-V021 packs.
+    /// reviewed facts and every non-fact item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    #[serde(flatten)]
+    pub evidence: Option<crate::trust::FactEvidence>,
     pub text: String,
 }
 
@@ -110,6 +111,10 @@ pub struct ContextPack {
     /// stale until someone re-embeds. Omitted when vectors were usable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_search_off: Option<String>,
+    /// Evidence measurement or quote retrieval failed for this pack.
+    /// Unknown support falls back to Unverified. Omitted on healthy reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
 }
 
 /// Which halves of the graph a retrieval may draw on (PLAN.md: the
@@ -339,6 +344,51 @@ pub fn detect_entities(
         }
     }
     Ok((entities, ambiguous))
+}
+
+pub const AS_OF_ENTITY_LIMIT: i64 = 25;
+
+/// Preserve the CLI's entity headings in the flat JSON used by both readers.
+/// A fact can belong to two groups when the query names both endpoints.
+pub fn as_of_json(
+    conn: &Connection,
+    query: &str,
+    entities: &[DetectedEntity],
+    ambiguous: &[AmbiguousEntity],
+    as_of: &str,
+    include_private: bool,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut evidence_off = false;
+    for entity in entities {
+        let facts = crate::fact::facts_as_of(
+            conn,
+            &entity.node_id,
+            as_of,
+            AS_OF_ENTITY_LIMIT + 1,
+            include_private,
+        )?;
+        evidence_off |= facts.iter().any(|f| f.evidence_off);
+        truncated |= facts.len() > AS_OF_ENTITY_LIMIT as usize;
+        for f in facts.into_iter().take(AS_OF_ENTITY_LIMIT as usize) {
+            items.push(f.evidence.annotate(json!({
+                "kind": "fact", "entity": entity.name, "id": f.uid, "text": f.statement,
+                "tier": f.tier, "valid_from": f.valid_from, "valid_to": f.valid_to
+            })));
+        }
+    }
+    let mut out = json!({
+        "v": 1, "as_of": as_of, "items": items,
+        "ambiguous": ambiguous, "truncated": truncated
+    });
+    if entities.is_empty() {
+        // Detection scans free text. Preserve the entire unresolved query.
+        out["unresolved"] = json!([query]);
+    }
+    Ok(crate::trust::with_evidence_status(out, evidence_off))
 }
 
 /// The statement's own leading noun phrase, for claims that name nothing
@@ -752,6 +802,7 @@ pub fn query_lens(
         window: lens.window.clone(),
         flags: vec![],
         vector_search_off: None,
+        evidence_off: false,
     };
     // Stored vectors of another identity are not ranked against this
     // model's query: drop the embedder for the whole pack, before dispatch.
@@ -830,6 +881,7 @@ pub fn query_lens(
                         source: Some("person_interaction".into()),
                         tags: vec![],
                         tier: None,
+                        evidence: None,
                         text,
                     });
                     graph::increment_node_access(conn, &e.node_id)?;
@@ -900,6 +952,9 @@ pub fn query_lens(
     let before = pack.items.len();
     pack.items.retain(|i| {
         spent += estimate_tokens(&i.text);
+        if let Some(ev) = &i.evidence {
+            spent += estimate_tokens(&ev.label());
+        }
         spent <= budget
     });
     if pack.items.len() < before {
@@ -1034,38 +1089,37 @@ fn recall_into(
     // ("what app did I build for X's defense?") are answered by facts
     // that never reference X. Tried and reverted 2026-08-12: the hard
     // filter cost a gold-set recall miss; the eval guard caught it.
-    let fact_hits = if scope.facts() {
+    let mut fact_hits = if scope.facts() {
         search::hybrid_facts(conn, embedder, query_str, include_private, k.min(10))?
     } else {
         vec![]
     };
+    let uids: Vec<_> = fact_hits.iter().map(|h| h.fact.uid.as_str()).collect();
+    let demand = crate::ledger::activations(conn, "fact", &uids).unwrap_or_default();
+    for hit in &mut fact_hits {
+        hit.score += ACT_WEIGHT * demand.get(&hit.fact.uid).copied().unwrap_or_default();
+    }
+    search::order_facts(&mut fact_hits);
     for hit in fact_hits {
-        if let Ok(f) = conn.query_row(
-            "SELECT * FROM fact WHERE id = ?1",
-            params![hit.id],
-            crate::fact::row_to_fact,
-        ) {
-            let text = match &f.valid_from {
-                Some(v) => format!("as of {}: {}", v, f.statement),
-                None => f.statement.clone(),
-            };
-            let nudge = touch_nudge(conn, "fact", &f.uid);
-            // Provenance labeling (review-on-use): a shadow fact is served,
-            // but never silently — the consumer sees `unreviewed` beside
-            // the extractor it already gets.
-            let tier = f.is_shadow().then(|| f.tier.clone());
-            pack.items.push(PackItem {
-                kind: "fact".into(),
-                id: f.uid,
-                score: hit.score + nudge,
-                occurred_at: None,
-                valid_from: f.valid_from,
-                source: f.extractor,
-                tags: vec![],
-                tier,
-                text,
-            });
-        }
+        let f = hit.fact;
+        pack.evidence_off |= f.evidence_off;
+        let text = match &f.valid_from {
+            Some(v) => format!("as of {}: {}", v, f.statement),
+            None => f.statement.clone(),
+        };
+        let tier = f.is_shadow().then(|| f.tier.clone());
+        pack.items.push(PackItem {
+            kind: "fact".into(),
+            id: f.uid,
+            score: hit.score,
+            occurred_at: None,
+            valid_from: f.valid_from,
+            source: f.extractor,
+            tags: vec![],
+            tier,
+            evidence: Some(f.evidence),
+            text,
+        });
     }
 
     let hits = if scope.evidence() {
@@ -1110,6 +1164,7 @@ fn recall_into(
             source: Some(ep.source),
             tags: episode::tags_for(conn, hit.id)?,
             tier: None,
+            evidence: None,
             text: preview,
         });
     }
@@ -1200,6 +1255,7 @@ fn anchored_fallback(
             source: Some(ep.source),
             tags: episode::tags_for(conn, ep.id)?,
             tier: None,
+            evidence: None,
             text: preview,
         });
     }
@@ -1272,6 +1328,7 @@ fn aggregate_into(
                 source: Some(source.clone()),
                 tags: vec![],
                 tier: None,
+                evidence: None,
                 text: format!("{}: {} episodes via {}", e.name, count, source),
             });
         }
@@ -1321,6 +1378,7 @@ fn aggregate_into(
                 source: Some("person_interaction".into()),
                 tags: vec![],
                 tier: None,
+                evidence: None,
                 text: format!("{name} — {count} interactions{last}"),
             });
         }
@@ -1344,6 +1402,7 @@ fn aggregate_into(
                 source: Some(source.clone()),
                 tags: vec![],
                 tier: None,
+                evidence: None,
                 text: format!("{count} episodes from {source}"),
             });
         }

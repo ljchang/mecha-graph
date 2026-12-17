@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fact search, entity lists and boot memory now rank by evidence.
+  Shadow facts get an additional 0.8 multiplier so strong matches can
+  still earn review. Accepted facts rank higher at equal relevance and
+  evidence tier and win score ties.
+- Served facts carry `evidence_tier`. Positive facts below confirmed
+  can also carry a quote. Denials, boot memory and pack flags show
+  the tier alone. Acceptance history stays intact.
+- `evidence` counts evidence tiers by acceptance route.
+  `evidence-compare --queries <PATH> [--k 10]` compares keyword rankings
+  on a read-only graph and prints counts only.
+
 - Saved node ids now resolve after a merge in CLI `entity` and MCP entity
   reads. JSON includes `redirected_from` when a lookup follows a merge.
   Repairs reject the old id and report the kept id.
@@ -29,8 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mecha-graph evidence` now counts unverified, repeated and confirmed
   facts by stored tier, extractor family and the 15 most common predicates.
   It also counts conflicts within and across evidence tiers for single-valued
-  predicates. These counts have no effect on which facts the graph accepts,
-  serves, ranks or expires. Its corroboration counts now group sources by
+  predicates. Its corroboration counts now group sources by
   kind (the name before the first dot), so two sources of one kind no
   longer count as independent.
 - `mecha-graph evidence` shows how many live `works_at` facts have keys for
@@ -82,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `query --as-of` warns on stderr even when piped and reports unresolved
+  input in JSON. Both CLI and `kg_search` historical results name each
+  item's entity and flag truncation above 25 facts per entity.
+- New `about` and `waiting_on` links from MCP task tools start unverified
+  and remain visible on the board. The owner's `task-about --add` still
+  creates confirmed links. Existing links are unchanged.
+- TUI entity rows keep the evidence tier and omit the quote.
 - Episodes stamped by `kg_upsert` and observations with an `agent:` or
   `probe` prefix on the episode source or method supply neither support
   nor a founding prior. This includes episodeless `agent:<name>` proposals.

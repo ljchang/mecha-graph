@@ -94,12 +94,16 @@ pub struct ContextSection {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AssembledContext {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     /// Root-first instruction chain; innermost wins on conflict — the consumer
     /// should present them in this order so later (inner) overrides earlier.
     pub sections: Vec<ContextSection>,
     /// Facts from the bounded edge neighborhood, rendered with valid_from
     /// ("as of ..."), because undated personal facts age badly (§8.3).
     pub facts: Vec<String>,
+    /// In the same order as the rendered facts, including after truncation.
+    pub fact_evidence: Vec<crate::trust::LabeledEvidence>,
     pub truncated: bool,
     pub budget_tokens: usize,
 }
@@ -170,9 +174,12 @@ pub fn assemble_context(
     }
 
     // Neighborhood facts, bounded.
+    let mut fact_evidence = Vec::new();
     let mut fact_lines = Vec::new();
     let mut spent_facts = 0usize;
-    for f in fact::facts_for_node(conn, node_id, 50)? {
+    let facts = fact::facts_for_node(conn, node_id, 50, crate::trust::Quotes::PublicAndPersonal)?;
+    let evidence_off = facts.iter().any(|f| f.evidence_off);
+    for f in facts {
         // A denial is settled knowledge; mark it so a consumer cannot
         // mistake it for a weak positive.
         let neg = if f.polarity == "negative" {
@@ -182,23 +189,30 @@ pub fn assemble_context(
         };
         // A shadow fact is knowledge nobody vetted; the label rides the
         // line itself so no consumer can drop it in passing.
-        let unrev = if f.is_shadow() { "[UNREVIEWED] " } else { "" };
+        let unrev = f.review_prefix();
         let line = match &f.valid_from {
             Some(v) => format!("{unrev}{neg}as of {}: {}", v, f.statement),
             None => format!("{unrev}{neg}{}", f.statement),
         };
-        let t = estimate_tokens(&line);
+        let line = format!("{line} [{}]", f.evidence.evidence_tier.label());
+        let t = estimate_tokens(&line) + f.evidence.quote.as_deref().map_or(0, estimate_tokens);
         if spent_facts + t > fact_budget {
             truncated = true;
             break;
         }
         spent_facts += t;
         fact_lines.push(line);
+        fact_evidence.push(crate::trust::LabeledEvidence {
+            tier: f.tier,
+            evidence: f.evidence,
+        });
     }
 
     Ok(AssembledContext {
+        evidence_off,
         sections,
         facts: fact_lines,
+        fact_evidence,
         truncated,
         budget_tokens,
     })
@@ -284,6 +298,14 @@ mod tests {
         let ctx = assemble_context(&conn, "ada", 500).unwrap();
         let shadow_line = ctx.facts.iter().find(|l| l.contains("dive club")).unwrap();
         assert!(shadow_line.starts_with("[UNREVIEWED] "));
+        for (line, ev) in ctx.facts.iter().zip(&ctx.fact_evidence) {
+            let tier = if line.contains("dive club") {
+                "shadow"
+            } else {
+                "reviewed"
+            };
+            assert_eq!(serde_json::to_value(ev).unwrap()["tier"], tier);
+        }
         let reviewed_line = ctx
             .facts
             .iter()
