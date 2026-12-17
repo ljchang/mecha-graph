@@ -654,9 +654,11 @@ mod tests {
             "we were NOT wrong to believe it — decay is not error"
         );
         // The belief still answers for the period it held.
-        assert!(!crate::fact::facts_as_of(&conn, "a", "2026-01-15", 10)
-            .unwrap()
-            .is_empty());
+        assert!(
+            !crate::fact::facts_as_of(&conn, "a", "2026-01-15", 10, false)
+                .unwrap()
+                .is_empty()
+        );
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM event_log WHERE kind = 'belief_decayed'",
@@ -1080,14 +1082,14 @@ mod tests {
         );
         for date in ["2016-01-01", "2026-01-01", "2030-01-01"] {
             assert!(
-                crate::fact::facts_as_of(&conn, "a", date, 10)
+                crate::fact::facts_as_of(&conn, "a", date, 10, false)
                     .unwrap()
                     .is_empty(),
                 "a belief that was never true answers no as-of date ({date})"
             );
         }
         // The history of having believed it survives.
-        assert!(!crate::fact::timeline(&conn, "a", None, None)
+        assert!(!crate::fact::timeline(&conn, "a", None, None, false)
             .unwrap()
             .is_empty());
     }

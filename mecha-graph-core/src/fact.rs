@@ -39,6 +39,8 @@ pub struct Fact {
     /// it is about to matter. Test with [`Fact::is_shadow`], never
     /// `== "shadow"` — an unknown tier must read as unreviewed.
     pub tier: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     #[serde(flatten)]
     pub evidence: crate::trust::FactEvidence,
 }
@@ -74,6 +76,7 @@ pub fn row_to_fact(row: &rusqlite::Row) -> std::result::Result<Fact, rusqlite::E
         sensitivity: row.get("sensitivity")?,
         polarity: row.get("polarity")?,
         tier: row.get("tier")?,
+        evidence_off: false,
         evidence: Default::default(),
     })
 }
@@ -1099,20 +1102,21 @@ pub(crate) fn attach_evidence<'a>(
     let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
     let mut evidence = crate::trust::evidence_for(conn, &ids, policy);
     for f in facts {
-        f.evidence = evidence.remove(&f.id).unwrap_or_default();
+        f.evidence_off = evidence.evidence_off;
+        f.evidence = evidence.by_id.remove(&f.id).unwrap_or_default();
     }
 }
 
+/// Bare row lookup for mutations and navigation. Readers that serve the
+/// evidence tier or quote must call `attach_evidence` with their quote policy.
 pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
-    let mut fact = conn
+    Ok(conn
         .query_row(
             "SELECT * FROM fact WHERE uid = ?1",
             params![uid],
             row_to_fact,
         )
-        .optional()?;
-    attach_evidence(conn, &mut fact, crate::trust::Quotes::PublicAndPersonal);
-    Ok(fact)
+        .optional()?)
 }
 
 /// Current facts for a subject (both directions).
@@ -1193,18 +1197,29 @@ pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Ve
 /// Deliberately does NOT filter on `invalidated_at` — supersession sets both
 /// timelines, and a superseded fact was still true during its validity window.
 /// ("What did I believe on date D" is the separate system-time query.)
-pub fn facts_as_of(conn: &Connection, node_id: &str, as_of: &str, limit: i64) -> Result<Vec<Fact>> {
+pub fn facts_as_of(
+    conn: &Connection,
+    node_id: &str,
+    as_of: &str,
+    limit: i64,
+    include_private: bool,
+) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT * FROM fact
          WHERE (subject_id = ?1 OR object_id = ?1)
            AND (valid_from IS NULL OR valid_from <= ?2)
            AND (valid_to IS NULL OR valid_to > ?2)
+           AND (?4 OR sensitivity IN ('public','personal'))
          ORDER BY ingested_at DESC LIMIT ?3",
     )?;
     let mut facts = stmt
-        .query_map(params![node_id, as_of, limit], row_to_fact)?
+        .query_map(params![node_id, as_of, limit, include_private], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
+    attach_evidence(
+        conn,
+        &mut facts,
+        crate::trust::Quotes::for_read(include_private),
+    );
     Ok(facts)
 }
 
@@ -1214,18 +1229,24 @@ pub fn timeline(
     node_id: &str,
     from: Option<&str>,
     to: Option<&str>,
+    include_private: bool,
 ) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT * FROM fact
          WHERE (subject_id = ?1 OR object_id = ?1)
            AND (?2 IS NULL OR COALESCE(valid_from, ingested_at) >= ?2)
            AND (?3 IS NULL OR COALESCE(valid_from, ingested_at) <= ?3)
+           AND (?4 OR sensitivity IN ('public','personal'))
          ORDER BY COALESCE(valid_from, ingested_at) ASC",
     )?;
     let mut facts = stmt
-        .query_map(params![node_id, from, to], row_to_fact)?
+        .query_map(params![node_id, from, to, include_private], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
+    attach_evidence(
+        conn,
+        &mut facts,
+        crate::trust::Quotes::for_read(include_private),
+    );
     Ok(facts)
 }
 
@@ -4102,12 +4123,12 @@ mod tests {
         assert_eq!(current[0].object_id.as_deref(), Some("aim3"));
 
         // As of March: Aim 2 was true.
-        let march = facts_as_of(&conn, "nadia", "2026-03-15", 10).unwrap();
+        let march = facts_as_of(&conn, "nadia", "2026-03-15", 10, false).unwrap();
         assert_eq!(march.len(), 1);
         assert_eq!(march[0].object_id.as_deref(), Some("aim2"));
 
         // Timeline shows both.
-        let tl = timeline(&conn, "nadia", None, None).unwrap();
+        let tl = timeline(&conn, "nadia", None, None, false).unwrap();
         assert_eq!(tl.len(), 2);
     }
 

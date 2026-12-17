@@ -111,6 +111,10 @@ pub struct ContextPack {
     /// stale until someone re-embeds. Omitted when vectors were usable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_search_off: Option<String>,
+    /// Evidence measurement or quote retrieval failed for this pack.
+    /// Unknown support falls back to Unverified. Omitted on healthy reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
 }
 
 /// Which halves of the graph a retrieval may draw on (PLAN.md: the
@@ -348,16 +352,26 @@ pub const AS_OF_ENTITY_LIMIT: i64 = 25;
 /// A fact can belong to two groups when the query names both endpoints.
 pub fn as_of_json(
     conn: &Connection,
+    query: &str,
     entities: &[DetectedEntity],
     ambiguous: &[AmbiguousEntity],
     as_of: &str,
+    include_private: bool,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
 
     let mut items = Vec::new();
     let mut truncated = false;
+    let mut evidence_off = false;
     for entity in entities {
-        let facts = crate::fact::facts_as_of(conn, &entity.node_id, as_of, AS_OF_ENTITY_LIMIT + 1)?;
+        let facts = crate::fact::facts_as_of(
+            conn,
+            &entity.node_id,
+            as_of,
+            AS_OF_ENTITY_LIMIT + 1,
+            include_private,
+        )?;
+        evidence_off |= facts.iter().any(|f| f.evidence_off);
         truncated |= facts.len() > AS_OF_ENTITY_LIMIT as usize;
         for f in facts.into_iter().take(AS_OF_ENTITY_LIMIT as usize) {
             items.push(f.evidence.annotate(json!({
@@ -366,10 +380,15 @@ pub fn as_of_json(
             })));
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "v": 1, "as_of": as_of, "items": items,
         "ambiguous": ambiguous, "truncated": truncated
-    }))
+    });
+    if entities.is_empty() {
+        // Detection scans free text. Preserve the entire unresolved query.
+        out["unresolved"] = json!([query]);
+    }
+    Ok(crate::trust::with_evidence_status(out, evidence_off))
 }
 
 /// The statement's own leading noun phrase, for claims that name nothing
@@ -783,6 +802,7 @@ pub fn query_lens(
         window: lens.window.clone(),
         flags: vec![],
         vector_search_off: None,
+        evidence_off: false,
     };
     // Stored vectors of another identity are not ranked against this
     // model's query: drop the embedder for the whole pack, before dispatch.
@@ -1082,6 +1102,7 @@ fn recall_into(
     search::order_facts(&mut fact_hits);
     for hit in fact_hits {
         let f = hit.fact;
+        pack.evidence_off |= f.evidence_off;
         let text = match &f.valid_from {
             Some(v) => format!("as of {}: {}", v, f.statement),
             None => f.statement.clone(),

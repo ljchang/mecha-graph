@@ -5,7 +5,6 @@ use chrono::{DateTime, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Once;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -363,20 +362,41 @@ pub(crate) enum Quotes {
     IncludePrivate,
 }
 
-/// Serving fails closed on missing evidence while the report propagates errors.
-pub(crate) fn evidence_for(
-    conn: &Connection,
-    ids: &[i64],
-    policy: Quotes,
-) -> HashMap<i64, FactEvidence> {
-    if ids.is_empty() {
-        return HashMap::new();
+impl Quotes {
+    pub(crate) fn for_read(include_private: bool) -> Self {
+        if include_private {
+            Self::IncludePrivate
+        } else {
+            Self::PublicAndPersonal
+        }
     }
+}
+
+/// A fallback tier is indistinguishable from a measured Unverified tier.
+/// Keep the status of this read alongside the data, including for UID lookups.
+#[derive(Default)]
+pub(crate) struct EvidenceBatch<K> {
+    pub by_id: HashMap<K, FactEvidence>,
+    pub evidence_off: bool,
+}
+
+/// Object envelopes built with json! follow the same omission rule as ContextPack.
+pub fn with_evidence_status(mut out: serde_json::Value, evidence_off: bool) -> serde_json::Value {
+    if evidence_off {
+        out["evidence_off"] = true.into();
+    }
+    out
+}
+
+/// Serving fails closed on missing evidence while the report propagates errors.
+pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> EvidenceBatch<i64> {
+    if ids.is_empty() {
+        return EvidenceBatch::default();
+    }
+    let mut evidence_off = false;
     let measures = measure_facts(conn, Some(ids)).unwrap_or_else(|err| {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| {
-            eprintln!("mecha-graph: measure_facts failed ({err}), treating facts as unverified")
-        });
+        evidence_off = true;
+        eprintln!("mecha-graph: measure_facts failed ({err}), treating facts as unverified");
         HashMap::new()
     });
     let needs_quote: Vec<_> = ids
@@ -391,11 +411,12 @@ pub(crate) fn evidence_for(
         .collect();
     let mut quotes =
         quotes(conn, &needs_quote, policy == Quotes::IncludePrivate).unwrap_or_else(|err| {
-            static WARN: Once = Once::new();
-            WARN.call_once(|| eprintln!("mecha-graph: quotes failed ({err}), omitting excerpts"));
+            evidence_off = true;
+            eprintln!("mecha-graph: quotes failed ({err}), omitting excerpts");
             HashMap::new()
         });
-    ids.iter()
+    let by_id = ids
+        .iter()
         .map(|&id| {
             (
                 id,
@@ -408,16 +429,20 @@ pub(crate) fn evidence_for(
                 },
             )
         })
-        .collect()
+        .collect();
+    EvidenceBatch {
+        by_id,
+        evidence_off,
+    }
 }
 
 pub(crate) fn evidence_by_uid(
     conn: &Connection,
     uids: &[&str],
     policy: Quotes,
-) -> Result<HashMap<String, FactEvidence>> {
+) -> Result<EvidenceBatch<String>> {
     if uids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(EvidenceBatch::default());
     }
     let mut stmt = conn
         .prepare_cached("SELECT id,uid FROM fact WHERE uid IN (SELECT value FROM json_each(?1))")?;
@@ -429,11 +454,15 @@ pub(crate) fn evidence_by_uid(
         .into_iter()
         .unzip();
     let mut evidence = evidence_for(conn, &ids, policy);
-    Ok(keys
+    let by_id = keys
         .into_iter()
         .zip(ids)
-        .map(|(uid, id)| (uid, evidence.remove(&id).unwrap_or_default()))
-        .collect())
+        .map(|(uid, id)| (uid, evidence.by_id.remove(&id).unwrap_or_default()))
+        .collect();
+    Ok(EvidenceBatch {
+        by_id,
+        evidence_off: evidence.evidence_off,
+    })
 }
 
 #[cfg(test)]

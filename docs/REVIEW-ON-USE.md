@@ -50,11 +50,15 @@ Extraction output lands as *shadow facts*: retrievable, but marked.
 ### 2. Demand-driven review triggers
 
 After fusion, a shadow's score is its relevance times its evidence-tier
-weight times `SHADOW_WEIGHT` (0.8). An accepted fact ranks higher at
-equal relevance and evidence tier. A stronger shadow match can still
-reach the pack, where `ledger::record` records the retrieval that
-triggers review. The router adds demand without applying the weights
-again. Accepted facts win ties.
+weight times `SHADOW_WEIGHT` (0.8), which equals the Unverified weight.
+At equal relevance, even a Confirmed shadow (relevance × 1.0 × 0.8)
+can only tie the lowest-scoring accepted fact (Unverified, relevance × 0.8).
+The accepted fact wins the tie. Keep
+`SHADOW_WEIGHT <= UNVERIFIED_WEIGHT / CONFIRMED_WEIGHT` when tuning.
+
+A stronger shadow match can still reach the pack, where `ledger::record`
+records the retrieval that triggers review. The router adds demand
+after this comparison without applying the weights again.
 
 A shadow fact is surfaced for verdict only when:
 

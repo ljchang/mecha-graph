@@ -385,10 +385,17 @@ what was cited. It does not establish that the statement is true.
 Search requires an explicit opt-in for private excerpts. Historical
 reads show support on file today.
 
-For historical queries, CLI and MCP JSON identify each fact's group by
-the resolved entity name in `entity`. Both return up to 25 facts per
-entity and set `truncated` if any group has more. The TUI entity list
-shows the evidence tier beside each statement and omits quotes.
+As-of search and timeline reads include only public and personal facts,
+quotes and episode previews by default. Use `include_private: true` on
+`kg_search` or `kg_timeline`, or `--private` on CLI `query --as-of` and
+`entity --as-of`, to include private material.
+
+For as-of search, CLI and MCP JSON identify each fact's group by the
+resolved entity name in `entity`. Both return up to 25 facts per entity
+and set `truncated` if any group has more. If no entity resolves,
+`unresolved` contains the full query as its only element. A known entity
+with no facts at that date yields empty `items` and omits `unresolved`.
+The TUI entity list shows the evidence tier and omits quotes.
 
 Node context keeps its `facts` strings and pairs them in order with
 `fact_evidence`. Node context and router packs charge fact quotes to
@@ -400,8 +407,7 @@ existing tuples with `stale_evidence` and `verify_evidence`. Tasks
 expose evidence on each `about` link and next to the current and past
 `waiting_on` names.
 
-The envelope carries three further self-descriptions, each omitted when
-it has nothing to say:
+The envelope omits each of the following fields when it has nothing to report.
 
 - **`flags`** (≤2) — problems mecha-graph detected in what it is about to
   return: a contradiction on a single-valued predicate, a denial
@@ -418,6 +424,12 @@ it has nothing to say:
   reason as `scope`: a verifier must be able to tell a thin pack from a
   degraded retriever, and a stale index (unlike a down server) stays
   stale until someone re-embeds.
+- **`evidence_off: true`** means evidence measurement or quote retrieval
+  failed on this read. Facts stay visible. Unknown support defaults to
+  `unverified`. A quote failure leaves measured tiers intact and omits
+  excerpts. The marker appears on each affected JSON envelope, or on
+  affected rows when a CLI command returns an array. Healthy reads omit
+  it even when every fact is unverified. Each failure also warns on stderr.
 
 ## Time, privacy, and ops
 

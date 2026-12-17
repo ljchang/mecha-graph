@@ -61,6 +61,8 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaimCheck {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     #[serde(flatten)]
     pub evidence: crate::trust::FactEvidence,
     pub fact_uid: String,
@@ -82,12 +84,17 @@ pub struct ClaimCheck {
 
 /// Verify one live fact by uid.
 pub fn verify_fact(conn: &Connection, uid: &str) -> Result<ClaimCheck> {
-    let Some(f) = fact::get_fact_by_uid(conn, uid)? else {
+    let Some(mut f) = fact::get_fact_by_uid(conn, uid)? else {
         return Ok(missing(uid, "no fact with this uid"));
     };
     if f.valid_to.is_some() || f.invalidated_at.is_some() {
         return Ok(missing(uid, "fact is superseded — a stale provenance ref"));
     }
+    fact::attach_evidence(
+        conn,
+        std::iter::once(&mut f),
+        crate::trust::Quotes::PublicAndPersonal,
+    );
     check(conn, &f)
 }
 
@@ -132,6 +139,7 @@ fn severity(v: Verdict) -> u8 {
 
 fn missing(uid: &str, detail: &str) -> ClaimCheck {
     ClaimCheck {
+        evidence_off: false,
         evidence: Default::default(),
         fact_uid: uid.into(),
         statement: String::new(),
@@ -374,6 +382,7 @@ fn assembled(
     conflicts_with: Vec<String>,
 ) -> ClaimCheck {
     ClaimCheck {
+        evidence_off: f.evidence_off,
         evidence: f.evidence.clone(),
         fact_uid: f.uid.clone(),
         statement: f.statement.clone(),

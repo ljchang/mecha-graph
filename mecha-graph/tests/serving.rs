@@ -169,3 +169,82 @@ fn cli_task_about_confirms_the_owners_link() {
         1
     );
 }
+
+#[test]
+fn cli_historical_reads_require_private_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let conn = db::open(&path).unwrap();
+    graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+    fact::assert_fact(
+        &conn,
+        "kiln",
+        "uses",
+        None,
+        Some("glaze"),
+        "Restricted glaze",
+        None,
+        None,
+        0.9,
+        "manual",
+    )
+    .unwrap();
+    conn.execute("UPDATE fact SET sensitivity='private'", [])
+        .unwrap();
+    for command in ["query", "entity"] {
+        for format in ["--json", "--text"] {
+            let mut args = vec![command, "Kilnfixture", "--as-of", "2099-01-01", format];
+            let visible = |args: &[&str]| {
+                String::from_utf8_lossy(&cli(&path, args).stdout).contains("Restricted glaze")
+            };
+            assert!(!visible(&args));
+            args.push("--private");
+            assert!(visible(&args));
+        }
+    }
+}
+
+#[test]
+fn cli_reports_evidence_failure_on_each_entity_and_as_of_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let conn = db::open(&path).unwrap();
+    for name in ["Kilnfixture", "Clayfixture"] {
+        graph::upsert_node(&conn, &graph::Node::new(name, "topic", name)).unwrap();
+    }
+    fact::assert_fact(
+        &conn,
+        "Kilnfixture",
+        "uses",
+        Some("Clayfixture"),
+        None,
+        "Glaze",
+        None,
+        None,
+        0.9,
+        "manual",
+    )
+    .unwrap();
+    conn.execute_batch("DROP TABLE fact_observation").unwrap();
+    for args in [
+        vec!["entity", "Kilnfixture", "--json"],
+        vec!["entity", "Kilnfixture", "--json", "--as-of", "2099-01-01"],
+        vec![
+            "query",
+            "Kilnfixture Clayfixture",
+            "--json",
+            "--as-of",
+            "2099-01-01",
+        ],
+    ] {
+        let out = cli(&path, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let envelope = if args[0] == "entity" { &json[0] } else { &json };
+        assert_eq!(envelope["evidence_off"], true);
+        // As-of measures each endpoint separately in a single CLI process.
+        let calls = if args[0] == "query" { 2 } else { 1 };
+        assert_eq!(stderr.matches("measure_facts failed").count(), calls);
+        assert_eq!(stderr.matches("quotes failed").count(), calls);
+    }
+}

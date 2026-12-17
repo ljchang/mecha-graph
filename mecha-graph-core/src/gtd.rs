@@ -11,6 +11,8 @@ pub const TASK_STATUSES: &[&str] = &["next", "inbox", "scheduled", "waiting", "d
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskItem {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     pub node_id: String,
     pub name: String,
     pub status: String,
@@ -357,6 +359,7 @@ fn list_tasks_filtered(
                 .map(unpack)
                 .collect();
             Ok(TaskItem {
+                evidence_off: false,
                 node_id: r.get(0)?,
                 name: r.get(1)?,
                 status: r.get(2)?,
@@ -393,8 +396,12 @@ fn list_tasks_filtered(
         crate::trust::evidence_for(conn, &links, crate::trust::Quotes::PublicAndPersonal);
     let mut ordered = links
         .into_iter()
-        .map(|id| evidence.remove(&id).unwrap_or_default());
+        .map(|id| evidence.by_id.remove(&id).unwrap_or_default());
     for t in &mut tasks {
+        t.evidence_off = evidence.evidence_off
+            && (t.waiting_on.is_some()
+                || !t.about.is_empty()
+                || !t.previously_waiting_on.is_empty());
         if t.waiting_on.is_some() {
             t.waiting_on_evidence = ordered.next();
         }
@@ -4640,7 +4647,8 @@ mod tests {
         let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
         set_task_waiting_on(&conn, &id, "Nadia", "manual").unwrap();
 
-        let seen_before = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10).unwrap();
+        let seen_before =
+            crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10, false).unwrap();
         assert!(
             seen_before.iter().any(|f| f.predicate == "waiting_on"),
             "non-vacuous: the claim is on her timeline to begin with"
@@ -4652,7 +4660,7 @@ mod tests {
             tasks_for_entity(&conn, "p-nadia", true).unwrap().is_empty(),
             "gone from the board"
         );
-        let after = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10).unwrap();
+        let after = crate::fact::facts_as_of(&conn, "p-nadia", "2099-01-01", 10, false).unwrap();
         assert!(
             !after.iter().any(|f| f.predicate == "waiting_on"),
             "and gone from the timeline — a retraction that only hides it \
@@ -4748,7 +4756,7 @@ mod tests {
 
         // ...so an as-of query today answers with the obligation, rather than
         // hiding it until it is already due.
-        let today = crate::fact::facts_as_of(&conn, "p-nadia", "2026-09-05", 10).unwrap();
+        let today = crate::fact::facts_as_of(&conn, "p-nadia", "2026-09-05", 10, false).unwrap();
         assert!(
             today.iter().any(|f| f.predicate == "waiting_on"),
             "an obligation is visible while it is still outstanding"

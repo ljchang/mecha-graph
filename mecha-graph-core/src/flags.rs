@@ -105,13 +105,22 @@ pub fn flag_pack(conn: &Connection, pack: &mut ContextPack, include_private: boo
         .iter()
         .flat_map(|f| f.fact_uids.iter().map(String::as_str))
         .collect();
-    let evidence =
-        crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::Omit).unwrap_or_default();
+    let evidence = crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::Omit)
+        .unwrap_or_else(|err| {
+            eprintln!(
+                "mecha-graph: flag evidence lookup failed ({err}), treating facts as unverified"
+            );
+            crate::trust::EvidenceBatch {
+                evidence_off: true,
+                ..Default::default()
+            }
+        });
+    pack.evidence_off |= evidence.evidence_off;
     for flag in &mut flags {
         flag.fact_evidence = flag
             .fact_uids
             .iter()
-            .map(|uid| evidence.get(uid).cloned().unwrap_or_default())
+            .map(|uid| evidence.by_id.get(uid).cloned().unwrap_or_default())
             .collect();
     }
     pack.flags = flags;
@@ -325,6 +334,7 @@ mod tests {
             sources: vec![],
             window: None,
             flags: vec![],
+            evidence_off: false,
             vector_search_off: None,
         }
     }
@@ -389,6 +399,14 @@ mod tests {
             assert_eq!(item.evidence_tier, crate::trust::Tier::Unverified);
             assert!(item.quote.is_none());
         }
+        assert!(!pack.evidence_off);
+        // Staleness still needs the trail. Break just the measurement column.
+        conn.execute_batch(
+            "ALTER TABLE fact_observation RENAME COLUMN method TO unavailable_method",
+        )
+        .unwrap();
+        flag_pack(&conn, &mut pack, true).unwrap();
+        assert!(pack.evidence_off);
     }
 
     #[test]

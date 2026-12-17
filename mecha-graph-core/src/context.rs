@@ -94,6 +94,8 @@ pub struct ContextSection {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AssembledContext {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     /// Root-first instruction chain; innermost wins on conflict — the consumer
     /// should present them in this order so later (inner) overrides earlier.
     pub sections: Vec<ContextSection>,
@@ -175,7 +177,9 @@ pub fn assemble_context(
     let mut fact_evidence = Vec::new();
     let mut fact_lines = Vec::new();
     let mut spent_facts = 0usize;
-    for f in fact::facts_for_node(conn, node_id, 50)? {
+    let facts = fact::facts_for_node(conn, node_id, 50)?;
+    let evidence_off = facts.iter().any(|f| f.evidence_off);
+    for f in facts {
         // A denial is settled knowledge; mark it so a consumer cannot
         // mistake it for a weak positive.
         let neg = if f.polarity == "negative" {
@@ -202,6 +206,7 @@ pub fn assemble_context(
     }
 
     Ok(AssembledContext {
+        evidence_off,
         sections,
         facts: fact_lines,
         fact_evidence,

@@ -6,6 +6,7 @@ mod render;
 mod tui;
 
 use clap::{Parser, Subcommand};
+use mecha_graph_core::trust::with_evidence_status;
 use mecha_graph_core::{
     db, embed, entity_audit, episode, eval, fact, graph, gtd, rollup, router, sources, stats,
 };
@@ -258,7 +259,7 @@ enum Command {
         k: usize,
         #[arg(long, default_value_t = 4000)]
         budget: usize,
-        /// Include private-tier episodes
+        /// Include private-tier facts and episodes
         #[arg(long)]
         private: bool,
         /// Bi-temporal: facts as of this date (YYYY-MM-DD)
@@ -285,6 +286,9 @@ enum Command {
         name: String,
         #[arg(long)]
         as_of: Option<String>,
+        /// Include private-tier facts and episode previews in historical reads
+        #[arg(long, visible_alias = "include-private", requires = "as_of")]
+        private: bool,
     },
     /// Quick note capture
     Note { text: String },
@@ -1738,16 +1742,11 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     eprintln!("--as-of needs a resolvable entity in the query");
                 }
                 if want_json(cli_json, cli_text) {
-                    let mut pack = router::as_of_json(&conn, &entities, &ambiguous, as_of)?;
-                    if entities.is_empty() {
-                        // Detection scans free text for known aliases. Preserve the
-                        // whole input as the unresolved name, including spaces.
-                        pack["unresolved"] = serde_json::json!([query]);
-                    }
+                    let pack = router::as_of_json(&conn, &query, &entities, &ambiguous, as_of, private)?;
                     println!("{pack}");
                 } else {
                     for e in &entities {
-                        let facts = fact::facts_as_of(&conn, &e.node_id, as_of, router::AS_OF_ENTITY_LIMIT)?;
+                        let facts = fact::facts_as_of(&conn, &e.node_id, as_of, router::AS_OF_ENTITY_LIMIT, private)?;
                         println!("# {} as of {as_of}", e.name);
                         for f in facts {
                             println!("  - {} {}", f.statement, f.evidence.label());
@@ -1771,7 +1770,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         }
 
-        Command::Entity { name, as_of } => {
+        Command::Entity { name, as_of, private } => {
             let (matches, redirected_from) = graph::lookup_entity(&conn, &name)?;
             // JSON first, and it answers `[]` rather than a sentence: a
             // caller parsing this needs "no matches" to be a value, not a
@@ -1780,7 +1779,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 let mut out = Vec::new();
                 for node in &matches {
                     let facts = match &as_of {
-                        Some(d) => fact::facts_as_of(&conn, &node.id, d, 20)?,
+                        Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
                         None => fact::facts_for_node(&conn, &node.id, 20)?,
                     };
                     let pi = rollup::get_person_interaction(&conn, &node.id)?;
@@ -1801,7 +1800,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     if let Some(old) = redirected_from {
                         item["redirected_from"] = old.into();
                     }
-                    out.push(item);
+                    out.push(with_evidence_status(item, facts.iter().any(|f| f.evidence_off)));
                 }
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
@@ -1826,7 +1825,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     );
                 }
                 let facts = match &as_of {
-                    Some(d) => fact::facts_as_of(&conn, &node.id, d, 20)?,
+                    Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
                     None => fact::facts_for_node(&conn, &node.id, 20)?,
                 };
                 if !facts.is_empty() {
@@ -1841,7 +1840,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             f.extractor.as_deref().unwrap_or("?"), f.observation_count, f.evidence.label());
                     }
                 }
-                let eps = episode::episodes_for_node(&conn, &node.id, 5)?;
+                let eps = episode::episodes_for_node_visible(&conn, &node.id, 5, as_of.is_none() || private)?;
                 if !eps.is_empty() {
                     println!("recent episodes:");
                     for e in eps {
@@ -4133,7 +4132,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     let rows: Vec<serde_json::Value> = q
                         .iter()
                         .map(|s| {
-                            s.fact.evidence.annotate(serde_json::json!({
+                            let row = s.fact.evidence.annotate(serde_json::json!({
                                 "id": s.fact.uid,
                                 "kind": format!(
                                     "{}·{}",
@@ -4142,7 +4141,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                                 ),
                                 "title": s.fact.statement,
                                 "detail": s.reasons.join(" · "),
-                            }))
+                            }));
+                            with_evidence_status(row, s.fact.evidence_off)
                         })
                         .collect();
                     println!("{}", serde_json::Value::Array(rows));
@@ -4207,10 +4207,10 @@ reject: it was never true (retracted; the class learns)"
                     // not this page's length.
                     println!(
                         "{}",
-                        serde_json::json!({
+                        with_evidence_status(serde_json::json!({
                             "surfaced": q, "surfaced_total": total,
                             "shadow_live": live, "shadow_served": served,
-                        })
+                        }), q.iter().any(|s| s.fact.evidence_off))
                     );
                 } else {
                     if q.is_empty() {

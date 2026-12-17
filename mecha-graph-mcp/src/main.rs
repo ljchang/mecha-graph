@@ -5,6 +5,7 @@
 //! prose. Agent fact proposals always go through fact_candidate.
 
 use mecha_graph_core::rusqlite::Connection;
+use mecha_graph_core::trust::with_evidence_status;
 use mecha_graph_core::{context, db, embed, episode, fact, graph, gtd, rollup, router};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -70,7 +71,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_search",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Search the personal knowledge graph. Routes the query (entity detection → filter → rank) and returns a token-bounded context pack. `#tag` tokens in the query filter to episodes the user hand-tagged with ALL of those tags (e.g. '#recommendation restaurants'); a tag-only query lists that tag's episodes newest-first. If `ambiguous` is non-empty, ask the user which entity they meant instead of guessing. If `flags` is non-empty (contradiction | denial | staleness, ≤2), the pack itself is warning you about what it serves — weigh the flagged facts accordingly and surface the issue to the user when it changes the answer. If `vector_search_off` is present, the pack was ranked by keywords alone because the stored embeddings do not match the configured model: a thin or empty result may be a retrieval gap rather than an absence, so say so when it matters.",
+            "description": "Search the personal knowledge graph. Routes the query (entity detection → filter → rank) and returns a token-bounded context pack. `#tag` tokens in the query filter to episodes the user hand-tagged with ALL of those tags (e.g. '#recommendation restaurants'); a tag-only query lists that tag's episodes newest-first. If `ambiguous` is non-empty, ask the user which entity they meant instead of guessing. If `flags` is non-empty (contradiction | denial | staleness, ≤2), the pack itself is warning you about what it serves — weigh the flagged facts accordingly and surface the issue to the user when it changes the answer. If `vector_search_off` is present, the pack was ranked by keywords alone because the stored embeddings do not match the configured model: a thin or empty result may be a retrieval gap rather than an absence, so say so when it matters. If `evidence_off` is true, evidence measurement or quote retrieval failed. Unknown support defaults to unverified and excerpts may be missing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -79,7 +80,7 @@ fn tool_definitions() -> Value {
                     "as_of": { "type": "string", "description": "Bi-temporal date YYYY-MM-DD: facts true at this time" },
                     "types": { "type": "array", "items": { "type": "string" }, "description": "Restrict item kinds: episode|fact" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Filter to episodes carrying all of these user-applied tags (same as #tag in the query)" },
-                    "include_private": { "type": "boolean", "description": "Include private-tier episodes (default false)" },
+                    "include_private": { "type": "boolean", "description": "Include private-tier facts and episodes (default false)" },
                     "probe": { "type": "boolean", "description": "This read is instrumentation, not interest. It is still logged, but it does not bump the demand signal that ranks probe targets — set it when reading ABOUT an entity on the graph's own behalf (a gossip probe, a sweep), or the reader elects its own next target." },
                     "scope": { "type": "string", "enum": ["both", "facts_only", "evidence_only"], "description": "Retrieval scope (default both). facts_only serves only distilled beliefs (facts, rollups); evidence_only serves only raw episodes. The pack echoes any non-default scope." },
                     "since": { "type": "string", "description": "Only evidence on/after this date, YYYY-MM-DD. Two readers being compared must be given the SAME window, or a difference between them is the world having changed rather than the sources disagreeing." },
@@ -169,6 +170,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "entity": { "type": "string" },
+                    "include_private": { "type": "boolean", "description": "Include private-tier facts and episodes (default false)" },
                     "from": { "type": "string", "description": "YYYY-MM-DD" },
                     "to": { "type": "string", "description": "YYYY-MM-DD" }
                 },
@@ -357,7 +359,7 @@ fn kg_shadow_queue(conn: &Connection, args: &Value) -> mecha_graph_core::Result<
     let limit = args["limit"].as_u64().unwrap_or(10).min(50) as usize;
     let (q, total) = mecha_graph_core::shadow::surfaced_counted(conn, limit)?;
     let (live, served) = mecha_graph_core::shadow::shadow_counts(conn)?;
-    Ok(json!({
+    let out = json!({
         "surfaced_total": total,
         "surfaced": q.iter().map(|s| s.fact.evidence.annotate(json!({
             "fact_uid": s.fact.uid,
@@ -372,7 +374,11 @@ fn kg_shadow_queue(conn: &Connection, args: &Value) -> mecha_graph_core::Result<
         "shadow_live": live,
         "shadow_served": served,
         "note": "verdicts are human-gated: mecha-graph shadow --confirm <uid> / --refute <uid> --reason '…'",
-    }))
+    });
+    Ok(with_evidence_status(
+        out,
+        q.iter().any(|s| s.fact.evidence_off),
+    ))
 }
 
 /// The owner's notes, newest first. Deliberately source='note' only: this
@@ -462,7 +468,7 @@ fn kg_search(
 
     if let Some(as_of) = args["as_of"].as_str() {
         let (entities, ambiguous) = router::detect_entities(conn, query)?;
-        return router::as_of_json(conn, &entities, &ambiguous, as_of);
+        return router::as_of_json(conn, query, &entities, &ambiguous, as_of, include_private);
     }
 
     // A blind gossip Answerer must never silently widen to Both — junk
@@ -586,7 +592,9 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
     // `facts_for_node` drops a task's `about` pointing at this node for every
     // caller, so there is nothing to opt into here — see its doc for why the
     // rule is scoped by predicate rather than by caller.
-    let facts: Vec<Value> = fact::facts_for_node(conn, &node.id, 25)?
+    let facts = fact::facts_for_node(conn, &node.id, 25)?;
+    let evidence_off = facts.iter().any(|f| f.evidence_off);
+    let facts: Vec<Value> = facts
         .into_iter()
         .map(|f| {
             f.evidence.annotate(json!({
@@ -656,6 +664,7 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         .format("%Y-%m-%d")
         .to_string();
     let all_tasks = gtd::tasks_for_entity(conn, &node.id, true)?;
+    let evidence_off = evidence_off || ctx.evidence_off || all_tasks.iter().any(|t| t.evidence_off);
     let (mut closed, open): (Vec<_>, Vec<_>) = all_tasks
         .iter()
         .partition(|t| matches!(t.status.as_str(), "done" | "dropped"));
@@ -698,43 +707,52 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         "sources": coverage,
         "episodes": episodes
     });
-    Ok(with_redirect(out, from))
+    Ok(with_evidence_status(with_redirect(out, from), evidence_off))
 }
 
 fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     let entity = args["entity"].as_str().unwrap_or_default();
     let (node, from) = read_entity(conn, entity, "entity")?;
 
-    let facts: Vec<Value> =
-        fact::timeline(conn, &node.id, args["from"].as_str(), args["to"].as_str())?
-            .into_iter()
-            .map(|f| {
-                f.evidence.annotate(json!({
-                    "uid": f.uid, "statement": f.statement,
-                    "valid_from": f.valid_from, "valid_to": f.valid_to,
-                    "ingested_at": f.ingested_at, "invalidated_at": f.invalidated_at,
-                    "superseded": f.invalidated_at.is_some()
-                }))
-            })
-            .collect();
-
-    let episodes: Vec<Value> = episode::episodes_for_node(conn, &node.id, 50)?
+    let include_private = args["include_private"].as_bool().unwrap_or(false);
+    let facts = fact::timeline(
+        conn,
+        &node.id,
+        args["from"].as_str(),
+        args["to"].as_str(),
+        include_private,
+    )?;
+    let evidence_off = facts.iter().any(|f| f.evidence_off);
+    let facts: Vec<Value> = facts
         .into_iter()
-        .filter(|e| {
-            args["from"]
-                .as_str()
-                .is_none_or(|f| e.occurred_at.as_str() >= f)
-                && args["to"]
-                    .as_str()
-                    .is_none_or(|t| e.occurred_at.as_str() <= t)
-        })
-        .map(|e| {
-            json!({
-                "uid": e.uid, "source": e.source, "occurred_at": e.occurred_at,
-                "preview": e.body.chars().take(120).collect::<String>()
-            })
+        .map(|f| {
+            f.evidence.annotate(json!({
+                "uid": f.uid, "statement": f.statement,
+                "valid_from": f.valid_from, "valid_to": f.valid_to,
+                "ingested_at": f.ingested_at, "invalidated_at": f.invalidated_at,
+                "superseded": f.invalidated_at.is_some()
+            }))
         })
         .collect();
+
+    let episodes: Vec<Value> =
+        episode::episodes_for_node_visible(conn, &node.id, 50, include_private)?
+            .into_iter()
+            .filter(|e| {
+                args["from"]
+                    .as_str()
+                    .is_none_or(|f| e.occurred_at.as_str() >= f)
+                    && args["to"]
+                        .as_str()
+                        .is_none_or(|t| e.occurred_at.as_str() <= t)
+            })
+            .map(|e| {
+                json!({
+                    "uid": e.uid, "source": e.source, "occurred_at": e.occurred_at,
+                    "preview": e.body.chars().take(120).collect::<String>()
+                })
+            })
+            .collect();
 
     let out = json!({
         "v": 1,
@@ -742,7 +760,7 @@ fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Valu
         "facts": facts,
         "episodes": episodes
     });
-    Ok(with_redirect(out, from))
+    Ok(with_evidence_status(with_redirect(out, from), evidence_off))
 }
 
 fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
@@ -939,6 +957,10 @@ fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
     let limit = args["limit"].as_u64().unwrap_or(25) as usize;
 
     let neighborhood = graph::get_neighborhood(conn, &[&node.id], hops, None, Some(limit))?;
+    let evidence_off = neighborhood
+        .iter()
+        .filter_map(|entry| entry.edge.as_ref())
+        .any(|edge| edge.evidence_off);
     let type_filter: Option<Vec<&str>> = args["types"]
         .as_array()
         .map(|a| a.iter().filter_map(|t| t.as_str()).collect());
@@ -967,7 +989,7 @@ fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
         "items": items,
         "truncated": false
     });
-    Ok(with_redirect(out, from))
+    Ok(with_evidence_status(with_redirect(out, from), evidence_off))
 }
 
 /// The Verifier's deterministic tier, over MCP.
@@ -1217,7 +1239,10 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         .count();
     out["items"] = Value::Array(items);
     out["findings"] = findings.into();
-    Ok(out)
+    Ok(with_evidence_status(
+        out,
+        checks.iter().any(|c| c.evidence_off),
+    ))
 }
 
 /// A list-of-names argument, refused rather than coerced.
@@ -1316,12 +1341,13 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
         Some(node) => gtd::tasks_for_entity(conn, &node.id, include_closed)?,
         None => gtd::list_tasks(conn, include_closed)?,
     };
+    let evidence_off = tasks.iter().any(|t| t.evidence_off);
     let items: Vec<Value> = tasks.iter().map(|t| task_json(t, &today)).collect();
     let mut out = json!({ "v": 1, "items": items, "today": today, "truncated": false });
     if let Some(node) = entity {
         out["entity"] = json!({ "id": node.id, "name": node.name });
     }
-    Ok(with_redirect(out, from))
+    Ok(with_evidence_status(with_redirect(out, from), evidence_off))
 }
 
 fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
@@ -1428,11 +1454,15 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         .date_naive()
         .format("%Y-%m-%d")
         .to_string();
-    let task = created.map(|t| task_json(&t, &today));
-    Ok(json!({
+    let task = created.as_ref().map(|t| task_json(t, &today));
+    let out = json!({
         "v": 1, "status": "created", "id": task_id, "due_at": due, "about": about,
         "task": task
-    }))
+    });
+    Ok(with_evidence_status(
+        out,
+        created.is_some_and(|t| t.evidence_off),
+    ))
 }
 
 /// `project` as a string, or refused. A number or an object is not
@@ -1672,8 +1702,13 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         .date_naive()
         .format("%Y-%m-%d")
         .to_string();
-    let updated = gtd::get_task(conn, task)?.map(|t| task_json(&t, &today));
-    Ok(json!({ "v": 1, "status": "updated", "task": updated }))
+    let updated = gtd::get_task(conn, task)?;
+    let task = updated.as_ref().map(|t| task_json(t, &today));
+    let out = json!({ "v": 1, "status": "updated", "task": task });
+    Ok(with_evidence_status(
+        out,
+        updated.is_some_and(|t| t.evidence_off),
+    ))
 }
 
 #[cfg(test)]
@@ -3242,6 +3277,83 @@ mod serving_tests {
     }
 
     #[test]
+    fn task_link_failures_reach_the_board_and_entity_envelopes() {
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        conn.execute_batch("ALTER TABLE fact_candidate RENAME COLUMN fact_uid TO unavailable_uid")
+            .unwrap();
+        let created = kg_task_create(
+            &conn,
+            &json!({"name":"inspect glaze","about":["Kilnfixture"]}),
+        )
+        .unwrap();
+        let card = kg_entity(&conn, &json!({"name_or_id":"Kilnfixture"})).unwrap();
+        assert_eq!(card["facts"], json!([]));
+        let updated =
+            kg_task_update(&conn, &json!({"task":created["id"], "status":"next"})).unwrap();
+        for out in [
+            created,
+            updated,
+            card,
+            kg_task_list(&conn, &json!({})).unwrap(),
+        ] {
+            assert_eq!(out["evidence_off"], true, "{out}");
+        }
+    }
+
+    #[test]
+    fn as_of_distinguishes_unresolved_from_known_but_empty() {
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        let search = |name: &str| {
+            let args = json!({"query":name, "as_of":"2001-01-01"});
+            kg_search(&conn, &embed::Embedder::default(), &args).unwrap()
+        };
+        let known = search("Kilnfixture");
+        assert_eq!(known["items"], json!([]));
+        assert!(known.get("unresolved").is_none());
+        let unknown = search("Absent Fixture");
+        assert_eq!(unknown["items"], json!([]));
+        assert_eq!(unknown["unresolved"], json!(["Absent Fixture"]));
+    }
+
+    #[test]
+    fn historical_reads_require_private_opt_in() {
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        conn.execute_batch("INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash,sensitivity)
+            VALUES (1,'a','note','a','Restricted glaze','2026-01-01','a','private')").unwrap();
+        episode::add_mention(&conn, 1, "kiln", "fixture", 1.0).unwrap();
+        let uid = fact::assert_fact(
+            &conn,
+            "kiln",
+            "uses",
+            None,
+            Some("glaze"),
+            "Restricted glaze",
+            Some(1),
+            None,
+            0.9,
+            "llm",
+        )
+        .unwrap();
+        let mut args = json!({"query":"Kilnfixture","entity":"Kilnfixture","as_of":"2099-01-01"});
+        let search = |args: &Value| kg_search(&conn, &embed::Embedder::default(), args).unwrap();
+        let timeline = |args: &Value| kg_timeline(&conn, args).unwrap();
+        assert_eq!(timeline(&args)["facts"], json!([]));
+        assert_eq!(timeline(&args)["episodes"], json!([]));
+        assert_eq!(search(&args)["items"], json!([]));
+        args["include_private"] = true.into();
+        assert_eq!(search(&args)["items"][0]["id"], uid);
+        assert_eq!(timeline(&args)["facts"][0]["uid"], uid);
+        assert_eq!(
+            timeline(&args)["episodes"][0]["preview"],
+            "Restricted glaze"
+        );
+        assert_eq!(search(&args)["items"][0]["quote"], "Restricted glaze");
+    }
+
+    #[test]
     fn as_of_search_reports_overflow_and_labels_items() {
         let conn = db::open_memory().unwrap();
         graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
@@ -3305,6 +3417,24 @@ mod serving_tests {
         ] {
             assert_eq!(row["evidence_tier"], "unverified", "{row}");
             assert_eq!(row["quote"], "Clay sample");
+        }
+        assert!(search.get("evidence_off").is_none());
+        conn.execute_batch(
+            "UPDATE fact SET tier='shadow';
+            INSERT INTO retrieval_touch (kind, ref_id, touches, first_at, last_at)
+            SELECT 'fact', uid, 1, datetime('now'), datetime('now') FROM fact;
+            DROP TABLE fact_candidate",
+        )
+        .unwrap();
+        for out in [
+            kg_shadow_queue(&conn, &args).unwrap(),
+            kg_entity(&conn, &args).unwrap(),
+            kg_related(&conn, &args).unwrap(),
+            kg_timeline(&conn, &args).unwrap(),
+            kg_search(&conn, &embed::Embedder::default(), &args).unwrap(),
+            kg_verify(&conn, &args).unwrap(),
+        ] {
+            assert_eq!(out["evidence_off"], true, "{out}");
         }
     }
 }

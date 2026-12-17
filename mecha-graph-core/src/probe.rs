@@ -26,6 +26,8 @@ use crate::error::Result;
 
 #[derive(Debug, Serialize)]
 pub struct ProbeTarget {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_off: bool,
     pub node_id: String,
     pub name: String,
     /// Best human-readable label for asking a QUESTION about this node.
@@ -259,8 +261,9 @@ pub fn probe_targets_opts(
         let ids: Vec<_> = stale_ids.iter().chain(&verify_ids).copied().collect();
         let evidence =
             crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
-        let project = |id| evidence.get(id).cloned().unwrap_or_default();
+        let project = |id| evidence.by_id.get(id).cloned().unwrap_or_default();
         out.push(ProbeTarget {
+            evidence_off: evidence.evidence_off,
             stale_evidence: stale_ids.iter().map(project).collect(),
             verify_evidence: verify_ids.iter().map(project).collect(),
             score: ((1 + touches) as f64).ln() * gaps,
@@ -326,6 +329,10 @@ mod tests {
             targets[0]["verify_evidence"][0]["evidence_tier"],
             "unverified"
         );
+        assert!(targets[0].get("evidence_off").is_none());
+        conn.execute_batch("DROP TABLE fact_candidate").unwrap();
+        let targets = serde_json::to_value(probe_targets(&conn, 1).unwrap()).unwrap();
+        assert_eq!(targets[0]["evidence_off"], true);
     }
 
     #[test]

@@ -348,12 +348,7 @@ fn fact_pool(
             },
         )?
         .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-    let quotes = if include_private {
-        Quotes::IncludePrivate
-    } else {
-        Quotes::PublicAndPersonal
-    };
-    fact::attach_evidence(conn, facts.values_mut(), quotes);
+    fact::attach_evidence(conn, facts.values_mut(), Quotes::for_read(include_private));
     Ok(hits
         .into_iter()
         .filter_map(|h| facts.remove(&h.id).map(|f| FactHit::new(f, h.score, h.via)))
@@ -1026,13 +1021,36 @@ mod serving_tests {
     }
 
     #[test]
+    fn shadow_cannot_outscore_an_equally_relevant_accepted_fact() {
+        use super::{CONFIRMED_WEIGHT, SHADOW_WEIGHT, UNVERIFIED_WEIGHT};
+        const { assert!(SHADOW_WEIGHT <= UNVERIFIED_WEIGHT / CONFIRMED_WEIGHT) }
+    }
+
+    #[test]
+    fn bare_uid_lookup_leaves_evidence_to_the_reader() {
+        let conn = fixture();
+        let uid = add(&conn, "glaze", Some(1), "llm");
+        let raw = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert!(raw.evidence.quote.is_none());
+        let check = crate::verify::verify_fact(&conn, &uid).unwrap();
+        assert_eq!(check.evidence.quote.as_deref(), Some("Clay test one"));
+    }
+
+    fn envelope(conn: &Connection) -> Value {
+        to_value(router::query(conn, None, "glaze", 10, 4000, false, None).unwrap()).unwrap()
+    }
+
+    #[test]
     fn uncomputable_support_leaves_the_hit_visible() {
         let conn = fixture();
         add(&conn, "glaze", None, "manual");
         add(&conn, "glaze samples", None, "manual");
+        assert!(envelope(&conn).get("evidence_off").is_none());
         conn.execute_batch("DROP TABLE fact_observation").unwrap();
         for _ in 0..2 {
-            let rows = pack(&conn);
+            let result = envelope(&conn);
+            assert_eq!(result["evidence_off"], true);
+            let rows = result["items"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
             assert!(rows.iter().all(|r| r["evidence_tier"] == "unverified"));
         }
@@ -1045,7 +1063,9 @@ mod serving_tests {
         add(&conn, "glaze", Some(2), "llm");
         conn.execute_batch("DROP TABLE fact_candidate").unwrap();
         for _ in 0..2 {
-            let rows = pack(&conn);
+            let result = envelope(&conn);
+            assert_eq!(result["evidence_off"], true);
+            let rows = result["items"].as_array().unwrap();
             assert_eq!(rows[0]["evidence_tier"], "repeated");
             assert!(rows[0].get("quote").is_none());
         }
