@@ -376,7 +376,7 @@ pub fn as_of_json(
         for f in facts.into_iter().take(AS_OF_ENTITY_LIMIT as usize) {
             items.push(f.evidence.annotate(json!({
                 "kind": "fact", "entity": entity.name, "id": f.uid, "text": f.statement,
-                "valid_from": f.valid_from, "valid_to": f.valid_to
+                "tier": f.tier, "valid_from": f.valid_from, "valid_to": f.valid_to
             })));
         }
     }

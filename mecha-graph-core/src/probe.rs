@@ -61,8 +61,8 @@ pub struct ProbeTarget {
     /// it knows.
     pub verify_facts: Vec<(String, String)>,
     /// Aligned with the original (predicate, statement) pairs.
-    pub stale_evidence: Vec<crate::trust::FactEvidence>,
-    pub verify_evidence: Vec<crate::trust::FactEvidence>,
+    pub stale_evidence: Vec<crate::trust::LabeledEvidence>,
+    pub verify_evidence: Vec<crate::trust::LabeledEvidence>,
     pub score: f64,
 }
 
@@ -179,9 +179,9 @@ pub fn probe_targets_opts(
         // Goal 2 — live facts past their half-life, world-time clock
         // (episode occurred_at beats observation observed_at; the same
         // rule as flags::detect_staleness).
-        let (stale_ids, stale_facts): (Vec<i64>, Vec<(String, String)>) = {
+        let (stale_ids, stale_facts): (Vec<_>, Vec<(String, String)>) = {
             let mut stmt = conn.prepare_cached(
-                "SELECT f.id, f.predicate, f.statement
+                "SELECT f.id, f.predicate, f.statement, f.tier
                  FROM fact_current f
                  JOIN predicate p ON p.name = f.predicate
                  LEFT JOIN fact_observation o
@@ -200,7 +200,7 @@ pub fn probe_targets_opts(
             let rows = stmt
                 .query_map([&node_id], |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
+                        (r.get::<_, i64>(0)?, r.get::<_, String>(3)?),
                         (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
                     ))
                 })?
@@ -237,9 +237,9 @@ pub fn probe_targets_opts(
         };
 
         // Fresh λ>0 facts, minus the stale set — verification candidates.
-        let (verify_ids, verify_facts): (Vec<i64>, Vec<(String, String)>) = {
+        let (verify_ids, verify_facts): (Vec<_>, Vec<(String, String)>) = {
             let mut stmt = conn.prepare_cached(
-                "SELECT f.id, f.predicate, f.statement
+                "SELECT f.id, f.predicate, f.statement, f.tier
                  FROM fact_current f
                  JOIN predicate p ON p.name = f.predicate
                  WHERE f.subject_id = ?1 AND p.lambda IS NOT NULL AND p.lambda > 0
@@ -248,7 +248,7 @@ pub fn probe_targets_opts(
             let rows = stmt
                 .query_map([&node_id], |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
+                        (r.get::<_, i64>(0)?, r.get::<_, String>(3)?),
                         (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
                     ))
                 })?
@@ -258,14 +258,18 @@ pub fn probe_targets_opts(
                 .unzip()
         };
 
-        let ids: Vec<_> = stale_ids.iter().chain(&verify_ids).copied().collect();
+        let ids: Vec<_> = stale_ids
+            .iter()
+            .chain(&verify_ids)
+            .map(|(id, _)| *id)
+            .collect();
         let evidence =
             crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
-        let project = |id| evidence.by_id.get(id).cloned().unwrap_or_default();
+        let project = |(id, tier)| evidence.labeled(id, tier);
         out.push(ProbeTarget {
             evidence_off: evidence.evidence_off,
-            stale_evidence: stale_ids.iter().map(project).collect(),
-            verify_evidence: verify_ids.iter().map(project).collect(),
+            stale_evidence: stale_ids.into_iter().map(project).collect(),
+            verify_evidence: verify_ids.into_iter().map(project).collect(),
             score: ((1 + touches) as f64).ln() * gaps,
             node_id,
             name,
@@ -325,6 +329,7 @@ mod tests {
         .unwrap();
         let targets = serde_json::to_value(probe_targets(&conn, 1).unwrap()).unwrap();
         assert_eq!(targets[0]["verify_facts"][0][0], "works_at");
+        assert_eq!(targets[0]["verify_evidence"][0]["tier"], "reviewed");
         assert_eq!(
             targets[0]["verify_evidence"][0]["evidence_tier"],
             "unverified"
@@ -612,5 +617,9 @@ mod tests {
         assert!(t.missing_slots.is_empty());
         assert_eq!(t.stale_facts.len(), 1);
         assert_eq!(t.stale_facts[0].0, "works_at");
+        assert_eq!(
+            serde_json::to_value(t).unwrap()["stale_evidence"][0]["tier"],
+            "reviewed"
+        );
     }
 }

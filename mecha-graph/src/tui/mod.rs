@@ -3413,6 +3413,7 @@ fn draw_review_shadow(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("{:.2} ", sf.fact.confidence),
                     Style::default().fg(Color::DarkGray),
                 ),
+                Span::raw(sf.fact.review_prefix()),
                 Span::raw(if sf.fact.evidence_off {
                     format!("{UNKNOWN_TIER} ")
                 } else {
@@ -3452,12 +3453,13 @@ fn draw_review_shadow(f: &mut Frame, app: &mut App, area: Rect) {
             let detail = match app.selected_shadow() {
                 Some(sf) => {
                     let mut text = format!(
-                        "{} {}
+                        "{}{} {}
 
 class:      {} · {}
 confidence: {:.2}
 since:      {}
 ",
+                        sf.fact.review_prefix(),
                         sf.fact.statement,
                         if sf.fact.evidence_off {
                             UNKNOWN_TIER.into()
@@ -3964,6 +3966,11 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             let src = item.source.clone().unwrap_or_default();
             lines.push(ListItem::new(Line::from(vec![
                 Span::styled(format!("{when} "), Style::default().fg(Color::DarkGray)),
+                Span::raw(if item.tier.is_some() {
+                    "[UNREVIEWED] "
+                } else {
+                    ""
+                }),
                 Span::raw(
                     item.evidence
                         .as_ref()
@@ -4637,9 +4644,25 @@ mod tests {
         app.review.shadow_view = true;
         app.reload_shadow().unwrap();
         let screen = render(&mut app);
-        assert!(screen.contains("Uses clay [unverified?]"));
-        assert!(screen.contains("[unverified?] Uses clay"));
+        assert!(screen.contains("[UNREVIEWED] Uses clay [unverified?]"));
+        assert!(screen.contains("[UNREVIEWED] [unverified?] Uses clay"));
         assert_eq!(screen.matches("Evidence unavailable").count(), 1);
+    }
+
+    #[test]
+    fn search_marks_shadow_before_evidence() {
+        let mut app = kiln_app();
+        app.conn
+            .execute_batch("UPDATE fact SET tier='shadow'")
+            .unwrap();
+        app.screen = Screen::Search;
+        app.search.input = LineEdit::from("clay");
+        run_search(&mut app, false).unwrap();
+        let screen = render(&mut app);
+        assert!(
+            screen.contains("[UNREVIEWED] [unverified] Uses clay"),
+            "{screen}"
+        );
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub struct Edge {
     pub predicate: String,
     pub to_id: String,
     pub weight: f64,
+    #[serde(default)]
+    pub tier: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evidence_off: bool,
     #[serde(flatten)]
@@ -145,6 +147,7 @@ fn row_to_node_bare(row: &rusqlite::Row) -> std::result::Result<Node, rusqlite::
 
 fn row_to_edge(row: &rusqlite::Row) -> std::result::Result<Edge, rusqlite::Error> {
     Ok(Edge {
+        tier: String::new(),
         evidence_off: false,
         evidence: Default::default(),
         id: row.get("id")?,
@@ -1479,11 +1482,13 @@ fn attach_edge_evidence<'a>(
 ) -> Result<()> {
     let edges: Vec<_> = edges.into_iter().collect();
     let uids: Vec<_> = edges.iter().map(|e| e.id.as_str()).collect();
-    let mut evidence =
+    let evidence =
         crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::PublicAndPersonal)?;
     for edge in edges {
         edge.evidence_off = evidence.evidence_off;
-        edge.evidence = evidence.by_id.remove(&edge.id).unwrap_or_default();
+        let labeled = evidence.by_id.get(&edge.id).cloned().unwrap_or_default();
+        edge.tier = labeled.tier;
+        edge.evidence = labeled.evidence;
     }
     Ok(())
 }
@@ -1549,6 +1554,7 @@ pub fn get_neighborhood(
 
     let map_row = |row: &rusqlite::Row| -> std::result::Result<(Edge, Node), rusqlite::Error> {
         let edge = Edge {
+            tier: String::new(),
             evidence_off: false,
             evidence: Default::default(),
             id: row.get("edge_id")?,

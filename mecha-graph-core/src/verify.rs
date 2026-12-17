@@ -64,7 +64,7 @@ pub struct ClaimCheck {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evidence_off: bool,
     #[serde(flatten)]
-    pub evidence: crate::trust::FactEvidence,
+    pub evidence: Option<crate::trust::LabeledEvidence>,
     pub fact_uid: String,
     pub statement: String,
     pub predicate: String,
@@ -140,7 +140,7 @@ fn severity(v: Verdict) -> u8 {
 fn missing(uid: &str, detail: &str) -> ClaimCheck {
     ClaimCheck {
         evidence_off: false,
-        evidence: Default::default(),
+        evidence: None,
         fact_uid: uid.into(),
         statement: String::new(),
         predicate: String::new(),
@@ -383,7 +383,10 @@ fn assembled(
 ) -> ClaimCheck {
     ClaimCheck {
         evidence_off: f.evidence_off,
-        evidence: f.evidence.clone(),
+        evidence: Some(crate::trust::LabeledEvidence {
+            tier: f.tier.clone(),
+            evidence: f.evidence.clone(),
+        }),
         fact_uid: f.uid.clone(),
         statement: f.statement.clone(),
         predicate: f.predicate.clone(),

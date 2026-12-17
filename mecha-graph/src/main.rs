@@ -1749,7 +1749,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         let facts = fact::facts_as_of(&conn, &e.node_id, as_of, router::AS_OF_ENTITY_LIMIT, private)?;
                         println!("# {} as of {as_of}", e.name);
                         for f in facts {
-                            println!("  - {} {}", f.statement, f.evidence.label());
+                            println!("  - {}{} {}", f.review_prefix(), f.statement, f.evidence.label());
                         }
                     }
                 }
@@ -1792,6 +1792,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         "last_seen_at": pi.as_ref().and_then(|p| p.last_seen_at.clone()),
                         "facts": facts.iter().map(|f| f.evidence.annotate(serde_json::json!({
                             "uid": f.uid,
+                            "tier": f.tier,
                             "statement": f.statement,
                             "polarity": f.polarity,
                             "valid_from": f.valid_from,
@@ -1836,7 +1837,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             None => String::new(),
                         };
                         let neg = if f.polarity == "negative" { "✗ " } else { "" };
-                        println!("  - {neg}{}{dated} [{} x{}] {}", f.statement,
+                        println!("  - {}{neg}{}{dated} [{} x{}] {}", f.review_prefix(), f.statement,
                             f.extractor.as_deref().unwrap_or("?"), f.observation_count, f.evidence.label());
                     }
                 }
@@ -2548,8 +2549,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         .map(|v| format!("as of {} · ", &v[..10.min(v.len())]))
                         .unwrap_or_default();
                     println!(
-                        "• {} {}\n  {}",
-                        f.statement, f.evidence.label(),
+                        "• {}{} {}\n  {}",
+                        f.review_prefix(), f.statement, f.evidence.label(),
                         st.dim(&format!("{dated}tags: {}", f.tags.as_deref().unwrap_or("-")))
                     );
                 }
@@ -4135,6 +4136,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         .map(|s| {
                             let row = s.fact.evidence.annotate(serde_json::json!({
                                 "id": s.fact.uid,
+                                "tier": s.fact.tier,
                                 "kind": format!(
                                     "{}·{}",
                                     s.fact.extractor.as_deref().unwrap_or("?"),
@@ -4162,7 +4164,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         )));
                     };
                     fact::attach_evidence(&conn, [&mut s.fact], Quotes::PublicAndPersonal);
-                    println!("{} {}", s.fact.statement, s.fact.evidence.label());
+                    println!("{}{} {}", s.fact.review_prefix(), s.fact.statement, s.fact.evidence.label());
                     println!(
                         "
 class:      {} · {}
@@ -4224,7 +4226,7 @@ reject: it was never true (retracted; the class learns)"
                             s.fact.extractor.as_deref().unwrap_or("?"),
                             s.fact.predicate
                         );
-                        println!("{}  [{}] {}", s.fact.statement, class, s.fact.evidence.label());
+                        println!("{}{}  [{}] {}", s.fact.review_prefix(), s.fact.statement, class, s.fact.evidence.label());
                         for r in &s.reasons {
                             println!("    ↳ {r}");
                         }
@@ -4438,7 +4440,12 @@ reject: it was never true (retracted; the class learns)"
             } else {
                 for c in &checks {
                     let v = format!("{:?}", c.verdict).to_lowercase();
-                    println!("{:>13}  {} {}", v, c.statement, c.evidence.label());
+                    if let Some(ev) = &c.evidence {
+                        let unrev = if ev.tier == "reviewed" { "" } else { "[UNREVIEWED] " };
+                        println!("{:>13}  {unrev}{} {}", v, c.statement, ev.evidence.label());
+                    } else {
+                        println!("{v:>13}");
+                    }
                     println!("               {} · cited {:?}", c.detail, c.cited);
                 }
             }

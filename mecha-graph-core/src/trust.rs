@@ -277,6 +277,14 @@ pub struct FactEvidence {
     pub quote: Option<String>,
 }
 
+/// Evidence served separately from its fact must carry acceptance too.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LabeledEvidence {
+    pub tier: String,
+    #[serde(flatten)]
+    pub evidence: FactEvidence,
+}
+
 impl FactEvidence {
     pub fn annotate(&self, mut item: serde_json::Value) -> serde_json::Value {
         item["evidence_tier"] = self.evidence_tier.label().into();
@@ -382,9 +390,18 @@ impl Quotes {
 /// A fallback tier is indistinguishable from a measured Unverified tier.
 /// Keep the status of this read alongside the data, including for UID lookups.
 #[derive(Default)]
-pub(crate) struct EvidenceBatch<K> {
-    pub by_id: HashMap<K, FactEvidence>,
+pub(crate) struct EvidenceBatch<K, V = FactEvidence> {
+    pub by_id: HashMap<K, V>,
     pub evidence_off: bool,
+}
+
+impl EvidenceBatch<i64> {
+    pub fn labeled(&self, id: i64, tier: String) -> LabeledEvidence {
+        LabeledEvidence {
+            tier,
+            evidence: self.by_id.get(&id).cloned().unwrap_or_default(),
+        }
+    }
 }
 
 /// Object envelopes built with json! follow the same omission rule as ContextPack.
@@ -416,7 +433,7 @@ pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> Ev
                     .is_none_or(|m| m.support.tier != Tier::Confirmed)
         })
         .collect();
-    let mut quotes =
+    let quotes =
         quotes(conn, &needs_quote, policy == Quotes::IncludePrivate).unwrap_or_else(|err| {
             evidence_off = true;
             read_warning!("mecha-graph: quotes failed ({err}), omitting excerpts");
@@ -432,7 +449,7 @@ pub(crate) fn evidence_for(conn: &Connection, ids: &[i64], policy: Quotes) -> Ev
                         .get(&id)
                         .map(|m| m.support.tier)
                         .unwrap_or_default(),
-                    quote: quotes.remove(&id),
+                    quote: quotes.get(&id).cloned(),
                 },
             )
         })
@@ -447,24 +464,25 @@ pub(crate) fn evidence_by_uid(
     conn: &Connection,
     uids: &[&str],
     policy: Quotes,
-) -> Result<EvidenceBatch<String>> {
+) -> Result<EvidenceBatch<String, LabeledEvidence>> {
     if uids.is_empty() {
         return Ok(EvidenceBatch::default());
     }
-    let mut stmt = conn
-        .prepare_cached("SELECT id,uid FROM fact WHERE uid IN (SELECT value FROM json_each(?1))")?;
-    let (ids, keys): (Vec<i64>, Vec<String>) = stmt
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,uid,tier FROM fact WHERE uid IN (SELECT value FROM json_each(?1))",
+    )?;
+    let (ids, keys): (Vec<i64>, Vec<(String, String)>) = stmt
         .query_map([serde_json::to_string(uids)?], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .unzip();
-    let mut evidence = evidence_for(conn, &ids, policy);
+    let evidence = evidence_for(conn, &ids, policy);
     let by_id = keys
         .into_iter()
         .zip(ids)
-        .map(|(uid, id)| (uid, evidence.by_id.remove(&id).unwrap_or_default()))
+        .map(|((uid, tier), id)| (uid, evidence.labeled(id, tier)))
         .collect();
     Ok(EvidenceBatch {
         by_id,

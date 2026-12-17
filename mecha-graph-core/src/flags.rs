@@ -51,7 +51,7 @@ pub struct PackFlag {
     /// The facts involved — served ones and their off-pack peers alike.
     pub fact_uids: Vec<String>,
     /// One tier per uid. Flags are added after the pack's quote budget pass.
-    pub fact_evidence: Vec<crate::trust::FactEvidence>,
+    pub fact_evidence: Vec<crate::trust::LabeledEvidence>,
 }
 
 /// A (subject, predicate) key the pack touches, with the serving fact.
@@ -396,8 +396,9 @@ mod tests {
         let evidence = &pack.flags[0].fact_evidence;
         assert_eq!(evidence.len(), 2);
         for item in evidence {
-            assert_eq!(item.evidence_tier, crate::trust::Tier::Unverified);
-            assert!(item.quote.is_none());
+            assert_eq!(item.evidence.evidence_tier, crate::trust::Tier::Unverified);
+            assert!(item.evidence.quote.is_none());
+            assert_eq!(serde_json::to_value(item).unwrap()["tier"], "reviewed");
         }
         assert!(!pack.evidence_off);
         // Staleness still needs the trail. Break just the measurement column.

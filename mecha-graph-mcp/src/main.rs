@@ -68,7 +68,8 @@ fn main() {
 
 const FACT_EVIDENCE: &str = "For each fact, `evidence_tier` measures independent support in the graph \
     (unverified, repeated, confirmed), `quote` shows the cited passage without proving the claim true, \
-    and `evidence_off` means the tier could not be computed, so `unverified` means unknown.";
+    and `evidence_off` means the tier could not be computed, so `unverified` means unknown. \
+    `evidence_tier` says how much support exists, not whether the fact was accepted; an unreviewed fact stays unreviewed whatever its evidence tier.";
 
 fn tool_definitions() -> Value {
     json!([
@@ -367,6 +368,7 @@ fn kg_shadow_queue(conn: &Connection, args: &Value) -> mecha_graph_core::Result<
         "surfaced_total": total,
         "surfaced": q.iter().map(|s| s.fact.evidence.annotate(json!({
             "fact_uid": s.fact.uid,
+            "tier": s.fact.tier,
             "statement": s.fact.statement,
             "predicate": s.fact.predicate,
             "extractor": s.fact.extractor,
@@ -731,7 +733,7 @@ fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Valu
         .into_iter()
         .map(|f| {
             f.evidence.annotate(json!({
-                "uid": f.uid, "statement": f.statement,
+                "uid": f.uid, "statement": f.statement, "tier": f.tier,
                 "valid_from": f.valid_from, "valid_to": f.valid_to,
                 "ingested_at": f.ingested_at, "invalidated_at": f.invalidated_at,
                 "superseded": f.invalidated_at.is_some()
@@ -981,7 +983,7 @@ fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
                 "id": e.node.id, "name": e.node.name, "type": e.node.node_type,
                 "depth": e.depth,
                 "via": e.edge.map(|ed| ed.evidence.annotate(json!({
-                    "predicate": ed.predicate, "from": ed.from_id, "to": ed.to_id
+                    "tier": ed.tier, "predicate": ed.predicate, "from": ed.from_id, "to": ed.to_id
                 })))
             })
         })
@@ -1219,7 +1221,7 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
     let items: Vec<Value> = checks
         .iter()
         .map(|c| {
-            c.evidence.annotate(json!({
+            let mut row = json!({
                 "fact_uid": c.fact_uid,
                 "statement": c.statement,
                 "predicate": c.predicate,
@@ -1229,7 +1231,12 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
                 "supported_by": c.supported_by,
                 "observations": c.observations,
                 "conflicts_with": c.conflicts_with,
-            }))
+            });
+            if let Some(ev) = &c.evidence {
+                row["tier"] = json!(ev.tier);
+                row = ev.evidence.annotate(row);
+            }
+            row
         })
         .collect();
     let findings = items
@@ -3249,6 +3256,7 @@ mod serving_tests {
             assert_eq!(task, &updated["task"]);
             assert_eq!(task["id"], created["id"]);
             assert_eq!(task["waiting_on"], "Clayfixture");
+            assert_eq!(task["waiting_on_evidence"]["tier"], "reviewed");
             assert_eq!(task["waiting_on_evidence"]["evidence_tier"], "unverified");
             let about = task["about"].as_array().unwrap();
             assert_eq!(about.len(), 2);
@@ -3274,6 +3282,10 @@ mod serving_tests {
         let closed = &history["items"][0];
         assert_eq!(closed["id"], created["id"]);
         assert_eq!(closed["previously_waiting_on"], json!(["Clayfixture"]));
+        assert_eq!(
+            closed["previously_waiting_on_evidence"][0]["tier"],
+            "reviewed"
+        );
         assert_eq!(
             closed["previously_waiting_on_evidence"][0]["evidence_tier"],
             "unverified"
@@ -3349,6 +3361,8 @@ mod serving_tests {
             "quote",
             "evidence_off",
             "independent support",
+            "whether the fact was accepted",
+            "an unreviewed fact stays unreviewed",
             "cited passage",
             "unknown",
         ] {
@@ -3421,6 +3435,14 @@ mod serving_tests {
     }
 
     #[test]
+    fn missing_claim_has_no_evidence_tier() {
+        let conn = db::open_memory().unwrap();
+        let result = kg_verify(&conn, &json!({"fact":"absent"})).unwrap();
+        assert_eq!(result["items"][0]["verdict"], "missing");
+        assert!(result["items"][0].get("evidence_tier").is_none());
+    }
+
+    #[test]
     fn fact_projections_include_evidence_even_for_a_traversed_edge() {
         let conn = db::open_memory().unwrap();
         for name in ["Kilnfixture", "Clayfixture"] {
@@ -3462,7 +3484,24 @@ mod serving_tests {
             "UPDATE fact SET tier='shadow';
             INSERT INTO retrieval_touch (kind, ref_id, touches, first_at, last_at)
             SELECT 'fact', uid, 1, datetime('now'), datetime('now') FROM fact;
-            DROP TABLE fact_candidate",
+            INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash)
+            VALUES (2,'b','mail','b','Clay shipment','2026-01-02','b')",
+        )
+        .unwrap();
+        let id = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap().id;
+        fact::record_observation(&conn, id, Some(2), "corroborated", "llm", None).unwrap();
+        for row in [
+            &kg_timeline(&conn, &args).unwrap()["facts"][0],
+            &kg_search(&conn, &embed::Embedder::default(), &args).unwrap()["items"][0],
+            &kg_shadow_queue(&conn, &args).unwrap()["surfaced"][0],
+            &kg_related(&conn, &args).unwrap()["items"][0]["via"],
+            &kg_verify(&conn, &args).unwrap()["items"][0],
+        ] {
+            assert_eq!(row["tier"], "shadow", "{row}");
+            assert_eq!(row["evidence_tier"], "confirmed", "{row}");
+        }
+        conn.execute_batch(
+            "DELETE FROM fact_observation WHERE episode_id=2; DROP TABLE fact_candidate",
         )
         .unwrap();
         for out in [

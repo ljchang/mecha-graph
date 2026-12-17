@@ -103,7 +103,7 @@ pub struct AssembledContext {
     /// ("as of ..."), because undated personal facts age badly (§8.3).
     pub facts: Vec<String>,
     /// In the same order as the rendered facts, including after truncation.
-    pub fact_evidence: Vec<crate::trust::FactEvidence>,
+    pub fact_evidence: Vec<crate::trust::LabeledEvidence>,
     pub truncated: bool,
     pub budget_tokens: usize,
 }
@@ -189,7 +189,7 @@ pub fn assemble_context(
         };
         // A shadow fact is knowledge nobody vetted; the label rides the
         // line itself so no consumer can drop it in passing.
-        let unrev = if f.is_shadow() { "[UNREVIEWED] " } else { "" };
+        let unrev = f.review_prefix();
         let line = match &f.valid_from {
             Some(v) => format!("{unrev}{neg}as of {}: {}", v, f.statement),
             None => format!("{unrev}{neg}{}", f.statement),
@@ -202,7 +202,10 @@ pub fn assemble_context(
         }
         spent_facts += t;
         fact_lines.push(line);
-        fact_evidence.push(f.evidence);
+        fact_evidence.push(crate::trust::LabeledEvidence {
+            tier: f.tier,
+            evidence: f.evidence,
+        });
     }
 
     Ok(AssembledContext {
@@ -295,6 +298,14 @@ mod tests {
         let ctx = assemble_context(&conn, "ada", 500).unwrap();
         let shadow_line = ctx.facts.iter().find(|l| l.contains("dive club")).unwrap();
         assert!(shadow_line.starts_with("[UNREVIEWED] "));
+        for (line, ev) in ctx.facts.iter().zip(&ctx.fact_evidence) {
+            let tier = if line.contains("dive club") {
+                "shadow"
+            } else {
+                "reviewed"
+            };
+            assert_eq!(serde_json::to_value(ev).unwrap()["tier"], tier);
+        }
         let reviewed_line = ctx
             .facts
             .iter()

@@ -47,6 +47,14 @@ pub struct Fact {
 }
 
 impl Fact {
+    pub fn review_prefix(&self) -> &'static str {
+        if self.is_shadow() {
+            "[UNREVIEWED] "
+        } else {
+            ""
+        }
+    }
+
     /// Anything not explicitly reviewed is shadow — fail-closed, so a
     /// tier value this build has never heard of degrades to "unvetted"
     /// rather than impersonating a fact a human stood behind.
@@ -1101,10 +1109,10 @@ pub fn attach_evidence<'a>(
 ) {
     let facts: Vec<_> = facts.into_iter().collect();
     let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
-    let mut evidence = crate::trust::evidence_for(conn, &ids, policy);
+    let evidence = crate::trust::evidence_for(conn, &ids, policy);
     for f in facts {
         f.evidence_off = evidence.evidence_off;
-        f.evidence = evidence.by_id.remove(&f.id).unwrap_or_default();
+        f.evidence = evidence.by_id.get(&f.id).cloned().unwrap_or_default();
     }
 }
 
@@ -4163,6 +4171,7 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].predicate, "works_on");
         assert_eq!(edges[0].to_id, "aim2");
+        assert_eq!(serde_json::to_value(&edges[0]).unwrap()["tier"], "reviewed");
     }
 
     #[test]

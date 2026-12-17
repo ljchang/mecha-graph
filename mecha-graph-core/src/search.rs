@@ -780,6 +780,38 @@ mod serving_tests {
         .unwrap()
     }
 
+    #[test]
+    fn duplicated_fact_ids_keep_the_quote() {
+        use crate::trust::{evidence_by_uid, evidence_for, Quotes::PublicAndPersonal};
+        let conn = fixture();
+        let uid = add(&conn, "glaze", Some(1), "llm");
+        let mut f = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        let id = f.id;
+        let ids = evidence_for(&conn, &[id, id], PublicAndPersonal);
+        let uids = evidence_by_uid(&conn, &[&uid, &uid], PublicAndPersonal).unwrap();
+        let mut copy = f.clone();
+        fact::attach_evidence(&conn, [&mut f, &mut copy], PublicAndPersonal);
+        for ev in [
+            &ids.by_id[&id],
+            &uids.by_id[&uid].evidence,
+            &f.evidence,
+            &copy.evidence,
+        ] {
+            assert_eq!(ev.quote.as_deref(), Some("Clay test one"));
+        }
+    }
+
+    #[test]
+    fn boot_rejects_unmeasurable_facts() {
+        let conn = fixture();
+        add(&conn, "glaze", Some(1), "llm");
+        conn.execute_batch("DROP TABLE fact_observation").unwrap();
+        assert!(matches!(
+            crate::gtd::generate_memory_md(&conn, 500),
+            Err(crate::Error::EvidenceUnavailable)
+        ));
+    }
+
     fn pack(conn: &Connection) -> Vec<Value> {
         let result = router::query(conn, None, "glaze", 10, 4000, false, None).unwrap();
         result
@@ -976,7 +1008,10 @@ mod serving_tests {
         // Four tokens for the labeled line and three for the quote.
         let ctx = crate::context::assemble_context(&conn, "fixture", 25).unwrap();
         assert_eq!(ctx.facts, ["glaze [unverified]"]);
-        assert_eq!(ctx.fact_evidence[0].quote.as_deref(), Some("Clay test one"));
+        assert_eq!(
+            ctx.fact_evidence[0].evidence.quote.as_deref(),
+            Some("Clay test one")
+        );
         let small = crate::context::assemble_context(&conn, "fixture", 20).unwrap();
         assert!(small.truncated && small.facts.is_empty());
     }
@@ -1113,7 +1148,10 @@ mod serving_tests {
         let raw = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
         assert!(raw.evidence.quote.is_none());
         let check = crate::verify::verify_fact(&conn, &uid).unwrap();
-        assert_eq!(check.evidence.quote.as_deref(), Some("Clay test one"));
+        assert_eq!(
+            check.evidence.unwrap().evidence.quote.as_deref(),
+            Some("Clay test one")
+        );
     }
 
     fn envelope(conn: &Connection) -> Value {

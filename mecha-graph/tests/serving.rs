@@ -283,3 +283,105 @@ fn cli_reports_evidence_failure_on_each_entity_and_as_of_pack() {
         assert_eq!(stderr.matches("quotes failed").count(), calls);
     }
 }
+
+#[test]
+fn confirmed_shadow_keeps_acceptance_in_prompts_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let conn = db::open(&path).unwrap();
+    graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash)
+         VALUES (1,'a','note','a','Glaze','2026-01-01','a'),
+                (2,'b','mail','b','Glaze sample','2026-01-02','b')",
+    )
+    .unwrap();
+    let uid = fact::assert_fact(
+        &conn,
+        "kiln",
+        "uses",
+        None,
+        Some("glaze"),
+        "Uses glaze",
+        Some(1),
+        None,
+        0.9,
+        "llm",
+    )
+    .unwrap();
+    let id = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap().id;
+    fact::record_observation(&conn, id, Some(2), "corroborated", "llm", None).unwrap();
+    conn.execute_batch(
+        "UPDATE fact SET tier='shadow', tags='kiln';
+         INSERT INTO retrieval_touch (kind, ref_id, touches, first_at, last_at)
+         SELECT 'fact', uid, 1, datetime('now'), datetime('now') FROM fact",
+    )
+    .unwrap();
+
+    let json = |args: &[&str]| {
+        serde_json::from_slice::<serde_json::Value>(&cli(&path, args).stdout).unwrap()
+    };
+    for row in [
+        &json(&["entity", "Kilnfixture", "--json"])[0]["facts"][0],
+        &json(&["query", "Kilnfixture", "--as-of", "2099-01-01", "--json"])["items"][0],
+        &json(&["shadow", "list"])[0],
+        &json(&["verify", "--fact", &uid, "--json"])[0],
+    ] {
+        assert_eq!(row["tier"], "shadow", "{row}");
+        assert_eq!(row["evidence_tier"], "confirmed", "{row}");
+    }
+    let text = |args: &[&str]| String::from_utf8(cli(&path, args).stdout).unwrap();
+    for output in [
+        text(&["memory-md"]),
+        mecha_graph_core::summarize::summary_evidence(&conn, "kiln")
+            .unwrap()
+            .unwrap(),
+        text(&["entity", "Kilnfixture", "--text"]),
+        text(&["query", "Kilnfixture", "--as-of", "2099-01-01", "--text"]),
+        text(&["facts", "--tag", "kiln", "--text"]),
+        text(&["verify", "--fact", &uid, "--text"]),
+        text(&["shadow", "--text"]),
+        text(&["shadow", "show", &uid]),
+    ] {
+        assert!(
+            output.lines().any(|line| {
+                line.contains("[UNREVIEWED] Uses glaze") && line.contains("[confirmed]")
+            }),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn missing_claim_has_no_evidence_tier() {
+    let dir = compare_fixture();
+    let path = dir.path().join("fixture.db");
+    for format in ["--json", "--text"] {
+        let out = cli(&path, &["verify", "--fact", "absent", format]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("unverified"), "{text}");
+    }
+}
+
+#[test]
+fn memory_md_preserves_output_when_measurement_fails() {
+    let dir = compare_fixture();
+    let path = dir.path().join("fixture.db");
+    let out = dir.path().join("MEMORY.md");
+    std::fs::write(&out, "last good digest").unwrap();
+    db::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE fact_observation")
+        .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
+        .arg("--db")
+        .arg(path)
+        .args(["memory-md", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let digest = std::fs::read_to_string(out).unwrap();
+    assert!(!result.status.success(), "unexpected success with {digest}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fact evidence unavailable"));
+    assert_eq!(digest, "last good digest");
+}

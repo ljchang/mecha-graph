@@ -34,7 +34,7 @@ pub struct TaskItem {
     /// Who this waits on (live `waiting_on` fact), if anyone.
     pub waiting_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_on_evidence: Option<crate::trust::FactEvidence>,
+    pub waiting_on_evidence: Option<crate::trust::LabeledEvidence>,
     /// Who held it before — names from `waiting_on` facts that have been
     /// closed in valid time, newest first.
     ///
@@ -45,7 +45,7 @@ pub struct TaskItem {
     /// a finished task appears under anyone. A row whose presence has no
     /// visible cause reads like a bug in the filter.
     pub previously_waiting_on: Vec<String>,
-    pub previously_waiting_on_evidence: Vec<crate::trust::FactEvidence>,
+    pub previously_waiting_on_evidence: Vec<crate::trust::LabeledEvidence>,
     /// The model's `when` when it could not be read as a date, verbatim.
     ///
     /// The task exists and has no due date; this says why, on the task, where
@@ -231,11 +231,11 @@ fn list_tasks_filtered(
                 json_extract(n.properties, '$.captured_from'),
                 json_extract(n.properties, '$.unreadable_when'),
                 (SELECT p.name FROM nodes p WHERE p.id = td.parent_id),
-                (SELECT f.id || char(30) || pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
+                (SELECT f.id || char(30) || f.tier || char(30) || pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
                  WHERE f.subject_id = n.id AND f.predicate = 'waiting_on' LIMIT 1),
                 -- Name and tier together, so the reviewed flag cannot be lost
                 -- between the two columns that would otherwise carry them.
-                (SELECT group_concat(af.id || char(30) || an.name || char(30) || af.tier, char(31))
+                (SELECT group_concat(af.id || char(30) || af.tier || char(30) || an.name, char(31))
                  FROM fact_current af
                  JOIN nodes an ON an.id = af.object_id
                  WHERE af.subject_id = n.id AND af.predicate = 'about'),
@@ -250,7 +250,7 @@ fn list_tasks_filtered(
                 -- doc promises was not happening and only a second closed
                 -- claim would have shown it.
                 (SELECT group_concat(name, char(31)) FROM (
-                   SELECT pf.id || char(30) || pn.name AS name, MAX(pf.valid_to) AS last_held
+                   SELECT pf.id || char(30) || pf.tier || char(30) || pn.name AS name, MAX(pf.valid_to) AS last_held
                    FROM fact pf
                    JOIN nodes pn ON pn.id = pf.object_id
                    WHERE pf.subject_id = n.id AND pf.predicate = 'waiting_on'
@@ -334,20 +334,20 @@ fn list_tasks_filtered(
         .query_map(params![include_closed, entity_id, only_task], |r| {
             let mut unpack = |s: &str| {
                 let (id, name) = s.split_once(FIELD_SEP).unwrap_or(("", s));
-                links.push(id.parse::<i64>().unwrap_or_default());
-                name.to_owned()
+                let (tier, name) = name.split_once(FIELD_SEP).unwrap_or(("", name));
+                links.push((id.parse::<i64>().unwrap_or_default(), tier.to_owned()));
+                (name.to_owned(), tier != "reviewed")
             };
-            let waiting_on = r.get::<_, Option<String>>(12)?.map(|v| unpack(&v));
+            let waiting_on = r.get::<_, Option<String>>(12)?.map(|v| unpack(&v).0);
             let about = r
                 .get::<_, Option<String>>(13)?
                 .iter()
                 .flat_map(|s| s.split(NAME_SEP))
                 .map(|entry| {
-                    let entry = unpack(entry);
-                    let (name, tier) = entry.split_once(FIELD_SEP).unwrap_or((&entry, ""));
+                    let (name, unreviewed) = unpack(entry);
                     TaskAbout {
-                        name: name.to_owned(),
-                        unreviewed: tier != "reviewed",
+                        name,
+                        unreviewed,
                         evidence: Default::default(),
                     }
                 })
@@ -356,7 +356,7 @@ fn list_tasks_filtered(
                 .get::<_, Option<String>>(14)?
                 .iter()
                 .flat_map(|s| s.split(NAME_SEP))
-                .map(unpack)
+                .map(|v| unpack(v).0)
                 .collect();
             Ok(TaskItem {
                 evidence_off: false,
@@ -392,11 +392,11 @@ fn list_tasks_filtered(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut evidence =
-        crate::trust::evidence_for(conn, &links, crate::trust::Quotes::PublicAndPersonal);
+    let ids: Vec<_> = links.iter().map(|(id, _)| *id).collect();
+    let evidence = crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
     let mut ordered = links
         .into_iter()
-        .map(|id| evidence.by_id.remove(&id).unwrap_or_default());
+        .map(|(id, tier)| evidence.labeled(id, tier));
     for t in &mut tasks {
         t.evidence_off = evidence.evidence_off
             && (t.waiting_on.is_some()
@@ -406,7 +406,7 @@ fn list_tasks_filtered(
             t.waiting_on_evidence = ordered.next();
         }
         for a in &mut t.about {
-            a.evidence = ordered.next().unwrap_or_default();
+            a.evidence = ordered.next().unwrap_or_default().evidence;
         }
         t.previously_waiting_on_evidence = ordered
             .by_ref()
@@ -2662,6 +2662,9 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
         facts.iter_mut().map(|h| &mut h.fact),
         crate::trust::Quotes::Omit,
     );
+    if facts.iter().any(|hit| hit.fact.evidence_off) {
+        return Err(Error::EvidenceUnavailable);
+    }
     crate::search::rank_facts(&mut facts);
     if !facts.is_empty() {
         out.push_str("## Facts\n");
@@ -2673,7 +2676,8 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
                 .map(|v| format!("as of {}: ", &v[..10.min(v.len())]))
                 .unwrap_or_default();
             let line = format!(
-                "- {date}{} [{}]\n",
+                "- {}{date}{} [{}]\n",
+                f.review_prefix(),
                 f.statement,
                 f.evidence.evidence_tier.label()
             );
