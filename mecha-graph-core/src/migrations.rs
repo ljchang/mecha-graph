@@ -1293,11 +1293,15 @@ INSERT OR IGNORE INTO node_slot
     ('person', 'affiliations', 'predicate', 'affiliated_with', '0-n', 'derivable', 'private', 0);
 "#;
 
-/// A marker, not a schema change. Its `applied_at` is when this store
-/// started running a build in which the ladder is the only writer of the
-/// `auto` reviewer (the supported-verdict lane and the `kg_upsert` accept
-/// are gone). `evidence` reads it to label later automatic acceptances.
-const V030_ONLY_THE_LADDER_WRITES_AUTO: &str = "SELECT 1;";
+/// 1 on a candidate the ladder accepted, written by every build in which the
+/// ladder is the only writer of the `auto` reviewer (the supported-verdict
+/// lane and the `kg_upsert` accept are gone). 0, the default, on every
+/// earlier row, where `auto` had three possible writers and stays ambiguous.
+/// On the row itself rather than inferred from when this migration was
+/// applied, because `_migrations` does not travel (see V027).
+const V030_ONLY_THE_LADDER_WRITES_AUTO: &str = r#"
+ALTER TABLE fact_candidate ADD COLUMN accepted_by_ladder INTEGER NOT NULL DEFAULT 0;
+"#;
 
 #[cfg(test)]
 mod tests {

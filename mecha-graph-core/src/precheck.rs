@@ -1627,6 +1627,12 @@ pub fn precheck_pending_with(
             // Auto-lane: no human looked at this fact — not verified/user.
             match fact::accept_candidate_opts(conn, c.id, false, false) {
                 Ok(_) => {
+                    // Only the ladder reaches this accept; say so on the row
+                    // (V030), so `evidence` needs no tie-break for it.
+                    conn.execute(
+                        "UPDATE fact_candidate SET accepted_by_ladder = 1 WHERE id = ?1",
+                        params![c.id],
+                    )?;
                     report.auto_accepted += 1;
                     if let Some(cv) = &cand_vecs[ci] {
                         kept_vecs

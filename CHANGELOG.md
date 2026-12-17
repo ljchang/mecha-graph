@@ -38,9 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It also counts how often live affiliations match the employer, point
   only to other organisations or are absent. An address does not establish
   employment. This read-only section reports counts only.
-- Migration 30 marks when a store began running a build where only the
-  ladder writes the `auto` reviewer; `mecha-graph evidence` labels later
-  automatic acceptances `precheck_auto`.
+- Migration 30 adds `fact_candidate.accepted_by_ladder`; the ladder marks
+  its acceptances and `mecha-graph evidence` labels them `precheck_auto`.
 - `kg_upsert` marks every fact proposal's `source` as an agent's
   (`agent:<label>`) unless it already is one, so a caller's label can stand
   in for neither a structured source nor an independent method.

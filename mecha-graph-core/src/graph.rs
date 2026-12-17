@@ -1693,7 +1693,11 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
         for (dup_fact, keep_fact) in pairs {
             let before = crate::fact::support_count(conn, keep_fact)?;
             conn.execute(
-                "UPDATE OR IGNORE fact_observation SET fact_id = ?1 WHERE fact_id = ?2",
+                // The copy's founding row arrives as a corroboration: the kept
+                // fact has its own founder, and its prior must not change hands.
+                "UPDATE fact_observation SET fact_id = ?1,
+                     kind = CASE WHEN kind = 'asserted' THEN 'corroborated' ELSE kind END
+                 WHERE fact_id = ?2",
                 params![keep_fact, dup_fact],
             )?;
             let added = crate::fact::support_count(conn, keep_fact)? - before;
