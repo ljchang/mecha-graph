@@ -25,20 +25,24 @@ pub(crate) fn own_source(source: &str) -> bool {
 pub const VIA_KEY: &str = "via";
 pub const VIA_AGENT_DOOR: &str = "kg_upsert";
 
-/// SQL over an `episode` aliased `e`: an agent wrote it through `kg_upsert`.
-pub(crate) fn agent_door_sql() -> String {
-    format!(
-        "(CASE WHEN json_valid(e.meta) THEN json_extract(e.meta,'$.{VIA_KEY}') END) IS '{VIA_AGENT_DOOR}'"
-    )
-}
-
-/// SQL counterpart for queries with episode aliased as e.
-pub(crate) fn own_source_sql() -> String {
+/// The same prefixes mark an episode's source and an observation's method.
+pub(crate) fn not_own_sql(expr: &str) -> String {
     OWN_PREFIXES
         .iter()
-        .map(|p| format!("e.source LIKE '{p}%'"))
+        .map(|p| format!("{expr} NOT LIKE '{p}%'"))
         .collect::<Vec<_>>()
-        .join(" OR ")
+        .join(" AND ")
+}
+
+/// A supporting episode (aliased `e`) must pass both provenance checks.
+/// Legacy metadata can be absent or malformed. Only an actual stamp excludes it.
+pub(crate) fn can_corroborate_sql() -> String {
+    format!(
+        "e.id IS NOT NULL AND {} AND
+         (CASE WHEN json_valid(e.meta) THEN json_extract(e.meta,'$.{VIA_KEY}') END)
+         IS NOT '{VIA_AGENT_DOOR}'",
+        not_own_sql("e.source")
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1000,8 +1004,7 @@ fn undo_apply(
                 .collect();
             // Candidates one by one, keeping which of them actually landed: a
             // freed rowid may be held by a stranger now, and a verdict must
-            // never be attached to that one — a restored `supported` verdict
-            // on a claim nothing verified would widen autonomy, not narrow it.
+            // never be attached to an unrelated candidate.
             let mut restored_candidates = std::collections::BTreeSet::new();
             for row in snap["candidates"].as_array().into_iter().flatten() {
                 let one = serde_json::Value::Array(vec![row.clone()]);
@@ -1027,23 +1030,17 @@ fn undo_apply(
             }
             // Its sightings of other facts, and what they did to those
             // facts' counters — the purge's rule, run backwards.
-            let counted = snap["episode"][0][2]
-                .as_str()
-                .map(crate::redact::source_counts)
-                .unwrap_or(false);
+            let episode_id = snap["episode"][0][0].as_i64();
             // Row by row, and only what actually lands moves a counter. Each
             // is re-inserted *without* its old id — a plain rowid is reused
             // once freed, so replaying it could be silently ignored while the
             // counter still went up — and a sighting of a fact that is gone
             // since (redacted with its own episode) is skipped, not a foreign
             // key failure that would sink the whole undo.
-            let mut recount: Vec<(i64, bool)> = vec![];
+            let mut recount = std::collections::BTreeSet::new();
             for row in snap["observations"].as_array().into_iter().flatten() {
                 let Some(vals) = row.as_array() else { continue };
-                let (Some(fid), kind) = (
-                    vals.get(1).and_then(|v| v.as_i64()),
-                    vals.get(4).and_then(|v| v.as_str()),
-                ) else {
+                let Some(fid) = vals.get(1).and_then(|v| v.as_i64()) else {
                     continue;
                 };
                 let parent: bool = conn.query_row(
@@ -1059,13 +1056,12 @@ fn undo_apply(
                 if restore_rows(conn, "fact_observation", OBS_RESTORE_COLS, &fresh)? == 0 {
                     continue;
                 }
-                match recount.iter_mut().find(|(f, _)| *f == fid) {
-                    Some((_, c)) => *c |= kind == Some("corroborated"),
-                    None => recount.push((fid, kind == Some("corroborated"))),
-                }
+                recount.insert(fid);
             }
-            for (fid, corroborated) in recount {
-                if corroborated && counted && !restored_facts.contains(&fid) {
+            for fid in recount {
+                if !restored_facts.contains(&fid)
+                    && crate::fact::has_corroboration(conn, fid, episode_id)?
+                {
                     conn.execute(
                         "UPDATE fact SET observation_count = observation_count + 1 WHERE id = ?1",
                         params![fid],
@@ -1076,13 +1072,7 @@ fn undo_apply(
             // The restored facts' observation trail was cascade-deleted;
             // regenerate the founding 'asserted' rows (same shape as the
             // V010 backfill — later corroborations are not reconstructible).
-            if let Some(id) = snap["episode"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_i64())
-            {
+            if let Some(id) = episode_id {
                 conn.execute(
                     "INSERT INTO fact_observation
                          (fact_id, episode_id, observed_at, kind, method, confidence)

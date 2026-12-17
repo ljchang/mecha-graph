@@ -16,9 +16,9 @@ with each other.**
 A review-everything posture maximizes owner decisions, which is the resource
 the whole design economizes. Inverted:
 
-- **Auto-accept from day one**: the high-trust rungs already write direct;
-  durable predicates from allowlisted sources auto-accept; statistical
-  co-occurrence stays direct-capped.
+- **Direct writes** come from the high-trust rungs and capped statistical
+  co-occurrence. Agent proposals start in the queue at any confidence.
+  A model's verification verdict cannot earn auto-acceptance.
 - **The review queue keeps only**: contradictions on single-valued
   predicates, identity merges (no undo — never automated), novel low-trust
   claims about people, anything above its slot's sensitivity ceiling.

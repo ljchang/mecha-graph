@@ -157,6 +157,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "mail_domain_affiliation",
         sql: V029_MAIL_DOMAIN_AFFILIATION,
     },
+    Migration {
+        version: 30,
+        name: "only_the_ladder_writes_auto",
+        sql: V030_ONLY_THE_LADDER_WRITES_AUTO,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1286,6 +1291,16 @@ ON CONFLICT(name) DO UPDATE SET description = excluded.description, lambda = exc
 INSERT OR IGNORE INTO node_slot
     (node_type, slot, kind, predicate, cardinality, route, ceiling, required) VALUES
     ('person', 'affiliations', 'predicate', 'affiliated_with', '0-n', 'derivable', 'private', 0);
+"#;
+
+/// 1 on a candidate the ladder accepted, written by every build in which the
+/// ladder is the only writer of the `auto` reviewer (the supported-verdict
+/// lane and the `kg_upsert` accept are gone). 0, the default, on every
+/// earlier row, where `auto` had three possible writers and stays ambiguous.
+/// On the row itself rather than inferred from when this migration was
+/// applied, because `_migrations` does not travel (see V027).
+const V030_ONLY_THE_LADDER_WRITES_AUTO: &str = r#"
+ALTER TABLE fact_candidate ADD COLUMN accepted_by_ladder INTEGER NOT NULL DEFAULT 0;
 "#;
 
 #[cfg(test)]

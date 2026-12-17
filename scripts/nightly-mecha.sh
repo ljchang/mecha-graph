@@ -2,9 +2,8 @@
 # The mecha-side half of the nightly: everything that needs the CHAT model on
 # llama-server, run after mecha-graph's own sweep has finished with ollama.
 #
-#   1. vet    — judge pending candidates in the auto-accept classes
-#   2. embed, then precheck --auto-accept --triage — bank the verdicts vet
-#      just filed, against a graph that includes last night's facts
+#   1. vet    — record verdicts on pending candidates
+#   2. embed, then precheck — triage against last night's facts
 #   3. gossip — probe one or more entities, rotating
 #
 # Install:  crontab -e  →  0 8 * * *  .../scripts/nightly-mecha.sh
@@ -15,19 +14,10 @@
 #
 # ── Why vet is here and not in nightly.sh ────────────────────────────────────
 #
-# Because it is the missing link in the auto-accept lane, and the 2026-08-16
-# run proved it: extraction added 397 candidates and precheck auto-accepted
-# ZERO, because the durable lane requires a per-candidate vet witness and
-# nothing had filed one. The queue went 3800 → 4275 in a night. vet ran only
-# when a human typed it, so the lane ran on fuel nobody was pouring.
-#
-# It lives here rather than in mecha-graph's nightly for the same reason gossip does:
-# vet is a mecha agent run needing llama-server (8080), while mecha-graph's extraction
-# needs ollama, and on unified memory those two contend. This script is the
-# seam between the repos — mecha-graph's nightly stays pure mecha-graph.
-#
-# Order matters: vet FILES verdicts, precheck CONSUMES them. Running precheck
-# first would bank nothing, which is exactly last night's result.
+# Vet and gossip use llama-server (8080). They run after extraction because
+# that uses ollama and the two servers contend for unified memory.
+# Vet records opinions while the candidates are still pending. A supported
+# verdict cannot promote a candidate. Only the ladder can earn auto-accept.
 #
 # ── Why gossip rotates, and why that needed fixing ───────────────────────────
 #
@@ -79,11 +69,7 @@ COOLDOWN="${GOSSIP_COOLDOWN_DAYS:-7}"
 VET_LIMIT="${VET_LIMIT:-40}"
 WORKSPACE="${GOSSIP_WORKSPACE:-$LOG_DIR}"
 
-# The classes the auto-accept lane can actually admit (DURABLE_CLASSES in
-# precheck.rs, llm-proposed). Vetting anything else files opinions that no
-# lane consumes — useful for a human, but not for draining the queue. Keep
-# this list in step with precheck.rs or vet spends the night on classes whose
-# verdicts change nothing.
+# Keep recording both positive and negative verdicts on these llm classes.
 DURABLE_PREDICATES=(uses works_on works_at authored collaborates_with
                     member_of located_in related_to contains discussed_during)
 
@@ -132,9 +118,7 @@ for pred in "${DURABLE_PREDICATES[@]}"; do
     fi
 done
 
-# ── 2. bank the verdicts ─────────────────────────────────────────────────────
-# mecha-graph's nightly already ran precheck hours ago, before these verdicts existed.
-# This second pass is what turns them into accepts.
+# ── 2. embed and precheck ───────────────────────────────────────────────────
 # Same flags as mecha-graph's nightly, under the same toggles, read from the file
 # nightly.sh sources (same path resolution) — cron exports nothing, so an
 # off-switch written in the documented place must reach both halves or it
@@ -159,11 +143,7 @@ PRECHECK_TRIAGE="$(nightly_env_toggle "$NIGHTLY_ENV" "$NIGHTLY_ENV_STATUS" \
 PRECHECK_ARGS=()
 [ "$PRECHECK_AUTO_ACCEPT" = "1" ] && PRECHECK_ARGS+=(--auto-accept)
 [ "$PRECHECK_TRIAGE" = "1" ] && PRECHECK_ARGS+=(--triage)
-# This pass is the only consumer of tonight's vet verdicts; without
-# --auto-accept they are filed and never banked. Say so, or the night reads
-# exactly like a banking one.
-[ "$PRECHECK_AUTO_ACCEPT" = "1" ] || \
-    log "precheck without --auto-accept: tonight's vet verdicts will not be banked"
+[ "$PRECHECK_AUTO_ACCEPT" = "1" ] || log "precheck: ladder auto-accept disabled"
 # The blindness alarm nightly.sh has: with --triage on, a precheck that ran
 # without vectors reports "folded 0" beside real one-off rejects, and that
 # zero is blindness, not an absence of restatements.
@@ -191,7 +171,7 @@ run_precheck() {
     # `SEMANTIC TIERS OFF — <reason>` lines (the em dash keeps the mid-run
     # failure line, matched above, out of it).
     if printf '%s' "$out" | grep -q "SEMANTIC TIERS OFF —"; then
-        log "ALERT: precheck semantic lanes OFF before the run — $(printf '%s' "$out" | grep -c "SEMANTIC TIERS OFF —") reason(s) above: uncalibrated embedding thresholds ([llm] embed_*_threshold) or a stale index (embed --rebuild); auto-accept may not have banked tonight's vet verdicts"
+        log "ALERT: precheck semantic lanes OFF before the run — $(printf '%s' "$out" | grep -c "SEMANTIC TIERS OFF —") reason(s) above: uncalibrated embedding thresholds ([llm] embed_*_threshold) or a stale index (embed --rebuild)"
     fi
     # Candidates the embedding server would take only shortened skip every
     # semantic lane and are held for review, every night until it takes
@@ -252,7 +232,7 @@ embed_then_precheck() {
         fi
         return
     fi
-    log "precheck (banking tonight's verdicts)"
+    log "precheck (morning triage)"
     PRECHECK_RAN=1
     run_precheck
 }
@@ -270,7 +250,7 @@ if [ "${PRECHECK_HELD_BLIND:-0}" = "1" ] || [ "${EMBED_WAITS:-0}" = "1" ]; then
         if [ "$FIRST_PRECHECK_RAN" = "1" ]; then
             log "ALERT: the retry's embed failed — this morning's only precheck was the first, held blind: nothing accepted or minted, but its exact-text lanes and one-off rejects ran"
         else
-            log "ALERT: embed failed twice — no precheck this morning; the queue and vet's verdicts wait for the next run"
+            log "ALERT: embed failed twice — no precheck this morning; the queue waits for the next run"
         fi
     fi
 fi

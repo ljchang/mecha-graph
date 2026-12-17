@@ -2,8 +2,7 @@
 //! one server → every harness, zero per-harness code.
 //!
 //! Tools return a versioned envelope ({v, items[], truncated, budget}), not
-//! prose. All agent writes route through fact_candidate with
-//! source='agent:<harness>' — agents hallucinate; provenance lets you undo it.
+//! prose. Agent fact proposals always go through fact_candidate.
 
 use mecha_graph_core::rusqlite::Connection;
 use mecha_graph_core::{context, db, embed, episode, fact, graph, gtd, rollup, router};
@@ -190,7 +189,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_upsert",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
-            "description": "Write back something learned. kind='fact' is staged as a fact candidate (never directly into the graph) with agent provenance; kind='alias' records a user's answer to a disambiguation; kind='episode' records evidence (e.g. a distilled session summary) — it lands as a source-owned episode whose extracted beliefs still go through the review queue. Re-upserting the same source+source_id updates the episode instead of duplicating it.",
+            "description": "Write back something learned. kind='fact' always stages a candidate with agent provenance and returns its candidate_id, at any confidence; kind='alias' records a user's answer to a disambiguation; kind='episode' records evidence (e.g. a distilled session summary) — it lands as a source-owned episode whose extracted beliefs still go through the review queue. Re-upserting the same source+source_id updates the episode instead of duplicating it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,7 +200,7 @@ fn tool_definitions() -> Value {
                     "object_value": { "type": "string" },
                     "statement": { "type": "string", "description": "Natural-language sentence form of the fact" },
                     "valid_from": { "type": "string", "description": "When this became true, as YYYY-MM-DD (an RFC 3339 instant is accepted and keeps its date half). Anything else is refused rather than stored: this column is compared as a date, so prose sorts as one and silently answers the wrong side of every as_of query. Omit it when you do not know — absent is honest, a guess is not." },
-                    "confidence": { "type": "number" },
+                    "confidence": { "type": "number", "description": "kind=fact: your estimate, stored on the candidate for review. It never causes acceptance, whatever its value." },
                     "alias": { "type": "string", "description": "kind=alias: the alias text" },
                     "node_id": { "type": "string", "description": "kind=alias: the node it belongs to (an id, not a name)" },
                     "remove": { "type": "boolean", "description": "kind=alias: remove the alias instead of adding it — the repair for a name that belonged to somebody else. Only on the user's explicit instruction; removing an alias changes where every future mention of that name lands." },
@@ -907,16 +906,8 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
         object: args["object"].as_str().map(|s| s.to_string()),
         object_value: args["object_value"].as_str().map(|s| s.to_string()),
         statement: args["statement"].as_str().unwrap_or_default().to_string(),
-        // **The second faucet.** `accept_commitment` learned to parse its
-        // date; this writes the same column and did not, and it is the
-        // higher-volume path — agents write beliefs constantly, commitments
-        // are rare — and at `confidence >= 0.9` it auto-accepts, so the value
-        // reaches `fact.valid_from` verbatim with no human in between.
-        // Shipping `repair-dates` without closing this makes the repair a
-        // treadmill: its idempotence holds in the unit test and fails on a
-        // live graph by morning. Refused rather than dropped here, unlike the
-        // commitment path — a caller staging one fact can be told about one
-        // bad field, where a batch accept cannot stop for each.
+        // Reject a malformed date at staging, before a later decision
+        // could copy it verbatim into fact.valid_from.
         valid_from: match args["valid_from"]
             .as_str()
             .map(str::trim)
@@ -944,32 +935,12 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
             "fact upsert needs subject and statement".into(),
         ));
     }
-    // The proposer becomes the fact's extractor, and `trust` reads a
-    // structured importer's name as confirmation. A caller's own label must
-    // never be one of those names, so it is marked as an agent's here.
-    let proposer = if mecha_graph_core::trust::is_structured_extractor(source) {
-        format!("agent:{source}")
-    } else {
-        source.to_string()
-    };
+    // The proposer becomes the fact's extractor. A caller's own label is
+    // never a structured importer's name nor an independent method: every
+    // label that is not already an agent's is marked as one here.
+    let proposer = mecha_graph_core::trust::agent_label(source);
     let id = fact::propose_fact(conn, &proposed, &proposer, None)?;
 
-    // High-confidence proposals from deterministic contexts auto-accept if the
-    // subject resolves; otherwise they wait in the review queue (§11.1).
-    let auto = proposed.confidence.unwrap_or(0.7) >= 0.9;
-    if auto {
-        // Agent-originated auto-accept — not a human verification.
-        match fact::accept_candidate_opts(conn, id, false, false) {
-            Ok(uid) => {
-                return Ok(
-                    json!({ "v": 1, "status": "accepted", "candidate_id": id, "fact_uid": uid }),
-                )
-            }
-            Err(_) => {
-                // Leave staged; subject didn't resolve.
-            }
-        }
-    }
     Ok(json!({ "v": 1, "status": "staged", "candidate_id": id }))
 }
 
@@ -1804,8 +1775,85 @@ mod tests {
     }
 
     #[test]
+    fn agent_confidence_never_accepts_or_corroborates_a_fact() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("p1", "person", "Fixture One")).unwrap();
+        let uid = fact::assert_fact(
+            &conn,
+            "p1",
+            "uses",
+            None,
+            Some("kiln"),
+            "Uses a kiln.",
+            None,
+            None,
+            0.7,
+            "manual",
+        )
+        .unwrap();
+        let before = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        for confidence in [0.89, 0.9, 1.0] {
+            let result = kg_upsert(
+                &conn,
+                &json!({
+                    "source": "agent:fixture", "subject": "Fixture One", "predicate": "uses",
+                    "object_value": "kiln", "statement": "Uses a kiln.", "confidence": confidence
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["status"], "staged", "{confidence}");
+            assert!(result.get("fact_uid").is_none());
+            let pending = fact::pending_candidates(&conn, 10).unwrap();
+            let c = pending
+                .iter()
+                .find(|c| Some(c.id) == result["candidate_id"].as_i64())
+                .unwrap();
+            assert_eq!(c.confidence, Some(confidence));
+            assert!(c.fact_uid.is_none());
+        }
+        let after = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert_eq!(after.observation_count, before.observation_count);
+        assert_eq!(after.confidence, before.confidence);
+        assert_eq!(fact::observations_for_fact(&conn, &uid).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_episodeless_agent_proposal_cannot_supply_its_own_shadow_prior() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("p1", "person", "Fixture One")).unwrap();
+        let result = kg_upsert(
+            &conn,
+            &json!({
+                "kind": "fact", "source": "agent:fixture", "subject": "Fixture One",
+                "predicate": "uses", "object_value": "kiln",
+                "statement": "Fixture One uses a kiln.", "confidence": 0.99
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "staged");
+        let report = mecha_graph_core::precheck::precheck_pending(&conn, None, false).unwrap();
+        assert_eq!(report.shadow_minted, 1);
+        let uid: String = conn
+            .query_row(
+                "SELECT fact_uid FROM fact_candidate WHERE id=?1 AND status='shadow'",
+                [result["candidate_id"].as_i64().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let f = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert!(f.is_shadow());
+        assert_eq!(f.episode_id, None);
+        assert_eq!(f.extractor.as_deref(), Some("agent:fixture"));
+        assert_eq!(
+            fact::observations_for_fact(&conn, &uid).unwrap()[0].confidence,
+            Some(0.99)
+        );
+        assert_eq!((f.observation_count, f.confidence), (0, 0.5));
+    }
+
+    #[test]
     fn a_caller_cannot_name_itself_a_structured_source() {
-        for name in ["manual", "cv", "attendee", "maildomain"] {
+        for name in ["manual", "cv", "attendee", "maildomain", "notebook"] {
             let conn = open_memory().unwrap();
             upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
             let v = kg_upsert(
@@ -1817,7 +1865,18 @@ mod tests {
                 }),
             )
             .unwrap();
-            assert_eq!(v["status"], "accepted", "{name}");
+            assert_eq!(v["status"], "staged", "{name}");
+            let candidate = v["candidate_id"].as_i64().unwrap();
+            let pending = fact::pending_candidates(&conn, 1).unwrap();
+            assert_eq!(pending[0].id, candidate);
+            assert_eq!(pending[0].proposed_by, Some(format!("agent:{name}")));
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM fact", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            // A later, independent auto decision still carries agent provenance.
+            fact::accept_candidate_opts(&conn, candidate, false, false).unwrap();
             let (id, extractor): (i64, String) = conn
                 .query_row("SELECT id, extractor FROM fact", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))

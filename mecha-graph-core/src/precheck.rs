@@ -3,8 +3,8 @@
 //! graph already holds, or repeats within the queue itself — neither needs a
 //! human. This pass:
 //!
-//! 1. auto-rejects duplicates of live facts (and bumps the existing fact's
-//!    `observation_count` — a re-observation is evidence, not noise),
+//! 1. auto-rejects duplicates of live facts and records the sighting,
+//!    counting only new independent support,
 //! 2. auto-rejects duplicates within the queue (first occurrence survives),
 //! 3. detects semantic duplicates via embeddings when ollama is up
 //!    (candidates are compared against same-subject live facts; ≥ the dup
@@ -12,8 +12,8 @@
 //!    a one-glance review),
 //! 4. flags contradictions with live facts on single-valued predicates —
 //!    these are exactly the candidates a human MUST see,
-//! 5. optionally auto-accepts the clean remainder (resolvable subject, no
-//!    contradiction) — the §11.1 "review only conflicts" mode.
+//! 5. optionally auto-accepts clean candidates on earned ladder rungs
+//!    and mints the eligible remainder as shadow facts.
 //!
 //! Commitments (kind=commitment) are never auto-handled: they materialize
 //! tasks, and a wrong task on the GTD board costs attention daily.
@@ -207,30 +207,9 @@ fn eventive_under_property(predicate: &str, statement: &str) -> bool {
     EVENTIVE_MARKERS.iter().any(|m| s.contains(m))
 }
 
-/// Durable relations safe to auto-accept, keyed by **(proposer, predicate)**
-/// — the same class the ladder and the review queue are keyed by, and the
-/// only key that is honest here.
-///
-/// It used to be predicate alone, which was safe only by accident: every
-/// producer of these seven happened to be `llm`. Extending the list on
-/// 2026-08-16 is what exposed the flaw. `related_to` looks like a strong
-/// class at 61% — until you split it by who proposed it:
-///
-///   llm            61% over 23 verdicts       8 pending
-///   linker:knn     10% over 88 verdicts      42 pending
-///   bee:suggested   0% over  3 verdicts     397 pending
-///
-/// A predicate-keyed entry would have opened the gate for all three, and
-/// Bee's 397 are the ones carrying known misattributed-speaker risk. The
-/// vet witness would still be required per candidate, but a witness is a
-/// check on the extraction, not on a proposer whose speaker attribution is
-/// unreliable in the first place.
-///
-/// The bar for entry is a class at or above ~50% acceptance over enough
-/// verdicts to mean it — comparable to `authored` (59% over 155), which
-/// was here from day one. Everything else (episodic `attended`, catch-all
-/// `is`/`has`) still needs a human even in auto-accept mode: noise
-/// compounds, review time does not.
+/// Historical (proposer, predicate) classes for the evidence report.
+/// A supported vet verdict once allowed these classes to auto-accept.
+/// Preserve the exact pairs so old decisions keep their route labels.
 pub(crate) const DURABLE_CLASSES: &[(&str, &str)] = &[
     ("llm", "works_at"),
     ("llm", "works_on"),
@@ -240,7 +219,7 @@ pub(crate) const DURABLE_CLASSES: &[(&str, &str)] = &[
     ("llm", "authored"),
     ("llm", "uses"),
     // Added 2026-08-16 on the owner's call, from verdict history:
-    ("llm", "related_to"),       // 61% / 23 — llm ONLY, see above
+    ("llm", "related_to"),       // 61% / 23 — llm only
     ("llm", "contains"),         // 55% / 51
     ("llm", "discussed_during"), // 51% / 59
 ];
@@ -398,56 +377,25 @@ fn resolve_unique(conn: &Connection, name: &str) -> Result<Option<String>> {
     }
 }
 
-/// A fold is a corroboration, so it does everything `fact::propose`'s
-/// re-sighting path does, not a subset of it:
-/// - every sighting is recorded as a `fact_observation` row;
-/// - the counter moves only for a NEW episode from a non-agent source — a
-///   prompt-version bump re-reads the same episode, and the same evidence
-///   read twice is not two observations;
-/// - sensitivity rises to the MAX over contributing evidence — a personal
-///   fact restated in a private transcript becomes private (§10: hops don't
-///   launder, and a fold is a hop that skips the accept path);
-/// - confidence is recomputed from the trail, so the evidence moves the
-///   number retrieval ranks by.
-fn fold_observation(
+/// Folds and duplicates of live facts leave a trail even on a re-read.
+/// Apply the same counting, confidence and sensitivity rules as an assertion.
+fn record_sighting(
     conn: &Connection,
     fact_id: i64,
     episode_id: Option<i64>,
+    method: &str,
     confidence: Option<f64>,
 ) -> Result<()> {
-    fact::record_observation(
-        conn,
-        fact_id,
-        episode_id,
-        "corroborated",
-        "precheck:fold",
-        confidence,
-    )?;
-    let counts = match episode_id {
-        Some(eid) => {
-            let seen_before: bool = conn.query_row(
-                "SELECT COUNT(*) > 1 FROM fact_observation WHERE fact_id = ?1 AND episode_id = ?2",
-                params![fact_id, eid],
-                |r| r.get(0),
-            )?;
-            let agent_sourced: bool = conn
-                .query_row(
-                    &format!(
-                        "SELECT {} FROM episode e WHERE id = ?1",
-                        crate::episode::own_source_sql()
-                    ),
-                    params![eid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-            !seen_before && !agent_sourced
-        }
-        None => true,
-    };
-    if counts {
-        bump_observation(conn, fact_id)?;
+    if fact::record_corroboration(conn, fact_id, episode_id, method, confidence)? {
+        conn.execute(
+            "UPDATE fact SET observation_count = observation_count + 1 WHERE id = ?1",
+            params![fact_id],
+        )?;
     }
+    fact::recompute_confidence(conn, fact_id)?;
+    // Sensitivity is inherited whichever lane the restatement lands in
+    // (§10): a personal fact restated in a private transcript becomes
+    // private. The lane is a similarity threshold, not a privacy decision.
     if let Some(eid) = episode_id {
         let episode_sens: Option<String> = conn
             .query_row(
@@ -471,16 +419,29 @@ fn fold_observation(
             }
         }
     }
-    fact::recompute_confidence(conn, fact_id)?;
     Ok(())
 }
 
-fn bump_observation(conn: &Connection, fact_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE fact SET observation_count = observation_count + 1 WHERE id = ?1",
-        params![fact_id],
-    )?;
-    Ok(())
+/// Unlike the llm-only fold, either duplicate lane can see any proposer.
+/// Its name can be the only record that an agent wrote the claim.
+fn record_duplicate(conn: &Connection, fact_id: i64, c: &FactCandidate) -> Result<()> {
+    record_sighting(
+        conn,
+        fact_id,
+        c.episode_id,
+        // No proposer is unknown, and unknown is not independent.
+        c.proposed_by.as_deref().unwrap_or("agent:unknown"),
+        c.confidence,
+    )
+}
+
+fn fold_observation(
+    conn: &Connection,
+    fact_id: i64,
+    episode_id: Option<i64>,
+    confidence: Option<f64>,
+) -> Result<()> {
+    record_sighting(conn, fact_id, episode_id, "precheck:fold", confidence)
 }
 
 pub fn precheck_pending(
@@ -721,7 +682,7 @@ pub fn precheck_pending_with(
     // loud, where an unset threshold is permanent. The owner ruled on it
     // after 2026-12-14 — a blind run accepts and mints nothing
     // (`require_semantic`, applied below and in the decision loop), and
-    // that night's vet verdicts wait for the next run that can see.
+    // held candidates wait for the next run that can see.
     let mut embedder = embedder;
     let (mut dup_th, mut flag_th, mut rest_th) = (None, None, None);
     if let Some(e) = embedder {
@@ -1363,14 +1324,11 @@ pub fn precheck_pending_with(
                 .or_else(|| (!norm.is_empty()).then(|| by_norm.get(&norm_key)).flatten());
             if let Some(&i) = dup_idx {
                 if !dry_run {
-                    bump_observation(conn, live[i].id)?;
+                    record_duplicate(conn, live[i].id, c)?;
                     fact::reject_candidate_opts(
                         conn,
                         c.id,
-                        &format!(
-                            "precheck: duplicate of fact {} (observation bumped)",
-                            live[i].uid
-                        ),
+                        &format!("precheck: duplicate of fact {}", live[i].uid),
                         false,
                     )?;
                 }
@@ -1463,7 +1421,7 @@ pub fn precheck_pending_with(
                 Some((sim, what, idx)) if dup_th.is_some_and(|dup| sim >= dup) => {
                     if !dry_run {
                         if let Some(i) = idx {
-                            bump_observation(conn, live[i].id)?;
+                            record_duplicate(conn, live[i].id, c)?;
                         }
                         fact::reject_candidate_opts(
                             conn,
@@ -1639,8 +1597,8 @@ pub fn precheck_pending_with(
             continue;
         }
 
-        // Tier 5: clean and novel — auto-accept durable relations, plus
-        // whatever the autonomy ladder has earned: trusted classes accept
+        // Tier 5: only the autonomy ladder can earn auto-accept.
+        // A vet verdict has no vote here. Trusted classes accept
         // outright; sampled classes accept 9-in-10 and hold a spot-check
         // (candidate id mod 10 — deterministic, so re-runs agree).
         let rung_ok = if auto_accept {
@@ -1658,39 +1616,23 @@ pub fn precheck_pending_with(
         } else {
             false
         };
-        // The day-one durable allowlist additionally requires a supported
-        // verification verdict — the vet judge saw the claim BESIDE its
-        // origin evidence and its relation label, which is the only tier
-        // that catches an extractor mistype wearing a durable predicate
-        // ("Ada read 'Big Red Barn'" typed as authored would auto-enter
-        // otherwise; a lexical lane cannot see that). Ladder rungs are
-        // exempt: Trusted/Sampled were EARNED from the owner's own verdict
-        // history, and vet-gating them would demote what review promoted.
-        let vetted_supported = || -> Result<bool> {
-            let ok: bool = conn.query_row(
-                "SELECT COUNT(*) > 0 FROM agent_verdict
-                 WHERE candidate_id = ?1 AND mechanism = 'verification' AND verdict = 'supported'",
-                params![c.id],
-                |r| r.get(0),
-            )?;
-            Ok(ok)
-        };
-        // Matched on the (proposer, predicate) class, never the predicate
-        // alone — a strong predicate from a weak proposer is a weak claim.
-        let durable_class = DURABLE_CLASSES
-            .contains(&(c.proposed_by.as_deref().unwrap_or("?"), predicate.as_str()));
         let blind = blind_at_start || (require_semantic && report.semantic_skipped);
-        let auto_ok = auto_accept
+        let auto_ok = rung_ok
             && !blind
             && !cut_cands.contains(&ci)
-            && !NEVER_AUTO.contains(&predicate.as_str())
-            && (rung_ok || (durable_class && vetted_supported()?));
+            && !NEVER_AUTO.contains(&predicate.as_str());
         if auto_ok && dry_run {
             report.auto_accepted += 1; // resolvable + conflict-free would accept
         } else if auto_ok {
             // Auto-lane: no human looked at this fact — not verified/user.
             match fact::accept_candidate_opts(conn, c.id, false, false) {
                 Ok(_) => {
+                    // Only the ladder reaches this accept; say so on the row
+                    // (V030), so `evidence` needs no tie-break for it.
+                    conn.execute(
+                        "UPDATE fact_candidate SET accepted_by_ladder = 1 WHERE id = ?1",
+                        params![c.id],
+                    )?;
                     report.auto_accepted += 1;
                     if let Some(cv) = &cand_vecs[ci] {
                         kept_vecs
@@ -1862,9 +1804,6 @@ mod tests {
     use crate::db::open_memory;
     use crate::graph::{upsert_node, Node};
 
-    /// Stage under a chosen proposer. The durable lane is keyed on the
-    /// (proposer, predicate) class, so a test exercising it has to say who
-    /// proposed — `stage`'s "test" is deliberately not on the allowlist.
     fn stage_by(
         conn: &Connection,
         proposer: &str,
@@ -1908,67 +1847,36 @@ mod tests {
         fact::propose_fact(conn, &p, "test", None).unwrap()
     }
 
-    /// Stage a candidate under a named proposer, and file the vet witness
-    /// the durable lane requires.
-    fn stage_as(conn: &Connection, proposer: &str, predicate: &str, statement: &str) -> i64 {
-        let p = fact::ProposedFact {
-            subject: "Nadia".into(),
-            predicate: predicate.into(),
-            object: Some("Aim 2".into()),
-            object_value: None,
-            statement: statement.into(),
-            valid_from: None,
-            confidence: Some(0.9),
-            tags: None,
-            ..Default::default()
-        };
-        let id = fact::propose_fact(conn, &p, proposer, None).unwrap();
-        conn.execute(
-            "INSERT INTO agent_verdict (candidate_id, mechanism, verdict, basis)
-             VALUES (?1, 'verification', 'supported', 'test witness')",
-            params![id],
-        )
-        .unwrap();
-        id
-    }
-
-    /// The durable lane is keyed on the CLASS, not the predicate.
-    ///
-    /// It was predicate-only, and safe only by accident: every producer of
-    /// the original seven happened to be `llm`. Extending the list exposed
-    /// it — `related_to` reads as a 61% class until you split it by
-    /// proposer, where `bee:suggested` is 0% over 397 pending items whose
-    /// speaker attribution is known to be unreliable. A predicate-keyed
-    /// entry would have auto-accepted all of them on a vet witness that
-    /// checks the extraction, not the attribution.
     #[test]
-    fn the_durable_lane_matches_a_class_not_a_bare_predicate() {
-        let conn = open_memory().unwrap();
-        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
-        upsert_node(&conn, &Node::new("aim2", "project", "Aim 2")).unwrap();
-
-        // Same predicate, same witness, different proposer.
-        stage_as(&conn, "llm", "related_to", "Nadia relates to Aim 2.");
-        let rep = precheck_pending(&conn, None, true).unwrap();
-        assert_eq!(
-            rep.auto_accepted, 1,
-            "llm/related_to is on the allowlist and vetted — it may enter"
-        );
-
-        let conn = open_memory().unwrap();
-        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
-        upsert_node(&conn, &Node::new("aim2", "project", "Aim 2")).unwrap();
-        stage_as(
-            &conn,
-            "bee:suggested",
-            "related_to",
-            "Nadia relates to Aim 2.",
-        );
-        let rep = precheck_pending(&conn, None, true).unwrap();
-        assert_eq!(
-            rep.auto_accepted, 0,
-            "the SAME predicate from an unlisted proposer must still queue"
-        );
+    fn supported_verdict_is_kept_but_cannot_promote_a_candidate() {
+        for proposer in ["llm", "bee:suggested"] {
+            let conn = open_memory().unwrap();
+            upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+            upsert_node(&conn, &Node::new("aim2", "project", "Aim 2")).unwrap();
+            let id = stage_by(
+                &conn,
+                proposer,
+                "Nadia",
+                "related_to",
+                Some("Aim 2"),
+                "Nadia relates to Aim 2.",
+            );
+            fact::record_verdict(&conn, id, "verification", "supported", "fixture", None).unwrap();
+            let rep = precheck_pending(&conn, None, true).unwrap();
+            assert_eq!((rep.auto_accepted, rep.shadow_minted), (0, 1), "{proposer}");
+            let kept: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM fact_candidate c
+                 JOIN agent_verdict v ON v.candidate_id=c.id
+                 JOIN fact f ON f.uid=c.fact_uid
+                 WHERE c.id=?1 AND c.status='shadow' AND f.tier='shadow'
+                   AND v.verdict='supported')",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(kept);
+        }
     }
 
     #[test]
@@ -2936,6 +2844,116 @@ mod tests {
     }
 
     #[test]
+    fn exact_duplicates_record_only_new_independent_support() {
+        check_duplicate_support("kiln", None, (1, 0));
+    }
+
+    #[test]
+    fn semantic_duplicates_record_only_new_independent_support() {
+        check_duplicate_support("the kiln", Some(&stub_embedder(TWIN_VECS)), (0, 1));
+    }
+
+    /// Which lane a restatement lands in is a similarity threshold, not a
+    /// privacy decision: a duplicate inherits sensitivity like a fold does.
+    #[test]
+    fn an_exact_duplicate_inherits_the_episode_sensitivity() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        let id = live_fact_with_vector(&conn, "Nadia uses a kiln.", "kiln", [1.0, 0.0, 0.0]);
+        conn.execute("UPDATE fact SET sensitivity='personal' WHERE id=?1", [id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash, sensitivity)
+             VALUES ('e', 'note', 'e', 'fixture', '2026-01-01', 'e', 'private')",
+            [],
+        )
+        .unwrap();
+        let episode = conn.last_insert_rowid();
+        let proposal = fact::ProposedFact {
+            subject: "Nadia".into(),
+            predicate: "uses".into(),
+            object_value: Some("kiln".into()),
+            statement: "Nadia uses a kiln.".into(),
+            ..Default::default()
+        };
+        fact::propose_fact(&conn, &proposal, "llm", Some(episode)).unwrap();
+        let r = precheck_pending(&conn, None, false).unwrap();
+        assert_eq!(r.dup_of_fact, 1);
+        let sensitivity: String = conn
+            .query_row("SELECT sensitivity FROM fact WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(sensitivity, "private");
+    }
+
+    fn check_duplicate_support(
+        object: &str,
+        embedder: Option<&Embedder>,
+        expected: (usize, usize),
+    ) {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        let id = live_fact_with_vector(&conn, "Nadia uses a kiln.", "kiln", [1.0, 0.0, 0.0]);
+        let read = || {
+            conn.query_row("SELECT * FROM fact WHERE id=?1", [id], fact::row_to_fact)
+                .unwrap()
+        };
+        let proposal = fact::ProposedFact {
+            subject: "Nadia".into(),
+            predicate: "uses".into(),
+            object_value: Some(object.into()),
+            statement: "Nadia uses the shared kiln, twin.".into(),
+            confidence: Some(0.99),
+            ..Default::default()
+        };
+        let episode = |uid: &str, meta: Option<&str>| {
+            conn.execute(
+                "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash, meta)
+                 VALUES (?1, 'note', ?1, 'fixture', '2026-01-01', ?1, ?2)",
+                params![uid, meta],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let door = episode("door", Some(r#"{"via":"kg_upsert"}"#));
+        let note = episode("note", None);
+        for (method, episode, counts) in [
+            ("agent:fixture", None, false),
+            ("llm", Some(door), false),
+            ("agent:fixture", Some(note), false),
+            ("llm", Some(note), true),
+            ("llm", Some(note), false),
+        ] {
+            let before = read();
+            let rows = fact::observations_for_fact(&conn, &before.uid)
+                .unwrap()
+                .len();
+            let cid = fact::propose_fact(&conn, &proposal, method, episode).unwrap();
+            let r = precheck_pending(&conn, embedder, false).unwrap();
+            assert_eq!((r.dup_of_fact, r.semantic_dup), expected);
+            assert_eq!(status_of(&conn, cid), "rejected");
+            let after = read();
+            assert_eq!(
+                after.observation_count,
+                before.observation_count + i64::from(counts)
+            );
+            if counts {
+                assert!(after.confidence > before.confidence);
+            } else {
+                assert_eq!(after.confidence, before.confidence);
+            }
+            let trail = fact::observations_for_fact(&conn, &after.uid).unwrap();
+            assert_eq!(trail.len(), rows + 1);
+            let last = trail.last().unwrap();
+            assert_eq!(last.kind, "corroborated");
+            assert_eq!(last.method, method);
+            assert_eq!(last.episode_id, episode);
+            assert_eq!(last.confidence, proposal.confidence);
+        }
+    }
+
+    #[test]
     fn a_fold_counts_each_episode_once_and_never_an_agent_s() {
         use crate::episode::{upsert_episode, Episode};
         let conn = open_memory().unwrap();
@@ -2990,8 +3008,17 @@ mod tests {
         fold_observation(&conn, fact_id, Some(note), Some(0.9)).unwrap();
         fold_observation(&conn, fact_id, Some(note), Some(0.9)).unwrap();
         fold_observation(&conn, fact_id, Some(agent), Some(0.9)).unwrap();
+        let stamped = ep("calendar.event", "door", "private");
+        conn.execute(
+            r#"UPDATE episode SET meta='{"via":"kg_upsert"}' WHERE id=?1"#,
+            [stamped],
+        )
+        .unwrap();
+        let before = state().1;
+        fold_observation(&conn, fact_id, Some(stamped), Some(1.0)).unwrap();
         let (count, rows) = obs();
-        assert_eq!(rows - rows0, 3, "every sighting is recorded");
+        assert_eq!(rows - rows0, 4, "every sighting is recorded");
+        assert_eq!(state().1, before);
         assert_eq!(
             count - count0,
             1,
@@ -3656,11 +3683,10 @@ mod tests {
             None,
             "Nadia discussed the pilot results.",
         );
-        // Durable predicate WITH a supported verification verdict:
-        // auto-accepted.
+        // The same class with and without a supported verdict.
         let vetted = stage_by(
             &conn,
-            "llm", // the durable lane is keyed on (proposer, predicate)
+            "llm",
             "Nadia",
             "works_on",
             Some("Aim 2"),
@@ -3675,10 +3701,6 @@ mod tests {
             None,
         )
         .unwrap();
-        // Durable but UNVETTED: stays. The day-one allowlist alone no
-        // longer admits — vet must have seen the claim beside its evidence,
-        // because a lexical lane cannot catch an extractor mistype wearing
-        // a durable predicate ("read a book" filed as authored).
         stage_by(
             &conn,
             "llm",
@@ -3698,10 +3720,8 @@ mod tests {
 
         let r = precheck_pending(&conn, None, true).unwrap();
         assert_eq!(r.ephemeral_rejected, 1);
-        assert_eq!(r.auto_accepted, 1);
-        // The unvetted-durable and the non-durable both go live as shadow
-        // rather than queueing — that is the review-on-use inversion.
-        assert_eq!(r.shadow_minted, 2);
+        assert_eq!(r.auto_accepted, 0);
+        assert_eq!(r.shadow_minted, 3);
         assert_eq!(r.left_for_review, 0);
     }
 
@@ -3869,7 +3889,7 @@ mod tests {
 
         let vetted = stage_by(
             &conn,
-            "llm", // the durable lane is keyed on (proposer, predicate)
+            "llm",
             "Nadia",
             "works_on",
             Some("Aim 2"),
@@ -3894,7 +3914,8 @@ mod tests {
         );
 
         let report = precheck_pending(&conn, None, true).unwrap();
-        assert_eq!(report.auto_accepted, 1);
+        assert_eq!(report.auto_accepted, 0);
+        assert_eq!(report.shadow_minted, 1);
         assert_eq!(report.left_for_review, 1);
         let pending = fact::pending_candidates(&conn, 10).unwrap();
         assert_eq!(pending.len(), 1);
@@ -3927,8 +3948,7 @@ mod tests {
         upsert_node(&conn, &Node::new("aim2", "project", "Aim 2")).unwrap();
         upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
 
-        // 'about' is NOT in DURABLE_PREDICATES — staged class, no accept:
-        // the candidate mints shadow instead.
+        // A staged class mints shadow.
         stage(
             &conn,
             "Nadia",
@@ -3957,10 +3977,7 @@ mod tests {
             "Nadia talked about future plans.",
         );
         let report = precheck_pending(&conn, None, true).unwrap();
-        assert_eq!(
-            report.auto_accepted, 1,
-            "trusted class auto-accepts beyond the allowlist"
-        );
+        assert_eq!(report.auto_accepted, 1, "trusted class auto-accepts");
 
         // Machine rejects must not have created/moved ladder streaks.
         let streak: i64 = conn

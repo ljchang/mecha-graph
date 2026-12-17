@@ -106,9 +106,14 @@ both, embed the sentence, walk the triple.
   and "what did I believe in March" separately. Supersede, never delete.
 - **Predicates are a controlled vocabulary** (with an alias table), or
   `works_on`/`working_on`/`is_working_on` become three relations.
-- `observation_count` accumulates corroboration: re-asserting an existing
-  live fact bumps the count instead of duplicating. Re-observation is
-  evidence.
+- On assertion, fold or duplicate of a live fact, `observation_count`
+  counts each supporting episode once. Assertions without an episode
+  count individually unless the method marks agent or probe writing or is
+  an aggregate derivation (`npmi`, `temporal_join`, `linker:*`, `rule:*`).
+  This preserves the owner's `manual` and `user` assertions. The trail
+  also records observations that supply no support. A node merge moves a
+  colliding copy's trail onto the kept fact and raises the counter only by
+  the independent support that trail adds.
 - Episode-backed facts cite their source episode. A structured assertion
   from a node identifier, such as a mail-domain affiliation, records its
   extractor and observation without inventing an episode.
@@ -156,11 +161,16 @@ be staged for review:
 The staging queue (`fact_candidate`) is the membrane between "a model
 said so" and "the graph believes it": **extraction proposes, promotion
 disposes.** `mecha-graph precheck` auto-triages that queue — duplicates of known
-facts are rejected with an observation bump, in-queue repeats collapse,
+facts are rejected and recorded as a sighting (the counter moves only for
+new independent support), in-queue repeats collapse,
 conversational recaps ("X discussed Y") are dropped as bloat since the
 episode already records them, contradictions on single-valued predicates
-are flagged and always held for a human, and (opt-in) clean novel facts
-on durable predicates auto-accept. With `--triage` (opt-in, set from the
+are flagged and always held for a human. With `--auto-accept`, only the
+autonomy ladder can accept clean novel candidates. Trusted classes qualify
+and sampled classes qualify except for the one-in-ten spot check. A vet
+verdict of `supported` stays on file and has no effect on that decision.
+The usual rules still mint eligible candidates as shadow facts or hold
+them for review. With `--triage` (opt-in, set from the
 owner's own verdict history), two more lanes run: a restatement of a live
 fact — same subject, predicate and object, no longer, not negated, cosine
 between the model's restatement and dup lines (0.90–0.97 on harrier) — is
@@ -216,7 +226,16 @@ to the founding episode and extractor, marking ambiguous routes
 each fact's citation and asserted or corroborated `fact_observation` rows.
 The report also groups pending candidates by age and precheck flags and
 applies `ladder::HUMAN_VERDICT_SQL` to past decisions, as `review --proposers`
-does. Both formats show aggregates without fact text.
+does. Both formats show aggregates without fact text. Historical
+`durable_supported` and `agent_kg_upsert` routes still describe past
+decisions. Since migration 30 the ladder marks its own acceptances on
+the candidate row (`accepted_by_ladder`), and a marked acceptance is
+`precheck_auto` without a tie-break. The mark is on the row because
+`_migrations` does not travel with a fork or snapshot. An unmarked `auto`
+row is historical and keeps its ambiguity. The `works_at` section counts each live person-to-org fact
+once against live `affiliated_with` links to org nodes. A matching org
+wins even if there are other affiliations. The other buckets cover
+only different orgs and no orgs. An address does not establish employment.
 
 The report calls `trust::measure` to compute **report-only** tiers from the same
 `trust::sightings` as corroboration. A Bee or Reflect summary shares an
@@ -227,8 +246,9 @@ the first dot gives the source kind. Owner verification, structured
 evidence (`trust::is_structured_extractor` or a calendar attendee observation)
 or two source kinds confirm a fact. One kind needs
 two dates and two origins for repeated support. The rest are unverified.
-Aggregate derivations provide no sightings, and neither does an episode
-whose source marks it as agent or probe writing (`episode::own_source`).
+Aggregate derivations provide no sightings. The report also excludes
+episodes stamped by `kg_upsert` and observations whose method or episode
+source marks them as agent or probe writing (`episode::own_source`).
 Computed tiers never change acceptance, serving, ranking or expiry.
 
 `mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
@@ -278,20 +298,34 @@ re-verification rate for `works_at`. The command never changes or corroborates
 `works_at`. A local alias that would redirect an affiliation to another
 predicate stops the operation before any graph writes.
 
-The agent write door, `kg_upsert` in `mecha-graph-mcp/src/main.rs`, adds two
-guards. Every episode it writes gets `meta.via = "kg_upsert"`
+The agent write door, `kg_upsert` in `mecha-graph-mcp/src/main.rs`, stages
+every fact proposal and returns a candidate id. The caller's confidence
+is recorded on the proposal and cannot trigger acceptance.
+Every episode the tool writes gets `meta.via = "kg_upsert"`
 (`episode::VIA_KEY`, `episode::VIA_AGENT_DOOR`), overwriting the caller's
 value. `trust::sightings` gives a stamped episode no credit whatever
-`source` the caller named. For a fact whose `source` names a structured
-importer (`trust::is_structured_extractor`), the door stores the extractor
-as `agent:<name>`. Every new agent write door must do both.
+`source` the caller named. For a fact proposal the door stores the
+extractor through `trust::agent_label`: any label that is not already an
+agent's becomes `agent:<label>`, so a caller can name neither a structured
+importer nor an independent method. A fact an agent's or an aggregate method
+founds starts at zero observations.
+Every new agent write door must stamp episodes and label its proposer with
+`trust::agent_label`.
 
-The stored numbers do not apply the stamp. `fact::assert_fact`,
-`precheck::fold_observation` and `fact::recompute_confidence` identify agent
-or probe writing by the source name alone (`episode::own_source`), so an
-agent-written episode under an importer's source name still raises
-`observation_count` and the stored confidence that retrieval ranks by, while
-the computed tier credits nothing. Only `trust::sightings` reads the stamp.
+The evidence report, fact assertions and confidence recomputation share
+the sighting rules in `trust`. A stamped episode or an `agent:` or `probe`
+prefix on either the episode source or the observation method excludes
+the observation from support. The method check applies even without an
+episode. The trail keeps the declared confidence, but it cannot set the
+founding prior. A fact founded this way starts at zero observations and,
+without user verification or a class prior, confidence 0.5.
+
+Precheck records restatement folds and both exact and semantic duplicates
+of live facts as corroborations. Duplicates keep the candidate's method.
+Only a new eligible sighting increments the counter, and precheck
+recomputes confidence from the trail. Redaction and undo use the same
+filter when adjusting counts. On existing rows, `observation_count` is
+historical and `mecha-graph recompute-confidence` does not backfill it.
 
 ## Retrieval — filter first, rank second
 

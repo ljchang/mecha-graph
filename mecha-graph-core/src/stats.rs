@@ -28,7 +28,7 @@ pub struct HealthStats {
     /// plausible ones the survey lists and `--apply` keeps are not counted:
     /// an alert its remedy cannot clear is a standing pile.
     pub unfit_parents: i64,
-    /// Facts asserted only by LLM extraction, never corroborated (§11.5).
+    /// Live LLM facts with at most one counted observation (§11.5).
     pub llm_only_facts: i64,
     /// Beliefs closed by world-change rather than error: valid time ended,
     /// system time never invalidated (the decay sweep). Rising fast means
@@ -168,7 +168,7 @@ pub fn health(conn: &Connection) -> Result<HealthStats> {
             |r| r.get(0),
         )?,
         llm_only_facts: scalar(
-            "SELECT COUNT(*) FROM fact_current WHERE extractor = 'llm' AND observation_count = 1",
+            "SELECT COUNT(*) FROM fact_current WHERE extractor = 'llm' AND observation_count <= 1",
         )?,
         fact_usage,
         shadow_live: shadow_live_served.0,
@@ -184,6 +184,27 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use crate::graph::{upsert_node, Node};
+
+    #[test]
+    fn llm_only_includes_zero_and_one_observation() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("person-a", "person", "Ada")).unwrap();
+        for (uid, extractor, count) in [
+            ("zero", "llm", 0),
+            ("one", "llm", 1),
+            ("two", "llm", 2),
+            ("other", "manual", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO fact (uid, subject_id, predicate, object_value, statement,
+                                   extractor, observation_count)
+                 VALUES (?1, 'person-a', 'uses', ?1, ?1, ?2, ?3)",
+                rusqlite::params![uid, extractor, count],
+            )
+            .unwrap();
+        }
+        assert_eq!(health(&conn).unwrap().llm_only_facts, 2);
+    }
 
     #[test]
     fn fact_usage_counts_serves_not_beliefs() {

@@ -35,14 +35,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer count as independent.
 - `mecha-graph evidence` shows how many live `works_at` facts have keys for
   a future check and how often email and URL domains agree by evidence tier.
-  This read-only section reports counts only.
-- `kg_upsert` marks a fact whose `source` names a structured importer
-  (`attendee`, `cv`, `manual`, `maildomain`) as an agent's (`agent:<name>`),
-  so a caller's label cannot stand in for a structured source.
+  It also counts how often live affiliations match the employer, point
+  only to other organisations or are absent. An address does not establish
+  employment. This read-only section reports counts only.
+- Migration 30 adds `fact_candidate.accepted_by_ladder`; the ladder marks
+  its acceptances and `mecha-graph evidence` labels them `precheck_auto`.
+- `kg_upsert` marks every fact proposal's `source` as an agent's
+  (`agent:<label>`) unless it already is one, so a caller's label can stand
+  in for neither a structured source nor an independent method.
 - `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
   over anything the caller sent. The evidence tiers give a stamped episode
   no credit as a sighting, whatever `source` the caller named. Episodes
   written before this change carry no stamp.
+
+### Changed
+
+- `kg_upsert` stages fact proposals at every confidence, including 0.9 and
+  above. The response contains the candidate id.
+- `precheck --auto-accept` now uses only the autonomy ladder. Vet verdicts
+  remain on file. A `supported` verdict cannot promote a candidate.
+  `evidence` still identifies both historical acceptance routes.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
@@ -70,6 +82,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Episodes stamped by `kg_upsert` and observations with an `agent:` or
+  `probe` prefix on the episode source or method supply neither support
+  nor a founding prior. This includes episodeless `agent:<name>` proposals.
+  The trail keeps their provenance. Redaction and undo use the same
+  support rule when adjusting counts.
+- Precheck now records exact and semantic duplicates of live facts in
+  the observation trail. As with restatement folds, it counts only new
+  eligible sightings and recomputes confidence. Existing counters are
+  historical and receive no backfill.
+- Health includes live LLM facts with zero or one observation in
+  `llm_only_facts`.
 - **The 08:00 precheck (`nightly-mecha.sh`) now sees last night's facts.**
   `nightly.sh` embeds before its own precheck, so everything that pass
   minted or accepted had no vector until the next night, and the morning

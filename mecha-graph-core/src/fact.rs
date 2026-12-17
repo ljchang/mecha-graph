@@ -228,42 +228,7 @@ fn assert_fact_polarity(
         } else {
             old_sens.as_str()
         };
-        // Every re-sighting is recorded; the corroboration COUNTER moves
-        // only for a new distinct episode from a non-agent source —
-        // probe/agent:* evidence must not inflate support (PLAN.md Wave 2:
-        // the evidence-rooted-support guard needs an honest count).
-        record_observation(
-            conn,
-            id,
-            episode_id,
-            "corroborated",
-            extractor,
-            Some(confidence),
-        )?;
-        let counts = match episode_id {
-            Some(eid) => {
-                // > 1: the row just inserted is this episode's first sighting.
-                let seen_before: bool = conn.query_row(
-                    "SELECT COUNT(*) > 1 FROM fact_observation
-                     WHERE fact_id = ?1 AND episode_id = ?2",
-                    params![id, eid],
-                    |r| r.get(0),
-                )?;
-                let agent_sourced: bool = conn
-                    .query_row(
-                        &format!(
-                            "SELECT {} FROM episode e WHERE id = ?1",
-                            crate::episode::own_source_sql()
-                        ),
-                        params![eid],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                !seen_before && !agent_sourced
-            }
-            None => true, // episodeless assertions (manual/user) always count
-        };
+        let counts = record_corroboration(conn, id, episode_id, extractor, Some(confidence))?;
         // Tier takes the MAX the way sensitivity does, in the opposite
         // direction of trust: a reviewed sighting (a deterministic
         // extractor, the owner's own assert, an earned auto-accept lane)
@@ -285,12 +250,13 @@ fn assert_fact_polarity(
         return Ok(uid);
     }
 
+    let counts = counts_as_new(conn, None, episode_id, extractor)?;
     let uid = new_uid();
     conn.execute(
         "INSERT INTO fact (uid, subject_id, predicate, object_id, object_value, statement,
                            episode_id, valid_from, confidence, extractor, sensitivity, polarity,
-                           tier)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                           tier, observation_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             uid,
             subject_id,
@@ -304,7 +270,8 @@ fn assert_fact_polarity(
             extractor,
             sensitivity,
             polarity,
-            tier
+            tier,
+            counts
         ],
     )?;
     let fact_id = conn.last_insert_rowid();
@@ -320,6 +287,74 @@ fn assert_fact_polarity(
     Ok(uid)
 }
 
+/// Deciding the counter at insert makes it agree with `recompute_confidence`:
+/// a fact founded by an agent's or an aggregate method (`linker:*`, `rule:*`)
+/// starts at zero observations, not one.
+/// Check before writing the trail. A derivation or verification on the same
+/// episode must not use up its first independent observation.
+fn counts_as_new(
+    conn: &Connection,
+    fact_id: Option<i64>,
+    episode_id: Option<i64>,
+    method: &str,
+) -> Result<bool> {
+    let Some(eid) = episode_id else {
+        // An episodeless assertion counts once unless the method is our own
+        // writing or an aggregate (a derivation is not a sighting), the same
+        // two tests `recompute_confidence` applies.
+        return Ok(!crate::episode::own_source(method) && !is_aggregate_method(method));
+    };
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM episode e WHERE e.id=?2 AND {sighting}
+             AND NOT EXISTS (SELECT 1 FROM fact_observation o
+                 WHERE o.fact_id=?1 AND o.episode_id=?2
+                   AND o.kind IN ('asserted','corroborated') AND {independent}))",
+            sighting = crate::trust::sighting_sql("?3"),
+            independent = crate::trust::sighting_method_sql("o.method"),
+        ),
+        params![fact_id, eid, method],
+        |r| r.get(0),
+    )?)
+}
+
+/// Record provenance even when the counter must stay put.
+pub(crate) fn record_corroboration(
+    conn: &Connection,
+    fact_id: i64,
+    episode_id: Option<i64>,
+    method: &str,
+    confidence: Option<f64>,
+) -> Result<bool> {
+    let counts = counts_as_new(conn, Some(fact_id), episode_id, method)?;
+    record_observation(
+        conn,
+        fact_id,
+        episode_id,
+        "corroborated",
+        method,
+        confidence,
+    )?;
+    Ok(counts)
+}
+
+/// Undo restores a counter only when an eligible row actually landed.
+pub(crate) fn has_corroboration(
+    conn: &Connection,
+    fact_id: i64,
+    episode_id: Option<i64>,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM fact_observation o JOIN episode e ON e.id=o.episode_id
+             WHERE o.fact_id=?1 AND o.episode_id=?2 AND o.kind='corroborated' AND {})",
+            crate::trust::sighting_sql("o.method"),
+        ),
+        params![fact_id, episode_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// One sighting of a fact — the how-known / how-verified trail (V010).
 #[derive(Debug, Serialize)]
 pub struct Observation {
@@ -328,7 +363,7 @@ pub struct Observation {
     pub kind: String,
     pub method: String,
     /// Declared confidence at this sighting (V011); the founding
-    /// 'asserted' value anchors the no-history prior.
+    /// 'asserted' value can anchor the prior when its provenance allows it.
     pub confidence: Option<f64>,
 }
 
@@ -802,13 +837,7 @@ pub fn is_aggregate_method(method: &str) -> bool {
             .any(|p| method.starts_with(p))
 }
 
-/// SQL fragment excluding aggregate-method rows from a support count.
-/// Kept as one string so every consumer of the trail shares the rule.
-fn not_aggregate(alias: &str) -> String {
-    not_aggregate_expr(&format!("{alias}.method"))
-}
-
-/// The same rule over any SQL expression that yields a method or an
+/// Exclude aggregate methods from support counts given a method or an
 /// extractor name (a fact's founding citation carries no observation row
 /// to alias).
 pub(crate) fn not_aggregate_expr(expr: &str) -> String {
@@ -896,27 +925,31 @@ pub fn attach_derivation(conn: &Connection, uid: &str, contributors: &[i64]) -> 
 /// Recompute a fact's confidence from its observation trail and store
 /// it. Called after every trail write; also the batch path for
 /// `mecha-graph recompute-confidence`.
-pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
-    // Aggregate-method rows are one derivation, not independent
-    // sightings — excluded from support so a derived class's confidence
-    // rests on its class-ledger prior instead of its input count.
-    let supports: i64 = conn.query_row(
+/// Independent support on a fact's trail: each eligible episode once, plus
+/// each eligible episodeless assertion. Aggregate-method rows are one
+/// derivation, not independent sightings, so a derived class's confidence
+/// rests on its class-ledger prior instead of its input count.
+pub(crate) fn support_count(conn: &Connection, fact_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
         &format!(
             "SELECT (SELECT COUNT(DISTINCT o.episode_id) FROM fact_observation o
                      JOIN episode e ON e.id = o.episode_id
                      WHERE o.fact_id = ?1 AND o.kind IN ('asserted','corroborated')
-                       AND NOT ({own})
-                       AND {agg})
+                       AND {sighting})
                   + (SELECT COUNT(*) FROM fact_observation o
                      WHERE o.fact_id = ?1 AND o.episode_id IS NULL
                        AND o.kind IN ('asserted','corroborated')
-                       AND {agg})",
-            own = crate::episode::own_source_sql(),
-            agg = not_aggregate("o")
+                       AND {independent})",
+            sighting = crate::trust::sighting_sql("o.method"),
+            independent = crate::trust::sighting_method_sql("o.method"),
         ),
         params![fact_id],
         |r| r.get(0),
-    )?;
+    )?)
+}
+
+pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
+    let supports = support_count(conn, fact_id)?;
     let disputes: i64 = conn.query_row(
         "SELECT COUNT(*) FROM fact_observation
          WHERE fact_id = ?1 AND kind IN ('disputed','corrected')",
@@ -941,12 +974,20 @@ pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
         match class_prior(conn, extractor.as_deref().unwrap_or("?"), &predicate)? {
             Some(prior) => prior,
             None => {
-                // Founding declared confidence, else uninformative.
+                // A derivation can declare a prior without adding a sighting.
+                // An agent's own number can do neither, even without an episode.
                 let c0: Option<f64> = conn
                     .query_row(
-                        "SELECT confidence FROM fact_observation
-                         WHERE fact_id = ?1 AND kind = 'asserted'
-                         ORDER BY id LIMIT 1",
+                        &format!(
+                            "SELECT o.confidence FROM fact_observation o
+                             LEFT JOIN episode e ON e.id=o.episode_id
+                             WHERE o.fact_id=?1 AND o.kind='asserted'
+                               AND {}
+                               AND (o.episode_id IS NULL OR ({}))
+                             ORDER BY o.id LIMIT 1",
+                            crate::episode::not_own_sql("o.method"),
+                            crate::episode::can_corroborate_sql()
+                        ),
                         params![fact_id],
                         |r| r.get(0),
                     )
@@ -1087,9 +1128,9 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
 /// the bottom.
 ///
 /// The narrower rule fixes all five at once and changes what none of them
-/// used to show. Ordering is why it matters: nothing writes `weight` and a
-/// fresh fact has `observation_count = 1`, so this collapses to newest-first
-/// and a bulk producer takes the whole window.
+/// used to show. Nothing writes `weight`, and fresh facts start with zero
+/// or one observation. Ties go newest-first, so a bulk producer can take
+/// the whole window.
 ///
 /// Asking a TASK for its own facts still returns its `about` — there the
 /// association is the subject of the question, not noise crowding it out.
@@ -1554,7 +1595,7 @@ pub fn alias_worthy(s: &str) -> bool {
 ///
 /// This is the way through the commonest accept failure — `cannot resolve
 /// subject 'X'` — without abandoning the review surface that surfaced it:
-/// the extractor wrote a name the graph almost knows ("John Kulvicki" for a
+/// the extractor wrote a name the graph almost knows ("Rowan Ellery" for a
 /// node named slightly otherwise), and the fix is a rebind plus an alias so
 /// the *next* candidate with that spelling resolves on its own.
 ///
@@ -3159,6 +3200,175 @@ mod tests {
         assert_eq!(f.observation_count, 2);
     }
 
+    fn stamped_episode(conn: &Connection) -> i64 {
+        conn.execute(
+            r#"INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash, meta)
+               VALUES ('door', 'calendar.event', 'one', 'fixture', '2026-01-01', 'hash',
+                       '{"via":"kg_upsert"}')"#,
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn own_methods_cannot_claim_an_imported_episode_or_an_owners_assertion() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash)
+             VALUES ('one', 'note', 'one', 'fixture', '2026-01-01', 'hash')",
+            [],
+        )
+        .unwrap();
+        let ep = conn.last_insert_rowid();
+        let claim = |object, episode, method| {
+            let uid = assert_fact(
+                &conn,
+                "nadia",
+                "uses",
+                None,
+                Some(object),
+                "Uses a tool.",
+                episode,
+                None,
+                0.9,
+                method,
+            )
+            .unwrap();
+            get_fact_by_uid(&conn, &uid).unwrap().unwrap()
+        };
+        for owner in ["manual", "user"] {
+            let f = claim(owner, None, owner);
+            assert_eq!(f.observation_count, 1);
+            assert!(f.confidence > 0.9);
+            let echo = claim(owner, None, "probe.web");
+            assert_eq!((echo.observation_count, echo.confidence), (1, f.confidence));
+        }
+        let f = claim("kiln", Some(ep), "Agent:fixture");
+        assert_eq!((f.observation_count, f.confidence), (0, 0.5));
+        assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 0);
+        let seen = claim("kiln", Some(ep), "llm");
+        assert_eq!(seen.observation_count, 1);
+        assert!(seen.confidence > f.confidence);
+        assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 1);
+    }
+
+    #[test]
+    fn an_episodeless_derivation_founds_at_zero() {
+        let conn = setup();
+        for (method, count) in [
+            ("npmi", 0),
+            ("rule:fixture", 0),
+            ("agent:fixture", 0),
+            ("manual", 1),
+        ] {
+            let uid = assert_fact(
+                &conn,
+                "nadia",
+                "uses",
+                None,
+                Some(method),
+                "Uses a thing.",
+                None,
+                None,
+                0.7,
+                method,
+            )
+            .unwrap();
+            let f = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+            assert_eq!(f.observation_count, count, "{method}");
+        }
+    }
+
+    #[test]
+    fn stamped_founder_has_provenance_but_no_support() {
+        let conn = setup();
+        let ep = stamped_episode(&conn);
+        let uid = assert_fact(
+            &conn,
+            "nadia",
+            "uses",
+            None,
+            Some("kiln"),
+            "Uses a kiln.",
+            Some(ep),
+            None,
+            0.99,
+            "llm",
+        )
+        .unwrap();
+        let f = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert_eq!(f.episode_id, Some(ep));
+        assert_eq!(
+            observations_for_fact(&conn, &uid).unwrap()[0].confidence,
+            Some(0.99)
+        );
+        assert_eq!(f.observation_count, 0);
+        assert_eq!(f.confidence, 0.5, "no independent prior or support");
+        assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 0);
+    }
+
+    #[test]
+    fn recompute_ignores_stamped_observations_already_on_file() {
+        let conn = setup();
+        let uid = assert_fact(
+            &conn,
+            "nadia",
+            "uses",
+            None,
+            Some("kiln"),
+            "Uses a kiln.",
+            None,
+            None,
+            0.7,
+            "llm",
+        )
+        .unwrap();
+        let f = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        let ep = stamped_episode(&conn);
+        record_observation(&conn, f.id, Some(ep), "corroborated", "llm", Some(1.0)).unwrap();
+        assert_eq!(recompute_confidence(&conn, f.id).unwrap(), f.confidence);
+    }
+
+    #[test]
+    fn a_derivation_does_not_use_up_an_episodes_first_real_sighting() {
+        let conn = setup();
+        conn.execute(
+            "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash)
+             VALUES ('one', 'note', 'one', 'fixture', '2026-01-01', 'hash')",
+            [],
+        )
+        .unwrap();
+        let ep = conn.last_insert_rowid();
+        let claim = |episode, method| {
+            let uid = assert_fact(
+                &conn,
+                "nadia",
+                "uses",
+                None,
+                Some("kiln"),
+                "Uses a kiln.",
+                episode,
+                None,
+                0.7,
+                method,
+            )
+            .unwrap();
+            get_fact_by_uid(&conn, &uid).unwrap().unwrap()
+        };
+        let before = claim(None, "manual");
+        let derived = claim(Some(ep), "rule:fixture");
+        assert_eq!(derived.observation_count, before.observation_count);
+        assert_eq!(derived.confidence, before.confidence);
+        let seen = claim(Some(ep), "llm");
+        assert_eq!(seen.observation_count, before.observation_count + 1);
+        assert!(seen.confidence > before.confidence);
+        assert_eq!(
+            claim(Some(ep), "llm").observation_count,
+            seen.observation_count
+        );
+    }
+
     #[test]
     fn test_observation_trail_and_distinct_episode_counting() {
         use crate::episode::{upsert_episode, Episode};
@@ -3233,8 +3443,14 @@ mod tests {
         assert_from(agent_ep, "llm");
         assert_eq!(count(&uid), 2, "agent evidence must not inflate support");
 
+        let before = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert_from(stamped_episode(&conn), "llm");
+        let after = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert_eq!(after.observation_count, before.observation_count);
+        assert_eq!(after.confidence, before.confidence);
+
         let obs = observations_for_fact(&conn, &uid).unwrap();
-        assert_eq!(obs.len(), 4, "every sighting is in the trail");
+        assert_eq!(obs.len(), 5, "every sighting is in the trail");
         assert!(obs[1..].iter().all(|o| o.kind == "corroborated"));
     }
 
@@ -3951,7 +4167,7 @@ mod tests {
     /// `bind` fixes the commonest accept failure and teaches the graph the
     /// spelling, so the failure does not recur.
     ///
-    /// The scenario is #4499 verbatim: an extractor writes "John Kulvicki",
+    /// The scenario: an extractor writes "Rowan Ellery",
     /// the graph holds a nearly-identical node, `accept` fails with `cannot
     /// resolve subject`, and before this the only way through was another
     /// program. After a bind: the candidate accepts, and a SECOND candidate
@@ -3960,22 +4176,22 @@ mod tests {
     #[test]
     fn bind_rebinds_the_subject_and_the_alias_prevents_the_recurrence() {
         let conn = setup();
-        // A middle initial is the real shape of #4499: "John Kulvicki" is
-        // not a substring of "John V. Kulvicki", so even the fuzzy LIKE
+        // A middle initial is the shape that matters: "Rowan Ellery" is
+        // not a substring of "Rowan V. Ellery", so even the fuzzy LIKE
         // tier cannot resolve it.
         crate::graph::upsert_node(
             &conn,
-            &crate::graph::Node::new("jk", "person", "John V. Kulvicki"),
+            &crate::graph::Node::new("re", "person", "Rowan V. Ellery"),
         )
         .unwrap();
         let stage = |stmt: &str| {
             propose_fact(
                 &conn,
                 &ProposedFact {
-                    subject: "John Kulvicki".into(),
+                    subject: "Rowan Ellery".into(),
                     predicate: "works_on".into(),
                     object: None,
-                    object_value: Some("chairing Philosophy".into()),
+                    object_value: Some("chairing Ceramics".into()),
                     statement: stmt.into(),
                     valid_from: None,
                     confidence: Some(0.9),
@@ -3987,7 +4203,7 @@ mod tests {
             )
             .unwrap()
         };
-        let cid = stage("John Kulvicki chairs the Philosophy department.");
+        let cid = stage("Rowan Ellery chairs the Ceramics department.");
         let err = accept_candidate(&conn, cid).unwrap_err();
         assert!(
             format!("{err}").contains("cannot resolve subject"),
@@ -3997,14 +4213,14 @@ mod tests {
         // Bound by explicit name — the CLI's `--to`. (Whether the top
         // *suggestion* would also have found it is `suggest_entities`'
         // business, tested where it lives.)
-        let (old, new) = bind_subject(&conn, cid, Some("John V. Kulvicki")).unwrap();
-        assert_eq!(old, "John Kulvicki");
-        assert_eq!(new, "John V. Kulvicki");
+        let (old, new) = bind_subject(&conn, cid, Some("Rowan V. Ellery")).unwrap();
+        assert_eq!(old, "Rowan Ellery");
+        assert_eq!(new, "Rowan V. Ellery");
         accept_candidate(&conn, cid).expect("bound subject accepts");
 
         // The alias outlives the bind: the same wrong spelling now resolves
         // without anyone binding anything.
-        let cid2 = stage("John Kulvicki also teaches aesthetics.");
+        let cid2 = stage("Rowan Ellery also teaches glazing.");
         accept_candidate(&conn, cid2).expect("the alias makes the next one resolve on its own");
     }
 
@@ -4049,6 +4265,6 @@ mod tests {
         assert!(!alias_worthy("they"));
         assert!(!alias_worthy("it"));
         assert!(!alias_worthy("the department"));
-        assert!(alias_worthy("John Kulvicki"));
+        assert!(alias_worthy("Rowan Ellery"));
     }
 }
