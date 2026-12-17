@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::{
     evidence::TierCounts,
     fact::{self, Fact},
-    trust::Tier,
+    trust::{Quotes, Tier},
 };
 use rusqlite::{params, Connection};
 
@@ -244,6 +244,11 @@ const CONFIRMED_WEIGHT: f64 = 1.0;
 const REPEATED_WEIGHT: f64 = 0.95;
 const UNVERIFIED_WEIGHT: f64 = 0.8;
 
+/// Keep enough relevance for a strong shadow match to make the pack and
+/// earn review through retrieval. At equal relevance and evidence tier,
+/// the discount keeps it behind an accepted fact.
+const SHADOW_WEIGHT: f64 = 0.8;
+
 #[derive(Debug, Clone)]
 pub struct FactHit {
     pub id: i64,
@@ -264,9 +269,6 @@ impl FactHit {
 }
 
 /// Discount relevance by evidence, never excluding an unverified claim.
-/// Cap each shadow at the lowest score of any accepted candidate with
-/// equal or stronger evidence. Accepted facts win ties. A multiplier
-/// alone cannot guarantee this when one fact matches both search arms.
 pub(crate) fn rank_facts(hits: &mut [FactHit]) {
     for h in hits.iter_mut() {
         h.score *= match h.fact.evidence.evidence_tier {
@@ -274,26 +276,16 @@ pub(crate) fn rank_facts(hits: &mut [FactHit]) {
             Tier::Repeated => REPEATED_WEIGHT,
             Tier::Unverified => UNVERIFIED_WEIGHT,
         };
+        if h.fact.is_shadow() {
+            h.score *= SHADOW_WEIGHT;
+        }
     }
     order_facts(hits);
 }
 
-/// Reapply after the router adds demand, without discounting twice.
+/// Sort again after the router adds demand, without discounting twice.
+/// Accepted facts win ties.
 pub(crate) fn order_facts(hits: &mut [FactHit]) {
-    let mut accepted = [f64::INFINITY; 3];
-    let level = |h: &FactHit| match h.fact.evidence.evidence_tier {
-        Tier::Confirmed => 2,
-        Tier::Repeated => 1,
-        Tier::Unverified => 0,
-    };
-    for h in hits.iter().filter(|h| !h.fact.is_shadow()) {
-        for cap in &mut accepted[..=level(h)] {
-            *cap = cap.min(h.score);
-        }
-    }
-    for h in hits.iter_mut().filter(|h| h.fact.is_shadow()) {
-        h.score = h.score.min(accepted[level(h)]);
-    }
     hits.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -325,6 +317,9 @@ fn fact_pool(
 ) -> Result<Vec<FactHit>> {
     let pool = k * 3;
     let bm25 = bm25_ranked(conn, "fts_fact", query, None, pool)?;
+    // The caller already probed availability. Probing again per arm
+    // doubled the wait when the server never came up. If it dies mid-run,
+    // propagate the embed_query error instead of dropping the vector arm.
     let vec = match crate::embed::for_stored_vectors(conn, embedder) {
         Some(e) => {
             let qvec = e.embed_query(query)?;
@@ -333,7 +328,11 @@ fn fact_pool(
         None => vec![],
     };
     let hits = rrf_fuse(&bm25, &vec, k * 2);
-    // The indexes include retractions. Keep live denials, just as before.
+    // fts_fact and vec_fact index every fact ever written. Always check
+    // liveness, even for private reads. On 2026-08-13, while retracting
+    // 536 phantom co-occurrence facts, we saw them resurface in search.
+    // Deliberately keep both polarities. A live denial is knowledge,
+    // and the pack's denial flag surfaces contested beliefs.
     let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
     let mut stmt = conn.prepare_cached(
         "SELECT * FROM fact WHERE id IN (SELECT value FROM json_each(?1))
@@ -349,7 +348,12 @@ fn fact_pool(
             },
         )?
         .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-    fact::attach_evidence(conn, facts.values_mut(), include_private);
+    let quotes = if include_private {
+        Quotes::IncludePrivate
+    } else {
+        Quotes::PublicAndPersonal
+    };
+    fact::attach_evidence(conn, facts.values_mut(), quotes);
     Ok(hits
         .into_iter()
         .filter_map(|h| facts.remove(&h.id).map(|f| FactHit::new(f, h.score, h.via)))
@@ -558,10 +562,10 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_fact_is_served_but_never_outranks_a_reviewed_one() {
+    fn a_close_keyword_match_prefers_the_reviewed_fact() {
         // Review-on-use: an unserved fact can never earn review, so shadow
         // facts must appear. The shadow fact is inserted first so it
-        // would win without the acceptance tie break.
+        // would win without the shadow discount.
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("ada", "person", "Ada")).unwrap();
         upsert_node(&conn, &Node::new("iris", "person", "Iris")).unwrap();
@@ -735,7 +739,7 @@ mod serving_tests {
         graph::{upsert_node, Node},
         router,
     };
-    use rusqlite::{params, Connection};
+    use rusqlite::Connection;
     use serde_json::{to_value, Value};
 
     fn fixture() -> Connection {
@@ -847,33 +851,110 @@ mod serving_tests {
     }
 
     #[test]
-    fn even_a_hot_shadow_cannot_pass_a_lower_scoring_peer() {
+    fn denial_keeps_its_tier_without_quoting_the_affirmation() {
         let conn = fixture();
-        let shadow = add(&conn, "glaze", None, "llm");
+        upsert_node(&conn, &Node::new("glaze", "topic", "Amber glaze")).unwrap();
         conn.execute(
-            "UPDATE fact SET tier='shadow',weight=2 WHERE uid=?1",
-            [&shadow],
+            "UPDATE episode SET body='Kilnfixture uses Amber glaze.' WHERE id=1",
+            [],
         )
         .unwrap();
-        conn.execute("INSERT INTO retrieval_touch (kind,ref_id,touches,first_at,last_at) VALUES ('fact',?1,100,datetime('now'),datetime('now'))",params![shadow]).unwrap();
-        for i in 0..18 {
+        let uid = fact::assert_negative_fact(
+            &conn,
+            "fixture",
+            "uses",
+            Some("glaze"),
+            None,
+            "Kilnfixture does not use Amber glaze.",
+            Some(1),
+            0.99,
+            "correction",
+        )
+        .unwrap();
+        let rows = pack(&conn);
+        assert_eq!(rows[0]["id"], uid);
+        assert_eq!(rows[0]["evidence_tier"], "unverified");
+        assert!(rows[0].get("quote").is_none());
+    }
+
+    fn add_shadow(conn: &Connection) -> String {
+        let shadow = add(conn, "glaze", None, "llm");
+        conn.execute("UPDATE fact SET tier='shadow' WHERE uid=?1", [&shadow])
+            .unwrap();
+        shadow
+    }
+
+    #[test]
+    fn accepted_wins_at_equal_relevance_and_evidence() {
+        let conn = fixture();
+        let shadow = add_shadow(&conn);
+        let accepted = add(&conn, "glaze samples", None, "llm");
+        let mut hits = super::fact_pool(&conn, None, "glaze", false, 2).unwrap();
+        for hit in &mut hits {
+            hit.score = 1.0;
+        }
+        super::rank_facts(&mut hits);
+        assert_eq!(hits[0].fact.uid, accepted);
+        assert_eq!(hits[1].fact.uid, shadow);
+        assert_eq!(hits[1].score, hits[0].score * 0.8);
+
+        // Even if final scores tie after demand, the accepted fact wins.
+        hits.reverse();
+        hits[0].score = hits[1].score;
+        super::order_facts(&mut hits);
+        assert_eq!(hits[0].fact.uid, accepted);
+    }
+
+    #[test]
+    fn strongly_relevant_shadow_makes_the_top_k_among_accepted_facts() {
+        let conn = fixture();
+        let shadow = add_shadow(&conn);
+        for i in 0..35 {
             add(&conn, &format!("glaze samples {i}"), None, "llm");
         }
+        // With just the keyword arm, 0.8 / (60 + 1) beats 1 / (60 + 20).
         let hits = super::hybrid_facts(&conn, None, "glaze", false, 20).unwrap();
-        assert_eq!(hits.len(), 19);
-        assert_eq!(
-            hits.last().unwrap().id,
-            fact::get_fact_by_uid(&conn, &shadow).unwrap().unwrap().id
-        );
+        assert_eq!(hits.len(), 20);
+        assert!(hits.iter().any(|h| h.fact.uid == shadow));
+    }
+
+    #[test]
+    fn router_discounts_a_shadow_once_and_records_its_use() {
+        let conn = fixture();
+        let shadow = add_shadow(&conn);
+        let result =
+            router::query(&conn, None, "glaze", 10, 4000, false, Some("kg_query")).unwrap();
+        assert_eq!(result.items[0].id, shadow);
+        let expected = 1.0 / (super::RRF_K + 1.0) * super::UNVERIFIED_WEIGHT * 0.8;
+        assert!((result.items[0].score - expected).abs() < 1e-12);
+        let touches: i64 = conn
+            .query_row(
+                "SELECT touches FROM retrieval_touch WHERE kind='fact' AND ref_id=?1",
+                [&shadow],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(touches, 1);
+    }
+
+    #[test]
+    fn node_reranking_measures_at_most_three_times_the_limit() {
+        let conn = fixture();
+        for i in 0..3 {
+            add(&conn, &format!("glaze samples {i}"), None, "llm");
+        }
+        let fourth = add(&conn, "glaze", None, "manual");
+        conn.execute("UPDATE fact SET weight=0.95 WHERE uid=?1", [&fourth])
+            .unwrap();
         assert_ne!(
             fact::facts_for_node(&conn, "fixture", 1).unwrap()[0].uid,
-            shadow
+            fourth
         );
-        let rows = pack(&conn);
-        assert!(rows.iter().all(|v| v["id"] != shadow));
-        conn.execute("UPDATE fact SET valid_to='2026-02-01' WHERE id>2", [])
-            .unwrap();
-        assert_eq!(pack(&conn)[1]["id"], shadow);
+        assert_eq!(
+            fact::facts_for_node(&conn, "fixture", 2).unwrap()[0].uid,
+            fourth
+        );
+        assert_eq!(fact::facts_for_node(&conn, "fixture", -1).unwrap().len(), 4);
     }
 
     #[test]
@@ -881,15 +962,40 @@ mod serving_tests {
         let conn = fixture();
         add(&conn, "glaze", Some(1), "llm");
         add(&conn, "clay", None, "manual");
-        for text in [
-            crate::gtd::generate_memory_md(&conn, 1000).unwrap(),
-            crate::summarize::summary_evidence(&conn, "fixture")
-                .unwrap()
-                .unwrap(),
-        ] {
-            assert!(text.contains("unverified") && text.contains("Clay test one"));
+        let boot = crate::gtd::generate_memory_md(&conn, 500).unwrap();
+        let summary = crate::summarize::summary_evidence(&conn, "fixture")
+            .unwrap()
+            .unwrap();
+        for text in [&boot, &summary] {
             assert!(text.find("confirmed").unwrap() < text.find("unverified").unwrap());
         }
+        assert!(!boot.contains("Clay test one"));
+        assert!(summary.contains("Clay test one"));
+    }
+
+    #[test]
+    fn boot_budget_keeps_twenty_facts_people_and_projects() {
+        let conn = fixture();
+        upsert_node(&conn, &Node::new("potter", "person", "Kit")).unwrap();
+        upsert_node(&conn, &Node::new("project", "project", "Kiln trials")).unwrap();
+        conn.execute(
+            "INSERT INTO person_interaction (node_id, interaction_count) VALUES ('potter', 7)",
+            [],
+        )
+        .unwrap();
+        let mut body = String::new();
+        for i in 0..25 {
+            let claim = format!("Glaze sample {i}");
+            body.push_str(&format!("{claim}. {}", "Padding. ".repeat(30)));
+            add(&conn, &claim, Some(1), "llm");
+        }
+        conn.execute("UPDATE episode SET body=?1 WHERE id=1", [&body])
+            .unwrap();
+        let boot = crate::gtd::generate_memory_md(&conn, 500).unwrap();
+        assert_eq!(boot.matches("[unverified]").count(), 20);
+        assert!(!boot.contains("Padding"));
+        assert!(boot.contains("Kit: 7 interactions"));
+        assert!(boot.contains("Kiln trials (last activity"));
     }
 
     #[test]
@@ -923,7 +1029,25 @@ mod serving_tests {
     fn uncomputable_support_leaves_the_hit_visible() {
         let conn = fixture();
         add(&conn, "glaze", None, "manual");
+        add(&conn, "glaze samples", None, "manual");
         conn.execute_batch("DROP TABLE fact_observation").unwrap();
-        assert_eq!(pack(&conn)[0]["evidence_tier"], "unverified");
+        for _ in 0..2 {
+            let rows = pack(&conn);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r["evidence_tier"] == "unverified"));
+        }
+    }
+
+    #[test]
+    fn unavailable_quotes_preserve_measured_tiers() {
+        let conn = fixture();
+        add(&conn, "glaze", Some(1), "llm");
+        add(&conn, "glaze", Some(2), "llm");
+        conn.execute_batch("DROP TABLE fact_candidate").unwrap();
+        for _ in 0..2 {
+            let rows = pack(&conn);
+            assert_eq!(rows[0]["evidence_tier"], "repeated");
+            assert!(rows[0].get("quote").is_none());
+        }
     }
 }

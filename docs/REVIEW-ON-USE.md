@@ -41,14 +41,20 @@ Extraction output lands as *shadow facts*: retrievable, but marked.
   as `shadow` (fail-closed: unreviewed).
 - Context packs may include shadow facts but must label provenance
   (`unreviewed` beside the existing extractor/confidence). Ranking
-  discounts by evidence. A shadow fact stays behind accepted facts
-  with the same or stronger evidence.
+  discounts by evidence and applies a further 0.8 multiplier to shadows.
 - Accepting a candidate today = minting a `reviewed` fact. The
   fact_candidate queue as a *human surface* disappears; precheck's
   machine tiers keep running against shadow facts at ingest (dedup,
   contradiction, ephemeral) since they cost no attention.
 
 ### 2. Demand-driven review triggers
+
+After fusion, a shadow's score is its relevance times its evidence-tier
+weight times `SHADOW_WEIGHT` (0.8). An accepted fact ranks higher at
+equal relevance and evidence tier. A stronger shadow match can still
+reach the pack, where `ledger::record` records the retrieval that
+triggers review. The router adds demand without applying the weights
+again. Accepted facts win ties.
 
 A shadow fact is surfaced for verdict only when:
 
@@ -113,7 +119,7 @@ already shipped in phase 1.
    the reviewer); a human reject still never demotes. Demotion is ONE
    rung per run (`ladder::utility_demotions`), never straight to staged.
 2. Shadow facts in context packs — **on by default, labeled**. After fusion,
-   `search::rank_facts` applies evidence weights and caps shadow scores.
+   `search::rank_facts` applies evidence weights and multiplies shadow scores by 0.8.
    The acceptance label rides
    `PackItem.tier`, the rendered `[fact · unreviewed]`, the context
    line's `[UNREVIEWED] ` prefix, and `kg_entity`'s `tier` field.

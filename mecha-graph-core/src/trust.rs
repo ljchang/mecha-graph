@@ -5,6 +5,7 @@ use chrono::{DateTime, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Once;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -298,6 +299,9 @@ impl Tier {
     }
 }
 
+/// Never quote a denial. A cited episode can affirm the very object
+/// that the correction rejects. The denial still gets its evidence tier.
+///
 /// Use a linked candidate's exact excerpt when available. Otherwise
 /// prefer the founding episode, then the earliest eligible citation.
 /// Check the episode's sensitivity directly even for a visible fact.
@@ -322,7 +326,7 @@ fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashM
           LEFT JOIN nodes obj ON obj.id=claim.object_id
           LEFT JOIN fact_candidate p ON p.fact_uid=f.uid AND p.episode_id=e.id
              AND p.status IN ('accepted','shadow') AND COALESCE(p.proposed_by,'candidate')=c.method
-          WHERE c.kind IN ('asserted','corroborated') AND ({})
+          WHERE claim.polarity='positive' AND c.kind IN ('asserted','corroborated') AND ({})
             AND (?2 OR e.sensitivity IN ('public','personal')) AND trim(e.body)<>''
         ), choices AS (
           SELECT id, ep, founding,
@@ -351,26 +355,46 @@ fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashM
     Ok(out)
 }
 
+/// Surfaces outside the quote budget request tiers only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quotes {
+    Omit,
+    PublicAndPersonal,
+    IncludePrivate,
+}
+
 /// Serving fails closed on missing evidence while the report propagates errors.
 pub(crate) fn evidence_for(
     conn: &Connection,
     ids: &[i64],
-    include_private: bool,
+    policy: Quotes,
 ) -> HashMap<i64, FactEvidence> {
     if ids.is_empty() {
         return HashMap::new();
     }
-    let measures = measure_facts(conn, Some(ids)).unwrap_or_default();
+    let measures = measure_facts(conn, Some(ids)).unwrap_or_else(|err| {
+        static WARN: Once = Once::new();
+        WARN.call_once(|| {
+            eprintln!("mecha-graph: measure_facts failed ({err}), treating facts as unverified")
+        });
+        HashMap::new()
+    });
     let needs_quote: Vec<_> = ids
         .iter()
         .copied()
         .filter(|id| {
-            measures
-                .get(id)
-                .is_none_or(|m| m.support.tier != Tier::Confirmed)
+            policy != Quotes::Omit
+                && measures
+                    .get(id)
+                    .is_none_or(|m| m.support.tier != Tier::Confirmed)
         })
         .collect();
-    let mut quotes = quotes(conn, &needs_quote, include_private).unwrap_or_default();
+    let mut quotes =
+        quotes(conn, &needs_quote, policy == Quotes::IncludePrivate).unwrap_or_else(|err| {
+            static WARN: Once = Once::new();
+            WARN.call_once(|| eprintln!("mecha-graph: quotes failed ({err}), omitting excerpts"));
+            HashMap::new()
+        });
     ids.iter()
         .map(|&id| {
             (
@@ -390,7 +414,7 @@ pub(crate) fn evidence_for(
 pub(crate) fn evidence_by_uid(
     conn: &Connection,
     uids: &[&str],
-    include_private: bool,
+    policy: Quotes,
 ) -> Result<HashMap<String, FactEvidence>> {
     if uids.is_empty() {
         return Ok(HashMap::new());
@@ -404,7 +428,7 @@ pub(crate) fn evidence_by_uid(
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .unzip();
-    let mut evidence = evidence_for(conn, &ids, include_private);
+    let mut evidence = evidence_for(conn, &ids, policy);
     Ok(keys
         .into_iter()
         .zip(ids)

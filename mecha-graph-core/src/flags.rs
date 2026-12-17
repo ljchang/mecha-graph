@@ -50,6 +50,7 @@ pub struct PackFlag {
     pub detail: String,
     /// The facts involved — served ones and their off-pack peers alike.
     pub fact_uids: Vec<String>,
+    /// One tier per uid. Flags are added after the pack's quote budget pass.
     pub fact_evidence: Vec<crate::trust::FactEvidence>,
 }
 
@@ -104,7 +105,8 @@ pub fn flag_pack(conn: &Connection, pack: &mut ContextPack, include_private: boo
         .iter()
         .flat_map(|f| f.fact_uids.iter().map(String::as_str))
         .collect();
-    let evidence = crate::trust::evidence_by_uid(conn, &uids, include_private).unwrap_or_default();
+    let evidence =
+        crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::Omit).unwrap_or_default();
     for flag in &mut flags {
         flag.fact_evidence = flag
             .fact_uids
@@ -338,9 +340,15 @@ mod tests {
     }
 
     #[test]
-    fn test_contradiction_flag_on_served_single_valued_fact() {
+    fn contradiction_flag_carries_tiers_without_quoting_either_fact() {
         let conn = open_memory().unwrap();
         nodes(&conn);
+        conn.execute_batch(
+            "INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash)
+             VALUES (1,'a','note','a','Ada works at X Corp','2026-01-01','a'),
+                    (2,'b','note','b','Ada works at Y Labs','2026-01-02','b');",
+        )
+        .unwrap();
         let uid = assert_fact(
             &conn,
             "person-a",
@@ -348,10 +356,10 @@ mod tests {
             Some("org-x"),
             None,
             "Ada works at X Corp",
-            None,
+            Some(1),
             None,
             0.9,
-            "test",
+            "llm",
         )
         .unwrap();
         assert_fact(
@@ -361,10 +369,10 @@ mod tests {
             Some("org-y"),
             None,
             "Ada works at Y Labs",
-            None,
+            Some(2),
             None,
             0.9,
-            "test",
+            "llm",
         )
         .unwrap();
 
@@ -375,6 +383,12 @@ mod tests {
         assert_eq!(pack.flags[0].fact_uids.len(), 2);
         assert!(pack.flags[0].detail.contains("X Corp"));
         assert!(pack.flags[0].detail.contains("Y Labs"));
+        let evidence = &pack.flags[0].fact_evidence;
+        assert_eq!(evidence.len(), 2);
+        for item in evidence {
+            assert_eq!(item.evidence_tier, crate::trust::Tier::Unverified);
+            assert!(item.quote.is_none());
+        }
     }
 
     #[test]

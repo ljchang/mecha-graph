@@ -384,7 +384,8 @@ fn list_tasks_filtered(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut evidence = crate::trust::evidence_for(conn, &links, false);
+    let mut evidence =
+        crate::trust::evidence_for(conn, &links, crate::trust::Quotes::PublicAndPersonal);
     let mut ordered = links
         .into_iter()
         .map(|id| evidence.remove(&id).unwrap_or_default());
@@ -2606,6 +2607,7 @@ pub fn weekly_review(conn: &Connection) -> Result<GtdReview> {
 /// Generate the boot-injection memory file (§8.3): ~20 facts / ~500 tokens,
 /// always in context. Top-salience current facts + most-interacted people.
 /// valid_from is always rendered — undated personal facts age badly.
+/// Omit excerpts to leave room for people and projects. Keep the tier label.
 pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String> {
     let mut out = String::from(
         "# Knowledge graph — boot context\n\
@@ -2614,7 +2616,7 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
     let mut spent = out.len() / 4;
 
     // Keep the salience formula and tie breakers. Apply the same evidence
-    // weights and shadow ceiling as search before taking the first 20.
+    // weights and shadow discount as search before taking the first 20.
     let mut stmt = conn.prepare(
         "SELECT *, weight * confidence * (1.0 + MIN(observation_count, 10) * 0.1) AS salience
          FROM fact_current
@@ -2630,7 +2632,11 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    crate::fact::attach_evidence(conn, facts.iter_mut().map(|h| &mut h.fact), false);
+    crate::fact::attach_evidence(
+        conn,
+        facts.iter_mut().map(|h| &mut h.fact),
+        crate::trust::Quotes::Omit,
+    );
     crate::search::rank_facts(&mut facts);
     if !facts.is_empty() {
         out.push_str("## Facts\n");
@@ -2641,7 +2647,11 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
                 .as_deref()
                 .map(|v| format!("as of {}: ", &v[..10.min(v.len())]))
                 .unwrap_or_default();
-            let line = format!("- {date}{} {}\n", f.statement, f.evidence.label());
+            let line = format!(
+                "- {date}{} [{}]\n",
+                f.statement,
+                f.evidence.evidence_tier.label()
+            );
             let t = line.len() / 4;
             if spent + t > max_tokens {
                 break;

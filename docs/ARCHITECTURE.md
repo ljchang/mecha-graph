@@ -359,13 +359,18 @@ trusting the index to forget them.
 Search, entity facts and boot memory multiply relevance by 1.0 for
 confirmed facts, 0.95 for repeated facts and 0.8 for unverified facts.
 These weights are provisional. Missing support counts as unverified.
-Within the candidates being ranked, a shadow score can reach at most
-the lowest accepted score at its evidence tier or above. Accepted facts
-win ties. This also holds after the router adds its demand adjustment.
-Neither a single sighting nor a missing review excludes a fact.
+Shadow facts get one additional multiplier of 0.8 (`SHADOW_WEIGHT`).
+At equal relevance and evidence tier the accepted fact ranks higher.
+A stronger shadow match can still reach the pack and earn review through
+retrieval. The router adds demand and sorts again without reapplying
+either weight. Accepted facts win ties in both sorts. Entity reads
+measure up to three times the requested limit, selected by weight,
+observation count and recency before reranking.
 
-Served facts carry `evidence_tier` and, below confirmed, a `quote` when
-available. Prefer a linked candidate's excerpt if it occurs verbatim
+Served facts carry `evidence_tier`. A denial never carries a `quote`
+because its citation may affirm the claim it rejects. Positive facts
+below confirmed can carry a quote when available.
+Prefer a linked candidate's excerpt if it occurs verbatim
 in an eligible cited episode. Otherwise show up to 240 characters from
 the citation, near the statement or object if found. The excerpt shows
 what was cited. It does not establish that the statement is true.
@@ -373,8 +378,11 @@ Search requires an explicit opt-in for private excerpts. Historical
 reads show support on file today.
 
 Node context keeps its `facts` strings and pairs them in order with
-`fact_evidence`. Quotes count toward the context budget. Pack flags
-use the same convention for `fact_uids`. Probe targets pair their
+`fact_evidence`. Node context and router packs charge fact quotes to
+their token budgets. The 500-token boot digest shows only the tier
+alongside each fact to leave room for people and projects. The router
+adds flags after budgeting, so each flag pairs its `fact_uids` with
+tier-only `fact_evidence` in the same order. Probe targets pair their
 existing tuples with `stale_evidence` and `verify_evidence`. Tasks
 expose evidence on each `about` link and next to the current and past
 `waiting_on` names.

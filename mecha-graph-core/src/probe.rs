@@ -257,7 +257,8 @@ pub fn probe_targets_opts(
         };
 
         let ids: Vec<_> = stale_ids.iter().chain(&verify_ids).copied().collect();
-        let evidence = crate::trust::evidence_for(conn, &ids, false);
+        let evidence =
+            crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
         let project = |id| evidence.get(id).cloned().unwrap_or_default();
         out.push(ProbeTarget {
             stale_evidence: stale_ids.iter().map(project).collect(),

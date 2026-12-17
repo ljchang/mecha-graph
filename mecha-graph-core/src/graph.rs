@@ -1476,7 +1476,8 @@ fn attach_edge_evidence<'a>(
 ) -> Result<()> {
     let edges: Vec<_> = edges.into_iter().collect();
     let uids: Vec<_> = edges.iter().map(|e| e.id.as_str()).collect();
-    let mut evidence = crate::trust::evidence_by_uid(conn, &uids, false)?;
+    let mut evidence =
+        crate::trust::evidence_by_uid(conn, &uids, crate::trust::Quotes::PublicAndPersonal)?;
     for edge in edges {
         edge.evidence = evidence.remove(&edge.id).unwrap_or_default();
     }

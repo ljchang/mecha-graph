@@ -105,7 +105,7 @@ pub fn verify_node(conn: &Connection, node_id: &str, limit: usize) -> Result<Vec
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
-    fact::attach_evidence(conn, &mut facts, false);
+    fact::attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     let mut out: Vec<ClaimCheck> = facts
         .iter()
         .map(|f| check(conn, f))

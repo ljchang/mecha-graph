@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Fact search, entity lists and boot memory now rank by evidence. Served
-  facts carry `evidence_tier` and an available quote below confirmed.
-  Acceptance history stays intact.
+- Fact search, entity lists and boot memory now rank by evidence.
+  Shadow facts get an additional 0.8 multiplier so strong matches can
+  still earn review. Accepted facts rank higher at equal relevance and
+  evidence tier and win score ties.
+- Served facts carry `evidence_tier`. Positive facts below confirmed
+  can also carry a quote. Denials, boot memory and pack flags show
+  the tier alone. Acceptance history stays intact.
 - `evidence` counts evidence tiers by acceptance route.
   `evidence-compare --queries <PATH> [--k 10]` compares keyword rankings
   on a read-only graph and prints counts only.

@@ -1093,11 +1093,11 @@ pub fn supersede_fact(conn: &Connection, uid: &str, valid_to: Option<&str>) -> R
 pub(crate) fn attach_evidence<'a>(
     conn: &Connection,
     facts: impl IntoIterator<Item = &'a mut Fact>,
-    include_private: bool,
+    policy: crate::trust::Quotes,
 ) {
     let facts: Vec<_> = facts.into_iter().collect();
     let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
-    let mut evidence = crate::trust::evidence_for(conn, &ids, include_private);
+    let mut evidence = crate::trust::evidence_for(conn, &ids, policy);
     for f in facts {
         f.evidence = evidence.remove(&f.id).unwrap_or_default();
     }
@@ -1111,7 +1111,7 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
             row_to_fact,
         )
         .optional()?;
-    attach_evidence(conn, &mut fact, false);
+    attach_evidence(conn, &mut fact, crate::trust::Quotes::PublicAndPersonal);
     Ok(fact)
 }
 
@@ -1153,6 +1153,9 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
 ///
 /// Asking a TASK for its own facts still returns its `about` — there the
 /// association is the subject of the question, not noise crowding it out.
+///
+/// Measure and rerank up to three times the requested limit in the
+/// original SQL order. A negative limit keeps SQLite's unlimited read.
 pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT f.* FROM fact f
@@ -1166,12 +1169,12 @@ pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Ve
                     AND f.object_id IS ?1
                     AND EXISTS (SELECT 1 FROM task_detail td
                                 WHERE td.node_id = f.subject_id))
-         ORDER BY f.weight DESC, f.observation_count DESC, f.ingested_at DESC",
+         ORDER BY f.weight DESC, f.observation_count DESC, f.ingested_at DESC LIMIT ?2",
     )?;
     let mut facts = stmt
-        .query_map([node_id], row_to_fact)?
+        .query_map(params![node_id, limit.saturating_mul(3)], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, false);
+    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     let mut hits: Vec<_> = facts
         .into_iter()
         .map(|f| {
@@ -1201,7 +1204,7 @@ pub fn facts_as_of(conn: &Connection, node_id: &str, as_of: &str, limit: i64) ->
     let mut facts = stmt
         .query_map(params![node_id, as_of, limit], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, false);
+    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     Ok(facts)
 }
 
@@ -1222,7 +1225,7 @@ pub fn timeline(
     let mut facts = stmt
         .query_map(params![node_id, from, to], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, false);
+    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     Ok(facts)
 }
 
@@ -2119,7 +2122,7 @@ pub fn facts_by_tag(conn: &Connection, tag: &str, limit: i64) -> Result<Vec<Fact
     let mut facts = stmt
         .query_map(params![pattern, limit], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, false);
+    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
     Ok(facts)
 }
 
