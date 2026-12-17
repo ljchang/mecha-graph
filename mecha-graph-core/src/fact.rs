@@ -188,6 +188,30 @@ pub fn assert_negative_fact(
     )
 }
 
+/// Claim identity for corroboration and expiry undo, including the
+/// historical wildcard semantics for a missing literal.
+pub(crate) fn live_claim(
+    conn: &Connection,
+    subject_id: &str,
+    predicate: &str,
+    object_id: Option<&str>,
+    object_value: Option<&str>,
+    polarity: &str,
+) -> Result<Option<(i64, String, String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, uid, sensitivity, tier FROM fact
+             WHERE subject_id = ?1 AND predicate = ?2
+               AND ((object_id IS NULL AND ?3 IS NULL) OR object_id = ?3)
+               AND ((?4 IS NULL) OR object_value IS NULL OR object_value = ?4)
+               AND polarity = ?5
+               AND valid_to IS NULL AND invalidated_at IS NULL",
+            params![subject_id, predicate, object_id, object_value, polarity],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assert_fact_polarity(
     conn: &Connection,
@@ -220,19 +244,14 @@ fn assert_fact_polarity(
 
     // Corroboration path: same live (subject, predicate, object) AND
     // polarity — a positive sighting must never corroborate a negation.
-    let existing: Option<(i64, String, String, String)> = conn
-        .query_row(
-            "SELECT id, uid, sensitivity, tier FROM fact
-             WHERE subject_id = ?1 AND predicate = ?2
-               AND ((object_id IS NULL AND ?3 IS NULL) OR object_id = ?3)
-               AND ((?4 IS NULL) OR object_value IS NULL OR object_value = ?4)
-               AND polarity = ?5
-               AND valid_to IS NULL AND invalidated_at IS NULL",
-            params![subject_id, predicate, object_id, object_value, polarity],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-
+    let existing = live_claim(
+        conn,
+        subject_id,
+        &predicate,
+        object_id,
+        object_value,
+        polarity,
+    )?;
     if let Some((id, uid, old_sens, old_tier)) = existing {
         // Sensitivity is MAX over all contributing evidence: a personal fact
         // re-observed in a private transcript becomes private, never the

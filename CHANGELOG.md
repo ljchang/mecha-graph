@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mecha-graph expire` previews unsupported facts after 90 days for
+  Unverified or 365 days for Repeated. New support or retrieval restarts
+  the clock. Confirmed facts never expire by time. The nightly job logs
+  the preview after decay. `--apply` closes up to 500 facts by default
+  and preserves their history. `--undo <run-id>` reopens them unless
+  the claim has a live replacement or the closure has changed.
+- `evidence` counts expired facts by tier at closure. `verify --fact`
+  identifies an expired fact and `stats` keeps expiry out of decay counts.
+
 - Fact search, entity lists and boot memory now rank by evidence.
   Shadow facts get an additional 0.8 multiplier so strong matches can
   still earn review. Accepted facts rank higher at equal relevance and

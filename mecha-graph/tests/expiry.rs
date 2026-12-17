@@ -1,0 +1,448 @@
+use mecha_graph_core::{db, fact, graph, gtd, rusqlite::Connection, search, trust};
+use serde_json::{json, Value};
+use std::process::{Command, Output};
+
+struct Fixture {
+    conn: Connection,
+    dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&dir.path().join("fixture.db")).unwrap();
+        for id in ["kilnfixture", "clayfixture", "glazefixture"] {
+            graph::upsert_node(&conn, &graph::Node::new(id, "topic", id)).unwrap();
+        }
+        conn.execute_batch(
+            r#"INSERT INTO episode(uid,source,source_id,body,occurred_at,content_hash,meta) VALUES
+            ('a','mail.thread','1','hidden','2001-01-01','a',NULL),
+            ('b','mail.thread','2','hidden','2001-01-02','b',NULL),
+            ('c','note','3','hidden','2001-01-03','c',NULL),
+            ('d','agent:test','4','hidden','2001-01-04','d',NULL),
+            ('e','note','5','hidden','2001-01-05','e','{"via":"kg_upsert"}') "#,
+        )
+        .unwrap();
+        Self { conn, dir }
+    }
+
+    fn claim(&self, value: &str, method: &str, episode: i64) -> String {
+        fact::assert_fact(
+            &self.conn,
+            "kilnfixture",
+            "uses",
+            None,
+            Some(value),
+            &format!("hiddenstatement {value}"),
+            Some(episode),
+            None,
+            0.8,
+            method,
+        )
+        .unwrap()
+    }
+
+    fn age(&self, days: i64) {
+        self.conn
+            .execute_batch(&format!(
+                "UPDATE fact SET ingested_at=datetime('now','-{days} days');
+            UPDATE fact_observation SET observed_at=datetime('now','-{days} days');"
+            ))
+            .unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
+            .arg("--db")
+            .arg(self.dir.path().join("fixture.db"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn live(&self, uid: &str) -> bool {
+        let f = fact::get_fact_by_uid(&self.conn, uid).unwrap().unwrap();
+        f.valid_to.is_none() && f.invalidated_at.is_none()
+    }
+
+    fn apply(&self) -> Value {
+        self.json(&["expire", "--apply", "--json"])
+    }
+}
+
+#[test]
+fn preview_is_byte_identical_and_counts_only_in_both_formats() {
+    let f = Fixture::new();
+    let uid = f.claim("glaze", "llm", 1);
+    f.age(100);
+    let path = f.dir.path().join("fixture.db");
+    f.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop(f.conn);
+    let before = std::fs::read(&path).unwrap();
+    for format in ["--json", "--text"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
+            .arg("--db")
+            .arg(&path)
+            .args(["expire", format])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s = String::from_utf8(out.stdout).unwrap();
+        for private in ["hiddenstatement", "kilnfixture", "glaze", &uid] {
+            assert!(!s.contains(private));
+        }
+        assert!(out.stderr.is_empty());
+        if format == "--json" {
+            let r: Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(r["eligible"], 1);
+            assert_eq!(r["closed"], 0);
+            assert_eq!(r["remaining"], 1);
+            assert_eq!(r["limit"], 500);
+            assert!(r.get("run_id").is_none());
+        } else {
+            assert!(s.contains("dry run") && s.contains("unverified") && s.contains("uses"));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let conn = db::open_read_only(&path).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM event_log", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn only_eligible_recorded_sightings_and_fact_retrieval_reset_the_clock() {
+    let f = Fixture::new();
+    let old = f.claim("old", "llm", 1);
+    let kept = f.claim("kept", "llm", 1);
+    let used = f.claim("used", "llm", 1);
+    let repeated = f.claim("repeated", "llm", 1);
+    f.claim("repeated", "llm", 2);
+    f.age(180);
+    let new = f.claim("new", "llm", 1);
+    f.claim("kept", "llm", 1);
+    for (method, ep) in [
+        ("agent:test", 2),
+        ("probe", 2),
+        ("npmi", 2),
+        ("rule:test", 2),
+        ("llm", 4),
+        ("llm", 5),
+    ] {
+        f.claim("old", method, ep);
+    }
+    for (kind, uid, age) in [
+        ("node", &old, 1),
+        ("fact", &old, 92),
+        ("fact", &used, 1),
+        ("fact", &new, 1),
+    ] {
+        f.conn
+            .execute(
+                "INSERT INTO retrieval_touch(kind,ref_id,touches,first_at,last_at)
+            VALUES (?1,?2,1,datetime('now','-200 days'),datetime('now',?3))",
+                (kind, uid, format!("-{age} days")),
+            )
+            .unwrap();
+    }
+    let r = f.apply();
+    assert_eq!(r["kept_by_retrieval"], 1);
+    assert_eq!(r["closed"], 1);
+    assert!(!f.live(&old));
+    for uid in [new, kept, used, repeated] {
+        assert!(f.live(&uid));
+    }
+}
+
+#[test]
+fn windows_bands_acceptance_and_oldest_first_cap_use_the_latest_clock() {
+    let f = Fixture::new();
+    let shadow = f.claim("shadow", "llm", 1);
+    let repeated = f.claim("repeated", "llm", 1);
+    f.claim("repeated", "llm", 2);
+    f.claim("boundary", "llm", 1);
+    f.claim("young", "llm", 1);
+    f.age(365);
+    f.conn.execute_batch("UPDATE fact SET tier='shadow' WHERE object_value='shadow';
+        UPDATE fact_observation SET observed_at=datetime('now','-180 days') WHERE fact_id=(SELECT id FROM fact WHERE object_value='shadow');
+        UPDATE fact SET ingested_at=datetime('now','-90 days') WHERE object_value='boundary';
+        UPDATE fact SET ingested_at=datetime('now','-89 days') WHERE object_value='young';").unwrap();
+    let r = f.json(&["expire", "--limit", "1", "--apply", "--json"]);
+    assert_eq!(r["eligible"], 3);
+    assert_eq!(r["closed"], 1);
+    assert_eq!(r["remaining"], 2);
+    assert_eq!(r["by_tier"]["unverified"], 2);
+    assert_eq!(r["by_tier"]["repeated"], 1);
+    assert_eq!(r["by_acceptance"]["shadow"], 1);
+    assert_eq!(r["by_acceptance"]["reviewed"], 2);
+    assert_eq!(r["by_route"], json!({"shadow_minted":1,"undetermined":2}));
+    assert_eq!(r["by_predicate"], json!({"uses":3}));
+    assert_eq!(r["by_age_days"], json!({"90-180":1,"180-365":1,"365+":1}));
+    assert!(!f.live(&repeated) && f.live(&shadow));
+    assert_eq!(f.json(&["evidence", "--json"])["expired"]["repeated"], 1);
+    assert_eq!(f.apply()["closed"], 2);
+    assert_eq!(f.apply()["closed"], 0);
+}
+
+#[test]
+fn protected_facts_keep_every_extractor_and_both_sides_of_open_conflicts() {
+    let f = Fixture::new();
+    f.claim("verified", "manual", 1);
+    f.claim("two kinds", "llm", 1);
+    f.claim("two kinds", "llm", 3);
+    f.claim("fixed", "correction", 1);
+    for method in ["npmi", "temporal_join", "linker:test", "rule:test", "knn"] {
+        f.claim(method, method, 1);
+    }
+    for predicate in gtd::TASK_ENTITY_PREDICATES {
+        fact::assert_fact(
+            &f.conn,
+            "kilnfixture",
+            predicate,
+            Some("clayfixture"),
+            None,
+            "hidden",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
+    }
+    fact::assert_negative_fact(
+        &f.conn,
+        "kilnfixture",
+        "knows_of",
+        Some("clayfixture"),
+        None,
+        "hidden",
+        None,
+        0.8,
+        "llm",
+    )
+    .unwrap();
+    for (pred, obj) in [
+        ("knows_of", "clayfixture"),
+        ("works_at", "glazefixture"),
+        ("works_at", "clayfixture"),
+    ] {
+        fact::assert_fact(
+            &f.conn,
+            "kilnfixture",
+            pred,
+            Some(obj),
+            None,
+            "hidden",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
+    }
+    let disputed = f.claim("disputed", "llm", 1);
+    let id = fact::get_fact_by_uid(&f.conn, &disputed)
+        .unwrap()
+        .unwrap()
+        .id;
+    fact::record_observation(&f.conn, id, None, "disputed", "gossip:tier1", None).unwrap();
+    let pending = f.claim("pending", "llm", 1);
+    f.conn
+        .execute(
+            "INSERT INTO fact_candidate(payload) VALUES (?1)",
+            [json!({"precheck_contradicts":"hiddenstatement pending"}).to_string()],
+        )
+        .unwrap();
+    f.age(500);
+    let r = f.apply();
+    assert_eq!(r["closed"], 0);
+    assert_eq!(
+        r["protected"],
+        json!({"confirmed":2,"aggregate":5,"denial":1,"correction":1,
+        "task_association":gtd::TASK_ENTITY_PREDICATES.len(),"dispute":5})
+    );
+    f.conn
+        .execute_batch("UPDATE fact_candidate SET status='rejected'")
+        .unwrap();
+    assert_eq!(f.apply()["closed"], 1);
+    assert!(!f.live(&pending));
+}
+
+#[test]
+fn valid_time_close_keeps_history_and_reassertion_gets_a_clean_trail() {
+    let f = Fixture::new();
+    let old = f.claim("glaze", "llm", 1);
+    f.claim("glaze", "llm", 2);
+    f.age(500);
+    assert_eq!(f.apply()["closed"], 1);
+    let c = &f.conn;
+    let row = fact::get_fact_by_uid(c, &old).unwrap().unwrap();
+    assert!(row.invalidated_at.is_none());
+    assert_eq!(
+        fact::facts_as_of(c, "kilnfixture", &row.ingested_at, 10, false).unwrap()[0].uid,
+        old
+    );
+    assert!(
+        fact::facts_as_of(c, "kilnfixture", row.valid_to.as_ref().unwrap(), 10, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fact::facts_for_node(c, "kilnfixture", 10, trust::Quotes::Omit)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(search::hybrid_facts(c, None, "hiddenstatement", false, 10)
+        .unwrap()
+        .is_empty());
+    let new = f.claim("glaze", "llm", 3);
+    assert_ne!(new, old);
+    assert_eq!(fact::observations_for_fact(c, &old).unwrap().len(), 2);
+    assert_eq!(fact::observations_for_fact(c, &new).unwrap().len(), 1);
+    let fresh = fact::get_fact_by_uid(c, &new).unwrap().unwrap();
+    assert_eq!(
+        trust::support_for(c, fresh.id).unwrap().tier,
+        trust::Tier::Unverified
+    );
+}
+
+#[test]
+fn undo_is_run_scoped_refuses_replacements_and_cannot_reverse_a_later_close() {
+    let f = Fixture::new();
+    let a = f.claim("a", "llm", 1);
+    let b = f.claim("b", "llm", 1);
+    let c = f.claim("c", "llm", 1);
+    f.age(500);
+    let out = f.run(&["expire", "--apply", "--json"]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let run = stderr.trim().split_once("--undo ").unwrap().1;
+    assert!(!String::from_utf8(out.stdout).unwrap().contains(run));
+    let replacement = f.claim("a", "llm", 2);
+    fact::invalidate_never_true(&f.conn, &c).unwrap();
+    let undo = || f.json(&["expire", "--undo", run, "--json"]);
+    let r = undo();
+    assert_eq!(r["reopened"], 1);
+    assert_eq!(r["conflicts"], 1);
+    assert!(!f.live(&a) && f.live(&replacement) && f.live(&b) && !f.live(&c));
+    let expired = &f.json(&["evidence", "--json"])["expired"];
+    assert_eq!(expired["total"], 1);
+    assert_eq!(expired["unverified"], 1);
+    assert_eq!(f.apply()["closed"], 1);
+    assert_eq!(undo()["reopened"], 0);
+    assert!(!f.live(&b));
+    assert!(!f.run(&["expire", "--undo", "missing"]).status.success());
+}
+
+#[test]
+fn unavailable_measurement_and_ledger_failure_leave_every_fact_live() {
+    let f = Fixture::new();
+    let a = f.claim("a", "llm", 1);
+    f.age(500);
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_record BEFORE INSERT ON event_log
+        BEGIN SELECT RAISE(ABORT, 'ledger failure'); END;",
+        )
+        .unwrap();
+    let out = f.run(&["expire", "--apply"]);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ledger failure")
+    );
+    assert!(f.live(&a));
+    f.conn
+        .execute_batch("DROP TRIGGER fail_record; DROP TABLE fact_observation;")
+        .unwrap();
+    for args in [vec!["expire"], vec!["expire", "--apply"]] {
+        let out = f.run(&args);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("evidence_off")
+        );
+        assert!(f.live(&a));
+    }
+}
+
+#[test]
+fn default_cap_and_top_fifteen_predicates_do_not_truncate_totals() {
+    let f = Fixture::new();
+    let tx = f.conn.unchecked_transaction().unwrap();
+    for i in 0..501 {
+        let predicate = format!("fixture_{:02}", i % 16);
+        fact::assert_fact(
+            &tx,
+            "kilnfixture",
+            &predicate,
+            None,
+            Some(&i.to_string()),
+            "hidden",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    f.age(400);
+    let r = f.apply();
+    assert_eq!(r["closed"], 500);
+    assert_eq!(r["remaining"], 1);
+    assert_eq!(r["eligible"], 501);
+    let counts = r["by_predicate"].as_object().unwrap();
+    assert_eq!(counts.len(), 15);
+    assert_eq!(counts["fixture_00"], 32);
+    assert!(!counts.contains_key("fixture_15"));
+}
+
+#[test]
+fn readers_distinguish_expiry_from_other_valid_time_closes() {
+    let f = Fixture::new();
+    let expired = f.claim("expired", "llm", 1);
+    let decayed = f.claim("decayed", "npmi", 1);
+    f.age(500);
+    fact::close_valid_time(&f.conn, &decayed, None).unwrap();
+    assert_eq!(f.apply()["closed"], 1);
+    assert_eq!(f.json(&["stats", "--json"])["decayed_beliefs"], 1);
+    let check = f.json(&["verify", "--fact", &expired, "--json"]);
+    assert!(check[0]["detail"].as_str().unwrap().contains("expired"));
+    let out = f.run(&["evidence", "--text"]);
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("Expired facts"));
+}
+
+#[test]
+fn unreadable_sighting_time_cannot_be_mistaken_for_no_recent_support() {
+    let f = Fixture::new();
+    let old = f.claim("old", "llm", 1);
+    let unknown = f.claim("unknown", "llm", 1);
+    f.age(500);
+    f.claim("unknown", "llm", 2);
+    f.conn
+        .execute(
+            "UPDATE fact_observation SET observed_at='unknown' WHERE kind='corroborated'",
+            [],
+        )
+        .unwrap();
+    let out = f.run(&["expire", "--apply"]);
+    assert!(!out.status.success());
+    assert!(f.live(&old) && f.live(&unknown));
+}

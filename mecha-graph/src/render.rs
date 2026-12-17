@@ -358,6 +358,46 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
     out
 }
 
+pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if !apply {
+        out.push_str("Expiry dry run (nothing changed)\n");
+    }
+    writeln!(
+        out,
+        "scanned {} · eligible {} · closed {} · limit {} · remaining {}",
+        r.scanned, r.eligible, r.closed, r.limit, r.remaining
+    )
+    .unwrap();
+    writeln!(
+        out, "Eligible by evidence and acceptance\nunverified {} · repeated {} · reviewed {} · shadow {}",
+        r.by_tier.unverified, r.by_tier.repeated, r.by_acceptance.reviewed, r.by_acceptance.shadow
+    ).unwrap();
+    writeln!(out, "Eligible by age in days").unwrap();
+    for label in mecha_graph_core::expiry::AGE_BANDS {
+        writeln!(
+            out,
+            "  {label:<24} {}",
+            r.by_age_days.get(label).copied().unwrap_or_default()
+        )
+        .unwrap();
+    }
+    writeln!(out, "Eligible by route").unwrap();
+    for (label, count) in &r.by_route {
+        writeln!(out, "  {label:<24} {count}").unwrap();
+    }
+    writeln!(out, "Eligible by predicate (top 15)").unwrap();
+    for (label, count) in &r.by_predicate {
+        writeln!(out, "  {label:<24} {count}").unwrap();
+    }
+    let p = &r.protected;
+    writeln!(out, "Protected\nconfirmed {} · denials {} · aggregates {} · corrections {} · task associations {} · disputes {}",
+        p.confirmed, p.denial, p.aggregate, p.correction, p.task_association, p.dispute).unwrap();
+    writeln!(out, "Kept only by retrieval {}", r.kept_by_retrieval).unwrap();
+    out
+}
+
 pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &Style) -> String {
     use std::fmt::Write;
 
@@ -385,6 +425,17 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
         )
         .unwrap();
     }
+
+    let expired = &report.expired;
+    writeln!(
+        out,
+        "\n{} {} · unverified {} · repeated {}",
+        style.bold("Expired facts"),
+        expired.total,
+        expired.unverified,
+        expired.repeated
+    )
+    .unwrap();
 
     for (name, c) in [("LLM", &report.llm), ("All", &report.all)] {
         writeln!(

@@ -37,7 +37,7 @@ JSON, no flag needed.
 | `episodes` | Browse episodes. |
 | `raw <uid>` | The archived raw content behind an episode, from inside the encrypted store. |
 | `stats` | Health stats: episodes by source, nodes by type, live facts, enrichment/embedding coverage. |
-| `evidence [--json]` | Read-only report on fact origins, evidence tiers by acceptance route (`tiers.by_route`), corroboration, employment coverage, review queues and human verdicts. For live person-to-org `works_at` facts, `affiliation_agrees` counts a live `affiliated_with` link to the same org, `affiliation_differs` counts links only to other orgs and `affiliation_none` counts no org link. An address does not establish employment. Shows aggregate counts and rates without fact text. |
+| `evidence [--json]` | Read-only report on fact origins, evidence tiers by acceptance route (`tiers.by_route`), corroboration, employment coverage, review queues and human verdicts. `expired` counts facts still closed by expiry, in total and by evidence tier at closure. For live person-to-org `works_at` facts, `affiliation_agrees` counts a live `affiliated_with` link to the same org, `affiliation_differs` counts links only to other orgs and `affiliation_none` counts no org link. An address does not establish employment. Shows aggregate counts and rates without fact text. |
 | `evidence-compare --queries <PATH> [--k 10]` | Compare the old and new fact rankings read-only. Supply one query per line. Blank lines are skipped. |
 | `summarize` | Refresh generated entity-scope summaries. |
 | `memory-md` | Generate the boot-injection memory file (~500 tokens) — a digest an agent can load at session start. |
@@ -113,6 +113,8 @@ default database. See docs/ARCHITECTURE.md, "Boundaries".
 
 | Command | What it does |
 |---|---|
+| `expire [--limit N] [--apply]` | Preview unsupported facts in an existing graph. Apply closes the oldest clocks first, up to 500 by default. Nightly runs the preview only. |
+| `expire --undo <run-id>` | Reopen facts still closed by that run. A live replacement blocks reopening and counts as a conflict. |
 | `decay` | Re-derive every co-occurrence belief; close the ones whose statistic collapsed (valid time only — decay is not error), refresh drifted numbers, alarm on input-set collapse. Nightly. |
 | `verify` | The deterministic verifier tier: dereference a claim's provenance and report what the rows actually say. A lexical miss is residue for a model to judge — never a refutation by itself. |
 | `probe-targets` | Rank entities by demand × slot-gaps × staleness (SQL only). Feeds the gossip harness. |
@@ -125,6 +127,36 @@ default database. See docs/ARCHITECTURE.md, "Boundaries".
 | `tombstone` | Deletion tombstones — what re-ingest is blocked from resurrecting; `tombstone rm` lifts one. |
 | `undo` / `undo --discard [--vacuum]` | Undo the most recent TUI episode delete/edit (Ctrl-Z inside the TUI). All or nothing; an undo that cannot be applied — another episode now holds its id, or its source and source id — is refused rather than restored onto the wrong one, and `--discard` drops that entry — for a delete, purging what it left behind as a redaction would (the episode stays deleted); for an edit, only the pre-edit snapshot (the episode keeps its current text). A discard zeroes freed pages where the build allows and warns where it does not; `--vacuum` then rewrites the file as `redact --vacuum` does, since a later redact finds nothing left to purge and would skip it. |
 | `eval` | Run the gold-set eval against your graph (`eval/synthetic/run.sh` in a checkout is the no-data variant). |
+
+### Expiry
+
+```sh
+mecha-graph expire --text
+mecha-graph expire --apply --limit 100 --json
+mecha-graph expire --undo "$RUN_ID"
+```
+
+The preview opens the graph read-only. Use the same `--db` for all
+three commands if you selected a database. Apply prints the undo command
+on stderr. Use its run id for `RUN_ID`. Both `--text` and `--json` keep stdout free of fact text,
+names and ids. Undo writes immediately. It skips later closures and
+invalidations and reports live conflicts separately. Reopened facts keep
+their old clocks and can qualify for expiry again.
+
+Unverified facts qualify after 90 days and Repeated facts after 365 days.
+Count from the latest ingestion, eligible recorded sighting or logged
+fact retrieval. The windows are provisional. Confirmed facts, denials,
+corrections, aggregate derivations, task links and open disputes are
+protected. If evidence cannot be measured, the command exits non-zero
+without expiring anything.
+
+The report counts all eligible facts before the cap by evidence tier,
+reviewed or shadow acceptance, route, the 15 most common predicates and
+elapsed days (90 to under 180, 180 to under 365, and 365 or more).
+`remaining` counts eligible facts left live. `kept_by_retrieval` counts
+facts that would otherwise have expired. Each protected fact counts once,
+in order of denial, aggregate, correction, task association, dispute and
+Confirmed evidence.
 
 ## Data safety
 

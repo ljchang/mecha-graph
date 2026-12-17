@@ -8,7 +8,8 @@ mod tui;
 use clap::{Parser, Subcommand};
 use mecha_graph_core::trust::{with_evidence_status, Quotes};
 use mecha_graph_core::{
-    db, embed, entity_audit, episode, eval, fact, graph, gtd, rollup, router, sources, stats,
+    db, embed, entity_audit, episode, eval, expiry, fact, graph, gtd, rollup, router, sources,
+    stats,
 };
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -694,6 +695,18 @@ enum Command {
         /// Report without writing
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Preview unsupported facts whose evidence window has elapsed
+    Expire {
+        /// Close eligible facts and print the undo command to stderr
+        #[arg(long)]
+        apply: bool,
+        /// Maximum closes, oldest clock first
+        #[arg(long, default_value_t = expiry::DEFAULT_LIMIT)]
+        limit: usize,
+        /// Reopen one run's expiries unless a live claim has replaced them
+        #[arg(long, value_name = "RUN-ID", conflicts_with_all = ["apply", "limit"])]
+        undo: Option<String>,
     },
     /// Decay sweep: re-derive every co-occurrence belief, close
     /// the ones whose statistic has collapsed (valid time only — decay is
@@ -1466,9 +1479,16 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
 
     let conn = match cli.command {
         Command::Evidence
+        | Command::Expire {
+            apply: false,
+            undo: None,
+            ..
+        }
         | Command::EvidenceCompare { .. }
         | Command::OrgIdentity { apply: false, .. } => db::open_read_only(&db_path)?,
-        Command::OrgIdentity { apply: true, .. } => db::open_existing(&db_path)?,
+        Command::Expire { .. } | Command::OrgIdentity { apply: true, .. } => {
+            db::open_existing(&db_path)?
+        }
         _ => db::open(&db_path)?,
     };
 
@@ -4335,6 +4355,27 @@ reject: it was never true (retracted; the class learns)"
                 for (stmt, co) in &r.samples {
                     println!("  · [{co:>4} → 0] {stmt}");
                 }
+            }
+        }
+
+        Command::Expire { undo: Some(run), .. } => {
+            let r = expiry::undo(&conn, &run)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("reopened {} · live conflicts {} · unchanged {}", r.reopened, r.conflicts, r.unchanged);
+            }
+        }
+
+        Command::Expire { apply, limit, undo: None } => {
+            let (report, run) = expiry::sweep(&conn, apply, limit)?;
+            if let Some(run) = run {
+                eprintln!("Undo with mecha-graph expire --undo {run}");
+            }
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render::render_expiry(&report, apply));
             }
         }
 
