@@ -61,6 +61,8 @@ const MAX_PARENT_DEPTH: usize = 32;
 struct Identity {
     ror: String,
     display: Option<String>,
+    /// Normalised. Never a match, but a node may be named by one.
+    acronyms: Vec<String>,
 }
 
 #[derive(Default)]
@@ -99,6 +101,7 @@ impl<'de> Visitor<'de> for RegistryVisitor {
                 registry.records.push(Identity {
                     ror: record.id,
                     display: None,
+                    acronyms: Vec::new(),
                 });
                 registry.records.len() - 1
             });
@@ -139,6 +142,7 @@ impl<'de> Visitor<'de> for RegistryVisitor {
                     continue;
                 }
                 if acronyms.contains(key.as_str()) {
+                    registry.records[id].acronyms.push(key.clone());
                     registry.acronyms.insert(key);
                 } else if name
                     .types
@@ -355,6 +359,7 @@ pub struct WriteCounts {
     pub org_no_match: usize,
     pub org_acronym_only: usize,
     pub org_unresolved: usize,
+    pub org_domain_disagrees: usize,
     pub ror_held_by_another_node: usize,
     pub affiliation_already_present: usize,
     pub affiliation_decided_before: usize,
@@ -680,6 +685,12 @@ impl Plan {
                 }
                 continue;
             };
+            // The one piece of evidence against a unique name: the node's
+            // own people write from hosts the record does not have.
+            if org.has_domains && org.agreeing.ids.is_empty() && registry.with_host.contains(&id) {
+                counts.org_domain_disagrees += 1;
+                continue;
+            }
             let ror = &registry.records[id].ror;
             if holders.contains_key(ror) {
                 counts.ror_held_by_another_node += 1;
@@ -714,6 +725,15 @@ impl Plan {
                             counts.missing_display_name += 1;
                             continue;
                         };
+                        // A node can carry this name without the name
+                        // reaching the record (an acronym is never a match).
+                        if std::iter::once(normalize(name))
+                            .chain(record.acronyms.iter().cloned())
+                            .any(|key| orgs.name_counts.contains_key(&key))
+                        {
+                            counts.org_node_may_exist += 1;
+                            continue;
+                        }
                         // A distinct ROR id can legitimately share a display name.
                         let node_id = format!("org-{}", uuid::Uuid::new_v4());
                         let mut node = graph::Node::new(&node_id, "org", name);
@@ -970,6 +990,51 @@ mod tests {
         assert_eq!(counts["affiliation_facts_written"], 0);
         assert_eq!(counts["org_node_may_exist"], 1);
         assert_eq!(conn.total_changes(), before);
+    }
+
+    /// An acronym is never a match, so the node stays unkeyed; it may still
+    /// be the organisation, and a second node must not appear beside it.
+    #[test]
+    fn settled_domain_does_not_duplicate_an_org_named_by_the_acronym() {
+        let (conn, file) = fixture();
+        org(&conn, "a", "QGX");
+        person(&conn, &["quartz"]);
+        let before = conn.total_changes();
+        let result = serde_json::to_value(apply(&conn, file.path()).unwrap()).unwrap();
+        let counts = &result["written"];
+        assert_eq!(counts["org_acronym_only"], 1);
+        assert_eq!(counts["org_nodes_created"], 0);
+        assert_eq!(counts["affiliation_facts_written"], 0);
+        assert_eq!(counts["org_node_may_exist"], 1);
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    /// A unique name is not enough when the node's own people write from
+    /// hosts the record does not have.
+    #[test]
+    fn a_unique_name_the_mail_domains_contradict_is_not_keyed() {
+        let (conn, file) = fixture();
+        org(&conn, "o", "Indigo Grove");
+        person(&conn, &["quartz"]);
+        fact::assert_fact(
+            &conn,
+            "p",
+            "works_at",
+            Some("o"),
+            None,
+            "Fixture Quill works at Indigo Grove",
+            None,
+            None,
+            1.0,
+            "manual",
+        )
+        .unwrap();
+        let result = serde_json::to_value(apply(&conn, file.path()).unwrap()).unwrap();
+        let counts = &result["written"];
+        assert_eq!(counts["org_domain_disagrees"], 1);
+        assert!(graph::get_node_by_identifier(&conn, "ror", "ror-b")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

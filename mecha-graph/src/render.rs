@@ -320,6 +320,7 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
         ("org_no_match", counts.org_no_match),
         ("org_acronym_only", counts.org_acronym_only),
         ("org_unresolved", counts.org_unresolved),
+        ("org_domain_disagrees", counts.org_domain_disagrees),
         ("ror_held_by_another_node", counts.ror_held_by_another_node),
         (
             "affiliation_already_present",

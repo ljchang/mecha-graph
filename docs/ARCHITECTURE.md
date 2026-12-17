@@ -254,9 +254,14 @@ For affiliations the planner resolves each institutional domain separately,
 using the same whole-label matching and tie breakers. It reuses the org
 holding the ROR id, including one keyed in this plan. If no node holds the
 id and it is a name or alias candidate of any existing org node (unresolved,
-keyed to another record, or keyed in this plan), the planner skips both node
-creation and affiliation and counts the pair under
-`org_node_may_exist`. Otherwise it creates the missing org with the registry
+keyed to another record, or keyed in this plan), or an existing org node is
+named by the record's display name or one of its acronyms, the planner skips
+both node creation and affiliation and counts the pair under
+`org_node_may_exist`. A unique name does not key a node whose own people
+(through `works_at`) write only from hosts the record does not have
+(`org_domain_disagrees`). Registering `affiliated_with` also puts it in the
+extraction grammar, which lists every predicate; an extracted affiliation is
+an ordinary candidate from extractor `llm` and gets no structured standing. Otherwise it creates the missing org with the registry
 display name (falling back to a label) and no extra aliases.
 
 The planner checks all `affiliated_with` rows in `fact` for each person–org
