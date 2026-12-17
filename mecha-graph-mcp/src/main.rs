@@ -200,7 +200,7 @@ fn tool_definitions() -> Value {
                     "object_value": { "type": "string" },
                     "statement": { "type": "string", "description": "Natural-language sentence form of the fact" },
                     "valid_from": { "type": "string", "description": "When this became true, as YYYY-MM-DD (an RFC 3339 instant is accepted and keeps its date half). Anything else is refused rather than stored: this column is compared as a date, so prose sorts as one and silently answers the wrong side of every as_of query. Omit it when you do not know — absent is honest, a guess is not." },
-                    "confidence": { "type": "number", "description": "kind=fact: estimate stored on the candidate. No confidence value triggers acceptance." },
+                    "confidence": { "type": "number", "description": "kind=fact: your estimate, stored on the candidate for review. It never causes acceptance, whatever its value." },
                     "alias": { "type": "string", "description": "kind=alias: the alias text" },
                     "node_id": { "type": "string", "description": "kind=alias: the node it belongs to (an id, not a name)" },
                     "remove": { "type": "boolean", "description": "kind=alias: remove the alias instead of adding it — the repair for a name that belonged to somebody else. Only on the user's explicit instruction; removing an alias changes where every future mention of that name lands." },
@@ -935,14 +935,10 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
             "fact upsert needs subject and statement".into(),
         ));
     }
-    // The proposer becomes the fact's extractor, and `trust` reads a
-    // structured importer's name as confirmation. A caller's own label must
-    // never be one of those names, so it is marked as an agent's here.
-    let proposer = if mecha_graph_core::trust::is_structured_extractor(source) {
-        format!("agent:{source}")
-    } else {
-        source.to_string()
-    };
+    // The proposer becomes the fact's extractor. A caller's own label is
+    // never a structured importer's name nor an independent method: every
+    // label that is not already an agent's is marked as one here.
+    let proposer = mecha_graph_core::trust::agent_label(source);
     let id = fact::propose_fact(conn, &proposed, &proposer, None)?;
 
     Ok(json!({ "v": 1, "status": "staged", "candidate_id": id }))
@@ -1857,7 +1853,7 @@ mod tests {
 
     #[test]
     fn a_caller_cannot_name_itself_a_structured_source() {
-        for name in ["manual", "cv", "attendee", "maildomain"] {
+        for name in ["manual", "cv", "attendee", "maildomain", "notebook"] {
             let conn = open_memory().unwrap();
             upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
             let v = kg_upsert(

@@ -378,7 +378,7 @@ fn resolve_unique(conn: &Connection, name: &str) -> Result<Option<String>> {
 }
 
 /// Folds and duplicates of live facts leave a trail even on a re-read.
-/// Apply the same counting and confidence rules as an assertion.
+/// Apply the same counting, confidence and sensitivity rules as an assertion.
 fn record_sighting(
     conn: &Connection,
     fact_id: i64,
@@ -393,30 +393,9 @@ fn record_sighting(
         )?;
     }
     fact::recompute_confidence(conn, fact_id)?;
-    Ok(())
-}
-
-/// Unlike the llm-only fold, either duplicate lane can see any proposer.
-/// Its name can be the only record that an agent wrote the claim.
-fn record_duplicate(conn: &Connection, fact_id: i64, c: &FactCandidate) -> Result<()> {
-    record_sighting(
-        conn,
-        fact_id,
-        c.episode_id,
-        c.proposed_by.as_deref().unwrap_or("candidate"),
-        c.confidence,
-    )
-}
-
-/// A fold also inherits sensitivity (§10). A personal fact restated in
-/// a private transcript becomes private even though we skip acceptance.
-fn fold_observation(
-    conn: &Connection,
-    fact_id: i64,
-    episode_id: Option<i64>,
-    confidence: Option<f64>,
-) -> Result<()> {
-    record_sighting(conn, fact_id, episode_id, "precheck:fold", confidence)?;
+    // Sensitivity is inherited whichever lane the restatement lands in
+    // (§10): a personal fact restated in a private transcript becomes
+    // private. The lane is a similarity threshold, not a privacy decision.
     if let Some(eid) = episode_id {
         let episode_sens: Option<String> = conn
             .query_row(
@@ -441,6 +420,27 @@ fn fold_observation(
         }
     }
     Ok(())
+}
+
+/// Unlike the llm-only fold, either duplicate lane can see any proposer.
+/// Its name can be the only record that an agent wrote the claim.
+fn record_duplicate(conn: &Connection, fact_id: i64, c: &FactCandidate) -> Result<()> {
+    record_sighting(
+        conn,
+        fact_id,
+        c.episode_id,
+        c.proposed_by.as_deref().unwrap_or("candidate"),
+        c.confidence,
+    )
+}
+
+fn fold_observation(
+    conn: &Connection,
+    fact_id: i64,
+    episode_id: Option<i64>,
+    confidence: Option<f64>,
+) -> Result<()> {
+    record_sighting(conn, fact_id, episode_id, "precheck:fold", confidence)
 }
 
 pub fn precheck_pending(
@@ -2844,6 +2844,40 @@ mod tests {
     #[test]
     fn semantic_duplicates_record_only_new_independent_support() {
         check_duplicate_support("the kiln", Some(&stub_embedder(TWIN_VECS)), (0, 1));
+    }
+
+    /// Which lane a restatement lands in is a similarity threshold, not a
+    /// privacy decision: a duplicate inherits sensitivity like a fold does.
+    #[test]
+    fn an_exact_duplicate_inherits_the_episode_sensitivity() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
+        let id = live_fact_with_vector(&conn, "Nadia uses a kiln.", "kiln", [1.0, 0.0, 0.0]);
+        conn.execute("UPDATE fact SET sensitivity='personal' WHERE id=?1", [id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO episode (uid, source, source_id, body, occurred_at, content_hash, sensitivity)
+             VALUES ('e', 'note', 'e', 'fixture', '2026-01-01', 'e', 'private')",
+            [],
+        )
+        .unwrap();
+        let episode = conn.last_insert_rowid();
+        let proposal = fact::ProposedFact {
+            subject: "Nadia".into(),
+            predicate: "uses".into(),
+            object_value: Some("kiln".into()),
+            statement: "Nadia uses a kiln.".into(),
+            ..Default::default()
+        };
+        fact::propose_fact(&conn, &proposal, "llm", Some(episode)).unwrap();
+        let r = precheck_pending(&conn, None, false).unwrap();
+        assert_eq!(r.dup_of_fact, 1);
+        let sensitivity: String = conn
+            .query_row("SELECT sensitivity FROM fact WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(sensitivity, "private");
     }
 
     fn check_duplicate_support(

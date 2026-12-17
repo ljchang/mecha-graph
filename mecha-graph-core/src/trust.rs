@@ -38,6 +38,17 @@ pub struct Support {
 const DAILY_FAMILIES: &[&str] = &["bee", "reflect"];
 const STRUCTURED_EXTRACTORS: &[&str] = &["attendee", "cv", "manual", "maildomain"];
 
+/// The proposer a caller's own label becomes at a door a model writes
+/// through. Whatever the caller calls itself, the claim is an agent's:
+/// an unmarked label would count as an independent method.
+pub fn agent_label(source: &str) -> String {
+    if crate::episode::own_source(source) {
+        source.to_string()
+    } else {
+        format!("agent:{source}")
+    }
+}
+
 /// Whether a structured importer writes `name` as a fact's extractor.
 /// A door that takes its proposer from a caller must not let one through:
 /// the name alone confirms a fact.
