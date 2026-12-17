@@ -49,3 +49,123 @@ fn compare_only_emits_counts_and_preserves_the_database() {
         ])
     );
 }
+
+fn cli(db: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
+        .arg("--db")
+        .arg(db)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn as_of_warns_on_unresolved_input_in_text_json_and_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    db::open(&path).unwrap();
+    let query = |flags: &[&str]| {
+        let mut args = vec!["query", "Absent Fixture", "--as-of", "2099-01-01"];
+        args.extend_from_slice(flags);
+        cli(&path, &args)
+    };
+    let text = query(&["--text"]);
+    assert!(String::from_utf8_lossy(&text.stderr).contains("--as-of needs a resolvable entity"));
+    for out in [query(&[]), query(&["--json"])] {
+        let pack: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(pack["unresolved"], json!(["Absent Fixture"]));
+        assert_eq!(out.stderr, text.stderr);
+        assert_eq!(pack["items"], json!([]));
+        assert_eq!(pack["truncated"], false);
+    }
+}
+
+#[test]
+fn as_of_names_each_group_and_reports_only_actual_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let conn = db::open(&path).unwrap();
+    for name in ["Kilnfixture", "Clayfixture"] {
+        graph::upsert_node(&conn, &graph::Node::new(name, "topic", name)).unwrap();
+    }
+    let query = || {
+        let out = cli(
+            &path,
+            &[
+                "query",
+                "kilnfixture clayfixture",
+                "--as-of",
+                "2099-01-01",
+                "--json",
+            ],
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let empty = query();
+    assert!(empty.get("unresolved").is_none());
+    assert_eq!(empty["items"], json!([]));
+    let add = |name: &str, i: usize| {
+        let value = format!("{name} sample {i}");
+        fact::assert_fact(
+            &conn,
+            name,
+            "uses",
+            None,
+            Some(&value),
+            &value,
+            None,
+            None,
+            0.8,
+            "manual",
+        )
+        .unwrap();
+    };
+    add("Clayfixture", 0);
+    for i in 0..25 {
+        add("Kilnfixture", i);
+    }
+    assert_eq!(query()["truncated"], false);
+    add("Kilnfixture", 25);
+    let pack = query();
+    assert_eq!(pack["truncated"], true);
+    let items = pack["items"].as_array().unwrap();
+    assert_eq!(items.len(), 26);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|f| f["entity"] == "Kilnfixture")
+            .count(),
+        25
+    );
+    for item in items {
+        let name = item["text"].as_str().unwrap().split_once(' ').unwrap().0;
+        assert_eq!(item["entity"], name);
+    }
+}
+
+#[test]
+fn cli_task_about_confirms_the_owners_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let conn = db::open(&path).unwrap();
+    graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+    let id = mecha_graph_core::gtd::create_task(&conn, "Inspect glaze", None, None, None).unwrap();
+    cli(&path, &["task-about", &id, "--add", "Kilnfixture"]);
+    let out = cli(&path, &["tasks", "--entity", "Kilnfixture", "--json"]);
+    let board: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(board[0]["about"][0]["evidence_tier"], "confirmed");
+    assert_eq!(
+        mecha_graph_core::evidence::report(&conn)
+            .unwrap()
+            .tiers
+            .by_route["manual"]
+            .confirmed,
+        1
+    );
+}

@@ -316,6 +316,14 @@ founds starts at zero observations.
 Every new agent write door must stamp episodes and label its proposer with
 `trust::agent_label`.
 
+`kg_task_create` and `kg_task_update` write task associations directly.
+Neither tool takes a proposer label, so both use `agent:task` for new
+`about` and `waiting_on` facts. These links start unverified and appear
+under `agent_task` in the evidence report. The board uses the predicate
+and the link's validity to file a task, independently of its evidence tier.
+The owner's `task-about --add` uses `manual` and starts confirmed.
+Existing links retain their original extractor.
+
 The evidence report, fact assertions and confidence recomputation share
 the sighting rules in `trust`. A stamped episode or an `agent:` or `probe`
 prefix on either the episode source or the observation method excludes
@@ -376,6 +384,11 @@ the citation, near the statement or object if found. The excerpt shows
 what was cited. It does not establish that the statement is true.
 Search requires an explicit opt-in for private excerpts. Historical
 reads show support on file today.
+
+For historical queries, CLI and MCP JSON identify each fact's group by
+the resolved entity name in `entity`. Both return up to 25 facts per
+entity and set `truncated` if any group has more. The TUI entity list
+shows the evidence tier beside each statement and omits quotes.
 
 Node context keeps its `facts` strings and pairs them in order with
 `fact_evidence`. Node context and router packs charge fact quotes to

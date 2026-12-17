@@ -468,14 +468,14 @@ fn empty_fact_fields() -> Vec<(&'static str, LineEdit)> {
     ]
 }
 
-pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::Result<()> {
+fn new_app(conn: Connection, db_path: std::path::PathBuf) -> App {
     // Not probed here: the embedding server runs on demand, so a probe at
     // launch would add its cold start to every `mecha-graph tui` and load
     // the model for someone who never presses Ctrl-E. `run_search` probes
     // when a semantic search is asked for (found on review).
     let embedder = Some(mecha_graph_core::embed::Embedder::default());
 
-    let mut app = App {
+    App {
         conn,
         db_path,
         pending_close: None,
@@ -550,7 +550,11 @@ pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::R
         stats_text: None,
         needs_clear: false,
         status: "Tab/S-Tab cycle · 1-7 jump when not typing · Esc backs out · Ctrl-Q quit".into(),
-    };
+    }
+}
+
+pub fn run(conn: Connection, db_path: std::path::PathBuf) -> mecha_graph_core::Result<()> {
+    let mut app = new_app(conn, db_path);
     app.reload_review()?;
     app.reload_merge()?;
 
@@ -4251,13 +4255,6 @@ fn draw_entity(f: &mut Frame, app: &mut App, area: Rect) {
                         Span::styled(unrev, Style::default().fg(Color::Yellow)),
                         Span::raw(format!("[{}] ", fact.evidence.evidence_tier.label())),
                         Span::styled(fact.statement.chars().take(70).collect::<String>(), body),
-                        Span::raw(
-                            fact.evidence
-                                .quote
-                                .as_ref()
-                                .map(|q| format!(" {q:?}"))
-                                .unwrap_or_default(),
-                        ),
                     ]))
                 })
                 .collect();
@@ -4516,6 +4513,40 @@ fn draw_stats(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_fact_row_shows_tier_without_quote() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        fact::assert_fact(
+            &conn,
+            "kiln",
+            "uses",
+            None,
+            Some("clay"),
+            "Uses clay",
+            None,
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap();
+        let mut app = new_app(conn, Default::default());
+        app.open_entity("kiln").unwrap();
+        app.entity.facts[0].evidence.quote = Some("Sample excerpt".into());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+        let frame = terminal
+            .draw(|f| draw_entity(f, &mut app, f.area()))
+            .unwrap();
+        let screen: String = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("[unverified] Uses clay"));
+        assert!(!screen.contains("Sample excerpt"));
+    }
 
     fn pack(off: Option<&str>) -> router::ContextPack {
         router::ContextPack {

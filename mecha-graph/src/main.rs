@@ -1734,31 +1734,25 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             if let Some(as_of) = &as_of {
                 // as-of queries are entity-scoped: resolve the entity, then facts_as_of.
                 let (entities, ambiguous) = router::detect_entities(&conn, &query)?;
-                let json = want_json(cli_json, cli_text);
-                let mut items = Vec::new();
-                for e in &entities {
-                    let facts = fact::facts_as_of(&conn, &e.node_id, as_of, 25)?;
-                    if !json {
-                        println!("# {} as of {as_of}", e.name);
+                if entities.is_empty() {
+                    eprintln!("--as-of needs a resolvable entity in the query");
+                }
+                if want_json(cli_json, cli_text) {
+                    let mut pack = router::as_of_json(&conn, &entities, &ambiguous, as_of)?;
+                    if entities.is_empty() {
+                        // Detection scans free text for known aliases. Preserve the
+                        // whole input as the unresolved name, including spaces.
+                        pack["unresolved"] = serde_json::json!([query]);
                     }
-                    for f in facts {
-                        if json {
-                            items.push(f.evidence.annotate(serde_json::json!({
-                                "kind": "fact", "id": f.uid, "text": f.statement,
-                                "valid_from": f.valid_from, "valid_to": f.valid_to
-                            })));
-                        } else {
+                    println!("{pack}");
+                } else {
+                    for e in &entities {
+                        let facts = fact::facts_as_of(&conn, &e.node_id, as_of, router::AS_OF_ENTITY_LIMIT)?;
+                        println!("# {} as of {as_of}", e.name);
+                        for f in facts {
                             println!("  - {} {}", f.statement, f.evidence.label());
                         }
                     }
-                }
-                if json {
-                    println!("{}", serde_json::json!({
-                        "v": 1, "as_of": as_of, "items": items,
-                        "ambiguous": ambiguous, "truncated": false
-                    }));
-                } else if entities.is_empty() {
-                    eprintln!("--as-of needs a resolvable entity in the query");
                 }
                 return Ok(());
             }
@@ -2987,7 +2981,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             // until now the only way to correct one was to ask an agent —
             // which is no ground-truth path at all.
             for name in &add {
-                let filed = gtd::add_task_about(&conn, &task, name)?;
+                let filed = gtd::add_task_about(&conn, &task, name, "manual")?;
                 println!("filed under {filed}");
             }
             for name in &remove {

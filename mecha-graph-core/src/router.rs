@@ -342,6 +342,36 @@ pub fn detect_entities(
     Ok((entities, ambiguous))
 }
 
+pub const AS_OF_ENTITY_LIMIT: i64 = 25;
+
+/// Preserve the CLI's entity headings in the flat JSON used by both readers.
+/// A fact can belong to two groups when the query names both endpoints.
+pub fn as_of_json(
+    conn: &Connection,
+    entities: &[DetectedEntity],
+    ambiguous: &[AmbiguousEntity],
+    as_of: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for entity in entities {
+        let facts = crate::fact::facts_as_of(conn, &entity.node_id, as_of, AS_OF_ENTITY_LIMIT + 1)?;
+        truncated |= facts.len() > AS_OF_ENTITY_LIMIT as usize;
+        for f in facts.into_iter().take(AS_OF_ENTITY_LIMIT as usize) {
+            items.push(f.evidence.annotate(json!({
+                "kind": "fact", "entity": entity.name, "id": f.uid, "text": f.statement,
+                "valid_from": f.valid_from, "valid_to": f.valid_to
+            })));
+        }
+    }
+    Ok(json!({
+        "v": 1, "as_of": as_of, "items": items,
+        "ambiguous": ambiguous, "truncated": truncated
+    }))
+}
+
 /// The statement's own leading noun phrase, for claims that name nothing
 /// the graph knows. "The gutter cleaning service is scheduled for July 6"
 /// is a claim about the gutter cleaning service; a topic-shaped subject

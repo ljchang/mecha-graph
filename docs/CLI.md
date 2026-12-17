@@ -47,9 +47,15 @@ JSON, no flag needed.
 Fact results include `evidence_tier` (`confirmed`, `repeated` or
 `unverified`). Repeated and unverified facts can include a supporting
 `quote`. The existing `tier` field still describes acceptance. A ladder
-acceptance alone leaves a fact unverified. `query --as-of` now honors
-JSON output and lists the facts in `items`. See
+acceptance alone leaves a fact unverified. See
 `evidence --json` under `tiers.by_route.precheck_auto.unverified` for the count.
+
+`query --as-of` returns up to 25 facts per resolved entity. JSON lists
+them in `items`, with the entity name in each item's `entity` field.
+`truncated` is true if any group had more facts. When no entity resolves,
+the CLI warns on stderr and includes the query in the JSON `unresolved`
+array. A resolved entity with no facts at that date yields empty `items`
+without the warning or the `unresolved` field.
 
 `evidence-compare` uses keyword search on the default sensitivity setting.
 Both rankings use the same candidate pool, before the router adds demand

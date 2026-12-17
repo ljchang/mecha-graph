@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `query --as-of` warns on stderr even when piped and reports unresolved
+  input in JSON. Both CLI and `kg_search` historical results name each
+  item's entity and flag truncation above 25 facts per entity.
+- New `about` and `waiting_on` links from MCP task tools start unverified
+  and remain visible on the board. The owner's `task-about --add` still
+  creates confirmed links. Existing links are unchanged.
+- TUI entity rows keep the evidence tier and omit the quote.
 - Episodes stamped by `kg_upsert` and observations with an `agent:` or
   `probe` prefix on the episode source or method supply neither support
   nor a founding prior. This includes episodeless `agent:<name>` proposals.

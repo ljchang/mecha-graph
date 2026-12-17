@@ -350,6 +350,11 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
         0 => match trust::structured_extractor(extractor) {
             Some("attendee") => Known("calendar_attendee"),
             Some(name) => Known(name),
+            None if extractor == crate::gtd::TASK_AGENT
+                && matches!(predicate, "about" | "waiting_on") =>
+            {
+                Known("agent_task")
+            }
             None if extractor == "reflect" => Known("reflect"),
             None if extractor == "npmi" => Known("npmi"),
             _ if row.get::<_, bool>("verified")? => Known("human_accepted"),

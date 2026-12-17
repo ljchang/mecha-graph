@@ -92,7 +92,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_entity",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Resolve a name/alias/email to an entity and return its current facts, per-channel interaction recency, scope context, recent episodes, `sources` — which episode sources cover this entity, how many episodes each holds and over what span — and `tasks`, this entity's board split into `open` and `closed`. Multiple matches are returned for disambiguation. Facts carry a `polarity`: 'negative' is a recorded denial — this was already asked and answered no, so treat it as settled and do not propose it again. Each entry in a task's `about` is `{name, unreviewed}` — the title scan proposes associations at tier 'shadow', and `unreviewed: true` marks one nothing has vetted, so do not report it to a person as established without saying so.",
+            "description": "Resolve a name/alias/email to an entity and return its current facts, per-channel interaction recency, scope context, recent episodes, `sources` — which episode sources cover this entity, how many episodes each holds and over what span — and `tasks`, this entity's board split into `open` and `closed`. Multiple matches are returned for disambiguation. Facts carry a `polarity`: 'negative' is a recorded denial — this was already asked and answered no, so treat it as settled and do not propose it again. Each task's `about` links carry `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses (`unreviewed: true`) and check evidence separately. Direct MCP links start unverified.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -235,7 +235,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each `{name, unreviewed}`, where `unreviewed: true` means a title-scan guess nobody has vetted — say so rather than reporting it as established), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -462,19 +462,7 @@ fn kg_search(
 
     if let Some(as_of) = args["as_of"].as_str() {
         let (entities, ambiguous) = router::detect_entities(conn, query)?;
-        let mut items = vec![];
-        for e in &entities {
-            for f in fact::facts_as_of(conn, &e.node_id, as_of, 25)? {
-                items.push(f.evidence.annotate(json!({
-                    "kind": "fact", "id": f.uid, "text": f.statement,
-                    "valid_from": f.valid_from, "valid_to": f.valid_to
-                })));
-            }
-        }
-        return Ok(json!({
-            "v": 1, "as_of": as_of, "items": items,
-            "ambiguous": ambiguous, "truncated": false
-        }));
+        return router::as_of_json(conn, &entities, &ambiguous, as_of);
     }
 
     // A blind gossip Answerer must never silently widen to Both — junk
@@ -1421,15 +1409,10 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // Every name here already resolved above, so these cannot fail on a
     // lookup and the task cannot be left half-associated.
     for name in &about_names {
-        gtd::add_task_about(conn, &task_id, name)?;
+        gtd::add_task_about(conn, &task_id, name, gtd::TASK_AGENT)?;
     }
-    // Echoed in the SAME shape every other surface uses — `{name, unreviewed}`,
-    // read back from the store rather than from the names that went in. Bare
-    // strings here made this the one response where a caller could not tell a
-    // vetted association from a guess, contradicting the tool descriptions
-    // this PR wrote; and reading it back means the echo reflects what was
-    // actually recorded, including a pre-existing shadow row upgraded to
-    // reviewed by this very call.
+    // Read back both the stored acceptance flag and the evidence tier,
+    // just as the board does. A directly filed link can be unverified.
     let created = gtd::get_task(conn, &task_id)?;
     let about = created
         .as_ref()
@@ -1635,7 +1618,7 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // After the schedule, because both can arrive in one call and a caller
     // moving a task to `waiting` almost always names who in the same breath.
     if let Some(who) = waiting_on_arg {
-        gtd::set_task_waiting_on(conn, task, who)?;
+        gtd::set_task_waiting_on(conn, task, who, gtd::TASK_AGENT)?;
     }
     if let Some(session) = session_arg {
         gtd::set_task_session(conn, task, session)?;
@@ -1647,7 +1630,7 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // Both lists were resolved at the top of this function, so neither loop
     // can fail on a lookup and leave the edit half applied.
     for name in &to_add {
-        gtd::add_task_about(conn, task, name)?;
+        gtd::add_task_about(conn, task, name, gtd::TASK_AGENT)?;
     }
     for name in &to_remove {
         gtd::remove_task_about(conn, task, name)?;
@@ -2430,7 +2413,7 @@ mod tests {
         assert_eq!(board["items"][0]["about"][0]["name"], "Ostrander");
         assert_eq!(
             board["items"][0]["about"][0]["unreviewed"], false,
-            "a hand-set association is not a guess, and the surface says which"
+            "a direct MCP association retains its reviewed acceptance flag"
         );
     }
 
@@ -2685,7 +2668,7 @@ mod tests {
     }
 
     /// The create echo uses the same association shape as every other
-    /// surface, so a caller can tell a vetted link from a guess.
+    /// surface, so a caller can distinguish direct links from title-scan guesses.
     #[test]
     fn create_echoes_about_in_the_shape_the_tool_descriptions_promise() {
         let conn = open_memory().unwrap();
@@ -2694,7 +2677,7 @@ mod tests {
         assert_eq!(out["about"][0]["name"], "Nadia");
         assert_eq!(
             out["about"][0]["unreviewed"], false,
-            "a hand-set association, and the shape says so"
+            "the title scan did not propose this link"
         );
     }
 
@@ -3203,22 +3186,87 @@ mod tests {
 mod serving_tests {
     use super::*;
     #[test]
-    fn task_links_retain_their_acceptance_and_support() {
+    fn mcp_task_links_stay_on_the_board_without_confirming_themselves() {
         let conn = db::open_memory().unwrap();
-        graph::upsert_node(&conn, &graph::Node::new("fixture", "person", "Zellifin")).unwrap();
+        for name in ["Zellifin", "Kilnfixture", "Clayfixture"] {
+            graph::upsert_node(&conn, &graph::Node::new(name, "person", name)).unwrap();
+        }
         let created =
             kg_task_create(&conn, &json!({"name":"inspect kiln","about":["Zellifin"]})).unwrap();
         assert_eq!(created["about"][0]["unreviewed"], false);
-        assert_eq!(created["about"][0]["evidence_tier"], "confirmed");
-        let updated = kg_task_update(
+        assert_eq!(created["about"][0]["evidence_tier"], "unverified");
+        let args =
+            json!({"task":created["id"],"waiting_on":"Clayfixture","about_add":["Kilnfixture"]});
+        kg_task_update(&conn, &args).unwrap();
+        let updated = kg_task_update(&conn, &args).unwrap();
+        for board in [
+            json!({}),
+            json!({"entity":"Zellifin"}),
+            json!({"entity":"Kilnfixture"}),
+            json!({"entity":"Clayfixture"}),
+        ] {
+            let listed = kg_task_list(&conn, &board).unwrap();
+            let task = &listed["items"][0];
+            assert_eq!(task, &updated["task"]);
+            assert_eq!(task["id"], created["id"]);
+            assert_eq!(task["waiting_on"], "Clayfixture");
+            assert_eq!(task["waiting_on_evidence"]["evidence_tier"], "unverified");
+            let about = task["about"].as_array().unwrap();
+            assert_eq!(about.len(), 2);
+            assert!(about
+                .iter()
+                .all(|a| a["evidence_tier"] == "unverified" && a["unreviewed"] == false));
+        }
+        let report = mecha_graph_core::evidence::report(&conn).unwrap();
+        assert_eq!(report.tiers.by_route["agent_task"].unverified, 3);
+        let unsupported: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fact WHERE extractor = 'agent:task' AND observation_count = 0",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(unsupported, 3);
+
+        kg_task_update(&conn, &json!({"task":created["id"], "status":"done"})).unwrap();
+        let history = kg_task_list(
             &conn,
-            &json!({"task":created["id"],"waiting_on":"Zellifin"}),
+            &json!({"entity":"Clayfixture","include_closed":true}),
         )
         .unwrap();
+        let closed = &history["items"][0];
+        assert_eq!(closed["id"], created["id"]);
+        assert_eq!(closed["previously_waiting_on"], json!(["Clayfixture"]));
         assert_eq!(
-            updated["task"]["waiting_on_evidence"]["evidence_tier"],
-            "confirmed"
+            closed["previously_waiting_on_evidence"][0]["evidence_tier"],
+            "unverified"
         );
+    }
+
+    #[test]
+    fn as_of_search_reports_overflow_and_labels_items() {
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
+        for i in 0..26 {
+            let value = format!("sample {i}");
+            fact::assert_fact(
+                &conn,
+                "kiln",
+                "uses",
+                None,
+                Some(&value),
+                &value,
+                None,
+                None,
+                0.8,
+                "manual",
+            )
+            .unwrap();
+        }
+        let args = json!({"query":"kilnfixture","as_of":"2099-01-01"});
+        let pack = kg_search(&conn, &embed::Embedder::default(), &args).unwrap();
+        assert_eq!(pack["truncated"], true);
+        let items = pack["items"].as_array().unwrap();
+        assert_eq!(items.len(), 25);
+        assert!(items.iter().all(|item| item["entity"] == "Kilnfixture"));
     }
 
     #[test]
@@ -3246,11 +3294,13 @@ mod serving_tests {
         )
         .unwrap();
         let args = json!({"name_or_id":"Kilnfixture","entity":"Kilnfixture","id":"Kilnfixture","query":"Kilnfixture","as_of":"2099-01-01","fact":uid});
+        let search = kg_search(&conn, &embed::Embedder::default(), &args).unwrap();
+        assert_eq!(search["items"][0]["entity"], "Kilnfixture");
         for row in [
             &kg_entity(&conn, &args).unwrap()["facts"][0],
             &kg_related(&conn, &args).unwrap()["items"][0]["via"],
             &kg_timeline(&conn, &args).unwrap()["facts"][0],
-            &kg_search(&conn, &embed::Embedder::default(), &args).unwrap()["items"][0],
+            &search["items"][0],
             &kg_verify(&conn, &args).unwrap()["items"][0],
         ] {
             assert_eq!(row["evidence_tier"], "unverified", "{row}");
