@@ -233,10 +233,11 @@ Computed tiers never change acceptance, serving, ranking or expiry.
 
 `mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
 operator-supplied ROR v2 dump and counts distinct active registry ids.
-The default opens the graph with `db::open_read_only` and reports
-`would_write`. With `--apply`, the same planner reads and writes in one
-transaction. Both formats show only counts and fixed labels. The match
-counts describe the graph before any changes.
+Both modes require an existing database. The default opens the graph with
+`db::open_read_only` and reports `would_write`. With `--apply`,
+`db::open_existing` runs migrations and the same planner reads and writes
+in one transaction. Both formats show only counts and fixed labels. The
+match counts describe the graph before any changes.
 
 An exact normalised name or alias can identify an organisation. Acronyms
 alone never qualify. If several records match, the planner checks the
@@ -251,14 +252,23 @@ one id, the first in node id order gets it and the others count as
 The `mail_domains` report still counts people across all their addresses.
 For affiliations the planner resolves each institutional domain separately,
 using the same whole-label matching and tie breakers. It reuses the org
-holding the ROR id or creates one with the registry display name (falling
-back to a label) and no extra aliases. It calls `fact::assert_fact` once
-per missing person–org pair. Skipping live pairs avoids adding observations
-on repeat runs.
+holding the ROR id, including one keyed in this plan. If no node holds the
+id and it remains a name or alias candidate for an unresolved org, the
+planner skips both node creation and affiliation and counts the pair under
+`org_node_may_exist`. Otherwise it creates the missing org with the registry
+display name (falling back to a label) and no extra aliases.
+
+The planner checks all `affiliated_with` rows in `fact` for each person–org
+pair. A live positive counts as `affiliation_already_present` even if older
+rows exist. With no live positive, any negative, invalidated or closed row
+counts as `affiliation_decided_before`. Only pairs with no history reach
+`fact::assert_fact`, so reruns add no observations and respect prior decisions.
 
 The structured `maildomain` extractor confirms only the address claim
 `affiliated_with`. Students and alumni can have institutional addresses,
-and an address can be stale. The command never changes or corroborates
+and an address can be stale. V029 sets the annual change rate to 0.23 for
+new and auto-registered `affiliated_with` predicates, matching the
+re-verification rate for `works_at`. The command never changes or corroborates
 `works_at`. A local alias that would redirect an affiliation to another
 predicate stops the operation before any graph writes.
 

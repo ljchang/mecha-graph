@@ -325,10 +325,15 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
             "affiliation_already_present",
             counts.affiliation_already_present,
         ),
+        (
+            "affiliation_decided_before",
+            counts.affiliation_decided_before,
+        ),
         ("domain_no_match", counts.domain_no_match),
         ("domain_unresolved", counts.domain_unresolved),
         ("domain_conflict", counts.domain_conflict),
         ("ror_holder_not_org", counts.ror_holder_not_org),
+        ("org_node_may_exist", counts.org_node_may_exist),
         ("missing_display_name", counts.missing_display_name),
     ] {
         writeln!(out, "{label:<32} {count:>10}").unwrap();

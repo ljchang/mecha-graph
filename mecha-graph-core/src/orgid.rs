@@ -357,10 +357,12 @@ pub struct WriteCounts {
     pub org_unresolved: usize,
     pub ror_held_by_another_node: usize,
     pub affiliation_already_present: usize,
+    pub affiliation_decided_before: usize,
     pub domain_no_match: usize,
     pub domain_unresolved: usize,
     pub domain_conflict: usize,
     pub ror_holder_not_org: usize,
+    pub org_node_may_exist: usize,
     pub missing_display_name: usize,
 }
 
@@ -658,6 +660,7 @@ impl Plan {
             });
             holders.insert(ror, holder);
         }
+        let mut unresolved = Candidates::new();
         for (node, org) in &orgs.nodes {
             if org.has_ror {
                 counts.org_already_has_ror += 1;
@@ -666,6 +669,7 @@ impl Plan {
             let Some(id) = org.matched(registry) else {
                 if !org.names.ids.is_empty() {
                     counts.org_unresolved += 1;
+                    unresolved.extend(&org.names.ids);
                 } else if org.names.acronym {
                     counts.org_acronym_only += 1;
                 } else {
@@ -682,11 +686,11 @@ impl Plan {
             plan.identifiers.push((id, node.clone()));
         }
 
-        // assert_fact corroborates an existing triple, even without an
-        // episode. A rerun must leave the observation trail alone.
-        let mut exists = conn.prepare(
-            "SELECT EXISTS (SELECT 1 FROM fact_current
-             WHERE subject_id=?1 AND predicate='affiliated_with' AND object_id=?2)",
+        // A live positive wins over any history. Only a pair with no rows
+        // (MAX is NULL) can get a new assertion.
+        let mut affiliation = conn.prepare(
+            "SELECT MAX(polarity='positive' AND valid_to IS NULL AND invalidated_at IS NULL)
+             FROM fact WHERE subject_id=?1 AND predicate='affiliated_with' AND object_id=?2",
         )?;
         for (subject, person) in people {
             let mut targets = HashSet::new();
@@ -696,6 +700,10 @@ impl Plan {
                     Some(Some(node)) => node.clone(),
                     Some(None) => {
                         counts.ror_holder_not_org += 1;
+                        continue;
+                    }
+                    None if unresolved.contains(&id) => {
+                        counts.org_node_may_exist += 1;
                         continue;
                     }
                     None => {
@@ -716,10 +724,11 @@ impl Plan {
                 targets.insert(target);
             }
             for target in targets {
-                if exists.query_row([subject, &target], |r| r.get::<_, bool>(0))? {
-                    counts.affiliation_already_present += 1;
-                } else {
-                    plan.affiliations.push((subject.clone(), target));
+                let live: Option<bool> = affiliation.query_row([subject, &target], |r| r.get(0))?;
+                match live {
+                    Some(true) => counts.affiliation_already_present += 1,
+                    Some(false) => counts.affiliation_decided_before += 1,
+                    None => plan.affiliations.push((subject.clone(), target)),
                 }
             }
         }
@@ -945,6 +954,21 @@ mod tests {
     }
 
     #[test]
+    fn settled_domain_does_not_duplicate_an_unresolved_org() {
+        let (conn, file) = fixture();
+        org(&conn, "o", "Shared Grove");
+        person(&conn, &["quartz"]);
+        let before = conn.total_changes();
+        let result = serde_json::to_value(apply(&conn, file.path()).unwrap()).unwrap();
+        let counts = &result["written"];
+        assert_eq!(counts["org_nodes_created"], 0);
+        assert_eq!(counts["identifiers_added"], 0);
+        assert_eq!(counts["affiliation_facts_written"], 0);
+        assert_eq!(counts["org_node_may_exist"], 1);
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
     fn existing_ror_is_never_replaced_or_taken() {
         let (conn, file) = fixture();
         org(&conn, "holder", "Indigo Grove");
@@ -1044,6 +1068,62 @@ mod tests {
         assert_eq!(counts["affiliation_facts_written"], 0);
         assert_eq!(counts["affiliation_already_present"], 1);
         assert_eq!(counts["org_already_has_ror"], 1);
+    }
+
+    fn deny_affiliation(conn: &Connection, org: &str) {
+        fact::assert_negative_fact(
+            conn,
+            "p",
+            "affiliated_with",
+            Some(org),
+            None,
+            "Fixture Quill has no address there",
+            None,
+            1.0,
+            "manual",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn repeat_apply_respects_a_rejected_affiliation() {
+        let (conn, file) = fixture();
+        person(&conn, &["quartz"]);
+        apply(&conn, file.path()).unwrap();
+        let affiliation = &fact::facts_for_node(&conn, "p", 1).unwrap()[0];
+        fact::invalidate_never_true(&conn, &affiliation.uid).unwrap();
+        deny_affiliation(&conn, affiliation.object_id.as_deref().unwrap());
+        assert_affiliation_decided_before(&conn, file.path());
+    }
+
+    #[test]
+    fn a_negative_affiliation_alone_blocks_the_first_apply() {
+        let (conn, file) = fixture();
+        person(&conn, &["quartz"]);
+        org(&conn, "o", "Quartz Grove");
+        graph::upsert_identifier(&conn, "ror", "ror-a", "o", "fixture").unwrap();
+        deny_affiliation(&conn, "o");
+        assert_affiliation_decided_before(&conn, file.path());
+    }
+
+    #[test]
+    fn repeat_apply_respects_a_closed_affiliation() {
+        let (conn, file) = fixture();
+        person(&conn, &["quartz"]);
+        apply(&conn, file.path()).unwrap();
+        let affiliation = &fact::facts_for_node(&conn, "p", 1).unwrap()[0];
+        fact::close_valid_time(&conn, &affiliation.uid, None).unwrap();
+        assert_affiliation_decided_before(&conn, file.path());
+    }
+
+    fn assert_affiliation_decided_before(conn: &Connection, path: &Path) {
+        let before = conn.total_changes();
+        let result = serde_json::to_value(apply(conn, path).unwrap()).unwrap();
+        let counts = &result["written"];
+        assert_eq!(counts["affiliation_facts_written"], 0);
+        assert_eq!(counts["affiliation_decided_before"], 1);
+        assert_eq!(counts["affiliation_already_present"], 0);
+        assert_eq!(conn.total_changes(), before);
     }
 
     #[test]

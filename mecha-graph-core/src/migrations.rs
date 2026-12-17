@@ -1278,9 +1278,9 @@ END;
 "#;
 
 const V029_MAIL_DOMAIN_AFFILIATION: &str = r#"
-INSERT INTO predicate (name, description) VALUES
-    ('affiliated_with', 'Person has an email address at Org. Students and alumni can hold addresses and addresses can be stale. This does not establish employment.')
-ON CONFLICT(name) DO UPDATE SET description = excluded.description
+INSERT INTO predicate (name, description, lambda) VALUES
+    ('affiliated_with', 'Person has an email address at Org. Students and alumni can hold addresses and addresses can be stale. This does not establish employment.', 0.23)
+ON CONFLICT(name) DO UPDATE SET description = excluded.description, lambda = excluded.lambda
     WHERE predicate.description = 'auto-registered';
 
 INSERT OR IGNORE INTO node_slot
@@ -1295,16 +1295,19 @@ mod tests {
     #[test]
     fn affiliation_migrates_fresh_and_v028_stores_once() {
         crate::db::register_vec_extension();
-        for previous in [0, 28] {
+        for (previous, auto_registered) in [(0, false), (28, false), (28, true)] {
             let conn = Connection::open_in_memory().unwrap();
             conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
             apply_migrations(&conn, &MIGRATIONS[..previous]).unwrap();
+            if auto_registered {
+                crate::fact::normalize_predicate(&conn, "affiliated_with").unwrap();
+            }
             run_migrations(&conn).unwrap();
             run_migrations(&conn).unwrap();
             let count: usize = conn
                 .query_row(
                     "SELECT COUNT(*) FROM predicate p JOIN node_slot s ON s.predicate=p.name
-                 WHERE p.name='affiliated_with' AND p.inverse IS NULL
+                 WHERE p.name='affiliated_with' AND p.inverse IS NULL AND p.lambda=0.23
                    AND p.description LIKE '%students%alumni%stale%employment%'
                    AND s.node_type='person' AND s.cardinality='0-n'
                    AND EXISTS (SELECT 1 FROM _migrations WHERE version=29)",

@@ -13,13 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads. JSON includes `redirected_from` when a lookup follows a merge.
   Repairs reject the old id and report the kept id.
 - `mecha-graph org-identity --ror <PATH> [--apply] [--json]` previews
-  matches against a local ROR v2 dump. It reports active registry records,
-  planned writes and skips by reason. `--apply` adds ROR identifiers,
-  missing organisations and one `affiliated_with` fact per distinct
-  person–organisation pair in one transaction. Repeat runs skip existing
-  facts. Students and alumni can hold institutional addresses, and an
-  address can be stale. The `maildomain` extractor confirms the address
-  claim and leaves `works_at` untouched.
+  matches against a local ROR v2 dump. Both modes require an existing
+  database and report counts only. `--apply` adds ROR identifiers,
+  missing organisations and mail-domain affiliations in one transaction.
+  It skips possible duplicate organisations and their affiliations
+  (`org_node_may_exist`). Repeat runs leave live affiliations alone and
+  respect rejected or closed affiliations (`affiliation_decided_before`).
+  Students and alumni can hold institutional addresses. The `maildomain`
+  extractor confirms only the address claim and leaves `works_at` untouched.
+  Addresses can go stale, so `affiliated_with` uses the same re-verification
+  rate as `works_at` (λ = 0.23).
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.
