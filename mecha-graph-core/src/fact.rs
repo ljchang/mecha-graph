@@ -299,8 +299,10 @@ fn counts_as_new(
     method: &str,
 ) -> Result<bool> {
     let Some(eid) = episode_id else {
-        // Preserve the per-assertion count unless the method marks our own writing.
-        return Ok(!crate::episode::own_source(method));
+        // An episodeless assertion counts once unless the method is our own
+        // writing or an aggregate (a derivation is not a sighting), the same
+        // two tests `recompute_confidence` applies.
+        return Ok(!crate::episode::own_source(method) && !is_aggregate_method(method));
     };
     Ok(conn.query_row(
         &format!(
@@ -3244,6 +3246,33 @@ mod tests {
         assert_eq!(seen.observation_count, 1);
         assert!(seen.confidence > f.confidence);
         assert_eq!(crate::trust::support_for(&conn, f.id).unwrap().origins, 1);
+    }
+
+    #[test]
+    fn an_episodeless_derivation_founds_at_zero() {
+        let conn = setup();
+        for (method, count) in [
+            ("npmi", 0),
+            ("rule:fixture", 0),
+            ("agent:fixture", 0),
+            ("manual", 1),
+        ] {
+            let uid = assert_fact(
+                &conn,
+                "nadia",
+                "uses",
+                None,
+                Some(method),
+                "Uses a thing.",
+                None,
+                None,
+                0.7,
+                method,
+            )
+            .unwrap();
+            let f = get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+            assert_eq!(f.observation_count, count, "{method}");
+        }
     }
 
     #[test]

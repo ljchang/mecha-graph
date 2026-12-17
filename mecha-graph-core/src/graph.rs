@@ -2080,7 +2080,7 @@ mod tests {
             None,
             None,
             0.9,
-            "npmi",
+            "manual",
         )
         .unwrap();
         crate::fact::assert_fact(
@@ -2093,7 +2093,7 @@ mod tests {
             None,
             None,
             0.9,
-            "npmi",
+            "manual",
         )
         .unwrap();
         crate::fact::assert_fact(

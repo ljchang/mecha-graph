@@ -429,7 +429,8 @@ fn record_duplicate(conn: &Connection, fact_id: i64, c: &FactCandidate) -> Resul
         conn,
         fact_id,
         c.episode_id,
-        c.proposed_by.as_deref().unwrap_or("candidate"),
+        // No proposer is unknown, and unknown is not independent.
+        c.proposed_by.as_deref().unwrap_or("agent:unknown"),
         c.confidence,
     )
 }
