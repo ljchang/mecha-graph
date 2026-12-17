@@ -6,7 +6,7 @@ mod render;
 mod tui;
 
 use clap::{Parser, Subcommand};
-use mecha_graph_core::trust::with_evidence_status;
+use mecha_graph_core::trust::{with_evidence_status, Quotes};
 use mecha_graph_core::{
     db, embed, entity_audit, episode, eval, fact, graph, gtd, rollup, router, sources, stats,
 };
@@ -1780,7 +1780,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 for node in &matches {
                     let facts = match &as_of {
                         Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
-                        None => fact::facts_for_node(&conn, &node.id, 20)?,
+                        None => fact::facts_for_node(&conn, &node.id, 20, Quotes::PublicAndPersonal)?,
                     };
                     let pi = rollup::get_person_interaction(&conn, &node.id)?;
                     let mut item = serde_json::json!({
@@ -1826,7 +1826,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 let facts = match &as_of {
                     Some(d) => fact::facts_as_of(&conn, &node.id, d, 20, private)?,
-                    None => fact::facts_for_node(&conn, &node.id, 20)?,
+                    None => fact::facts_for_node(&conn, &node.id, 20, Quotes::PublicAndPersonal)?,
                 };
                 if !facts.is_empty() {
                     println!("facts:");
@@ -4128,7 +4128,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     // that generic review surfaces read — one schema for
                     // rule proposals, harness candidates, entity proposals
                     // and now shadow verdicts.
-                    let q = mecha_graph_core::shadow::surfaced(&conn, limit)?;
+                    let (q, _) = mecha_graph_core::shadow::surfaced_counted(&conn, limit)?;
                     let rows: Vec<serde_json::Value> = q
                         .iter()
                         .map(|s| {
@@ -4155,11 +4155,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                         ));
                     };
                     let q = mecha_graph_core::shadow::surfaced(&conn, 1000)?;
-                    let Some(s) = q.iter().find(|s| s.fact.uid == uid) else {
+                    let Some(mut s) = q.into_iter().find(|s| s.fact.uid == uid) else {
                         return Err(mecha_graph_core::Error::Other(format!(
                             "{uid} is not in the surfaced queue (decided already, or no longer triggering)"
                         )));
                     };
+                    fact::attach_evidence(&conn, [&mut s.fact], Quotes::PublicAndPersonal);
                     println!("{} {}", s.fact.statement, s.fact.evidence.label());
                     println!(
                         "

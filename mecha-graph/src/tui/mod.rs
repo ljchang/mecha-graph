@@ -12,6 +12,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use mecha_graph_core::rusqlite::Connection;
+use mecha_graph_core::trust::Quotes;
 use mecha_graph_core::{entity_audit, episode, fact, graph, gtd, precheck, rollup, router, stats};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -1046,7 +1047,7 @@ impl App {
     }
 
     fn reload_shadow(&mut self) -> mecha_graph_core::Result<()> {
-        self.review.shadow = mecha_graph_core::shadow::surfaced(
+        (self.review.shadow, _) = mecha_graph_core::shadow::surfaced_counted(
             &self.conn,
             mecha_graph_core::shadow::DEFAULT_SURFACE_LIMIT,
         )?;
@@ -1249,7 +1250,7 @@ impl App {
         self.entity.summary = mecha_graph_core::context::get_node_context(&self.conn, node_id)?
             .map(|c| c.summary)
             .filter(|s| !s.is_empty());
-        self.entity.facts = fact::facts_for_node(&self.conn, node_id, 200)?;
+        self.entity.facts = fact::facts_for_node(&self.conn, node_id, 200, Quotes::Omit)?;
         self.entity.episodes = episode::episodes_for_node(&self.conn, node_id, 30)?;
         self.entity.list.select(if self.entity.facts.is_empty() {
             None
@@ -1274,7 +1275,7 @@ impl App {
     fn refresh_entity(&mut self) -> mecha_graph_core::Result<()> {
         if let Some(node) = &self.entity.node {
             let id = node.id.clone();
-            self.entity.facts = fact::facts_for_node(&self.conn, &id, 200)?;
+            self.entity.facts = fact::facts_for_node(&self.conn, &id, 200, Quotes::Omit)?;
             let len = self.entity.facts.len();
             let sel = self.entity.list.selected().unwrap_or(0);
             self.entity.list.select(if len == 0 {
@@ -2382,16 +2383,7 @@ fn handle_search(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph
                     },
                     _ => {
                         app.search.detail = Some(DetailState {
-                            base: format!(
-                                "{}\n{}\nkind: {} · id: {}",
-                                item.text,
-                                item.evidence
-                                    .as_ref()
-                                    .map(|ev| ev.label())
-                                    .unwrap_or_default(),
-                                item.kind,
-                                item.id
-                            ),
+                            base: format!("{}\nkind: {} · id: {}", item.text, item.kind, item.id),
                             episode_id: None,
                             anns: vec![],
                             annotate: None,
@@ -4516,6 +4508,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aggregate_detail_puts_metadata_on_the_next_line() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        let mut app = new_app(conn, Default::default());
+        let mut results = pack(None);
+        results.items.push(router::PackItem {
+            kind: "aggregate".into(),
+            id: "note".into(),
+            text: "Two notes".into(),
+            score: 2.0,
+            occurred_at: None,
+            valid_from: None,
+            source: None,
+            tags: vec![],
+            tier: None,
+            evidence: None,
+        });
+        app.search.pack = Some(results);
+        app.search.list.select(Some(0));
+        handle_search(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(
+            app.search.detail.unwrap().base,
+            "Two notes\nkind: aggregate · id: note"
+        );
+    }
+
+    #[test]
     fn entity_fact_row_shows_tier_without_quote() {
         let conn = mecha_graph_core::db::open_memory().unwrap();
         graph::upsert_node(&conn, &graph::Node::new("kiln", "topic", "Kilnfixture")).unwrap();
@@ -4532,8 +4550,13 @@ mod tests {
             "llm",
         )
         .unwrap();
+        // Only the quote scan needs candidates. Tier-only reads must still work.
+        conn.execute_batch("DROP TABLE fact_candidate").unwrap();
         let mut app = new_app(conn, Default::default());
         app.open_entity("kiln").unwrap();
+        assert!(!app.entity.facts[0].evidence_off);
+        app.refresh_entity().unwrap();
+        assert!(!app.entity.facts[0].evidence_off);
         app.entity.facts[0].evidence.quote = Some("Sample excerpt".into());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
         let frame = terminal

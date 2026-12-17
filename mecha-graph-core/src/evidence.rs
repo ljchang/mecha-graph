@@ -350,14 +350,14 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
         0 => match trust::structured_extractor(extractor) {
             Some("attendee") => Known("calendar_attendee"),
             Some(name) => Known(name),
+            None if extractor == "reflect" => Known("reflect"),
+            None if extractor == "npmi" => Known("npmi"),
+            _ if row.get::<_, bool>("verified")? => Known("human_accepted"),
             None if extractor == crate::gtd::TASK_AGENT
                 && matches!(predicate, "about" | "waiting_on") =>
             {
                 Known("agent_task")
             }
-            None if extractor == "reflect" => Known("reflect"),
-            None if extractor == "npmi" => Known("npmi"),
-            _ if row.get::<_, bool>("verified")? => Known("human_accepted"),
             _ => Undetermined(
                 "No matching candidate, user verification or recognized direct extractor.",
             ),
@@ -941,6 +941,24 @@ mod tests {
         assert_eq!(w["affiliation_differs"], 1);
         assert_eq!(w["affiliation_none"], 2);
         assert!(!report.to_string().contains("hidden-"));
+    }
+
+    #[test]
+    fn owner_verified_task_link_routes_to_human_accepted() {
+        use crate::gtd;
+        let conn = fixture();
+        let task = gtd::create_task(&conn, "Inspect widget", None, None, None).unwrap();
+        gtd::add_task_about(&conn, &task, "Widgetxyz", gtd::TASK_AGENT).unwrap();
+        assert_eq!(report(&conn).unwrap().routes["agent_task"].reviewed, 1);
+        let id = conn
+            .query_row("SELECT id FROM fact WHERE predicate='about'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        fact::record_observation(&conn, id, None, "verified", "user", None).unwrap();
+        let r = report(&conn).unwrap();
+        assert!(!r.routes.contains_key("agent_task"));
+        assert_eq!(r.routes["human_accepted"].reviewed, 1);
     }
 
     #[test]

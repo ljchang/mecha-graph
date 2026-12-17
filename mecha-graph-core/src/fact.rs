@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::{new_uid, now};
+use crate::trust::Quotes;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -1093,10 +1094,10 @@ pub fn supersede_fact(conn: &Connection, uid: &str, valid_to: Option<&str>) -> R
 }
 
 /// Enrich a whole projection together, including fact-backed review rows.
-pub(crate) fn attach_evidence<'a>(
+pub fn attach_evidence<'a>(
     conn: &Connection,
     facts: impl IntoIterator<Item = &'a mut Fact>,
-    policy: crate::trust::Quotes,
+    policy: Quotes,
 ) {
     let facts: Vec<_> = facts.into_iter().collect();
     let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
@@ -1160,7 +1161,12 @@ pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
 ///
 /// Measure and rerank up to three times the requested limit in the
 /// original SQL order. A negative limit keeps SQLite's unlimited read.
-pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Vec<Fact>> {
+pub fn facts_for_node(
+    conn: &Connection,
+    node_id: &str,
+    limit: i64,
+    quotes: Quotes,
+) -> Result<Vec<Fact>> {
     let mut stmt = conn.prepare_cached(
         "SELECT f.* FROM fact f
          WHERE (f.subject_id = ?1 OR f.object_id = ?1)
@@ -1178,7 +1184,7 @@ pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Ve
     let mut facts = stmt
         .query_map(params![node_id, limit.saturating_mul(3)], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    attach_evidence(conn, &mut facts, crate::trust::Quotes::PublicAndPersonal);
+    attach_evidence(conn, &mut facts, quotes);
     let mut hits: Vec<_> = facts
         .into_iter()
         .map(|f| {
@@ -3045,7 +3051,7 @@ mod tests {
         .unwrap();
         assert_eq!(uid1, uid2);
 
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].observation_count, 2);
         // V011 posterior: prior (7,3) from founding declared 0.7 (no class
@@ -3712,7 +3718,7 @@ mod tests {
         )
         .unwrap();
 
-        let shown = facts_for_node(&conn, "person-a", 10).unwrap();
+        let shown = facts_for_node(&conn, "person-a", 10, Quotes::Omit).unwrap();
         assert_eq!(
             shown.len(),
             2,
@@ -3747,7 +3753,12 @@ mod tests {
             )
             .unwrap();
         supersede_fact(&conn, &neg_uid, None).unwrap();
-        assert_eq!(facts_for_node(&conn, "person-a", 10).unwrap().len(), 1);
+        assert_eq!(
+            facts_for_node(&conn, "person-a", 10, Quotes::Omit)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -4080,7 +4091,7 @@ mod tests {
             "llm",
         )
         .unwrap();
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts[0].predicate, "works_on", "alias must normalize");
     }
 
@@ -4118,7 +4129,7 @@ mod tests {
         .unwrap();
 
         // Current: only Aim 3.
-        let current = facts_for_node(&conn, "nadia", 10).unwrap();
+        let current = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].object_id.as_deref(), Some("aim3"));
 
@@ -4171,10 +4182,12 @@ mod tests {
         let cid = propose_fact(&conn, &proposed, "agent:hermes", None).unwrap();
 
         // Nothing lands in fact until accepted.
-        assert!(facts_for_node(&conn, "nadia", 10).unwrap().is_empty());
+        assert!(facts_for_node(&conn, "nadia", 10, Quotes::Omit)
+            .unwrap()
+            .is_empty());
 
         accept_candidate(&conn, cid).unwrap();
-        let facts = facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = facts_for_node(&conn, "nadia", 10, Quotes::Omit).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].object_id.as_deref(), Some("aim2"));
         // Tags flow through acceptance and are queryable.

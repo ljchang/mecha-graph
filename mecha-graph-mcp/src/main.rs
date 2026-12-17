@@ -5,7 +5,7 @@
 //! prose. Agent fact proposals always go through fact_candidate.
 
 use mecha_graph_core::rusqlite::Connection;
-use mecha_graph_core::trust::with_evidence_status;
+use mecha_graph_core::trust::{with_evidence_status, Quotes};
 use mecha_graph_core::{context, db, embed, episode, fact, graph, gtd, rollup, router};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -165,7 +165,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_timeline",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "Bi-temporal history for an entity, including superseded facts and episode timeline.",
+            "description": "Bi-temporal history for an entity, including superseded facts and episode timeline. Set `include_private` to true to include private facts and episodes (default false).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -592,7 +592,7 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
     // `facts_for_node` drops a task's `about` pointing at this node for every
     // caller, so there is nothing to opt into here — see its doc for why the
     // rule is scoped by predicate rather than by caller.
-    let facts = fact::facts_for_node(conn, &node.id, 25)?;
+    let facts = fact::facts_for_node(conn, &node.id, 25, Quotes::PublicAndPersonal)?;
     let evidence_off = facts.iter().any(|f| f.evidence_off);
     let facts: Vec<Value> = facts
         .into_iter()
@@ -3163,7 +3163,7 @@ mod tests {
         // The SHARED reader, which the context pack, the boot digest, the TUI
         // and `mecha-graph entity` all use. Scoping the fix to one caller left
         // those four showing a block that was entirely her to-do titles.
-        let shared = mecha_graph_core::fact::facts_for_node(&conn, "p-nadia", 25).unwrap();
+        let shared = fact::facts_for_node(&conn, "p-nadia", 25, Quotes::Omit).unwrap();
         assert!(
             shared.iter().all(|f| f.predicate != "about"),
             "the fix reaches every caller, not just kg_entity"
@@ -3315,6 +3315,21 @@ mod serving_tests {
         let unknown = search("Absent Fixture");
         assert_eq!(unknown["items"], json!([]));
         assert_eq!(unknown["unresolved"], json!(["Absent Fixture"]));
+    }
+
+    #[test]
+    fn timeline_description_mentions_private_opt_in() {
+        let tools = tool_definitions();
+        let timeline = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "kg_timeline")
+            .unwrap();
+        assert!(timeline["description"]
+            .as_str()
+            .unwrap()
+            .contains("include_private"));
     }
 
     #[test]

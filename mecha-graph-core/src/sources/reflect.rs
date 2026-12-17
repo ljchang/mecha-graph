@@ -560,7 +560,9 @@ mod tests {
             "SELECT COUNT(*) FROM nodes WHERE node_type='person' AND canonical_name='iris calder'",
             [], |q| q.get(0)).unwrap();
         assert_eq!(persons, 1, "no duplicate Iris");
-        let iris_facts = crate::fact::facts_for_node(&conn, &existing.id, 10).unwrap();
+        let iris_facts =
+            crate::fact::facts_for_node(&conn, &existing.id, 10, crate::trust::Quotes::Omit)
+                .unwrap();
         assert!(
             iris_facts.iter().any(|f| f.predicate == "works_at"),
             "Westfield works_at fact"

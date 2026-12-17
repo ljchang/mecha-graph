@@ -1070,7 +1070,8 @@ mod tests {
         let (conn, file) = fixture();
         person(&conn, &["tree", "quartz", "indigo", "indigo"]);
         apply(&conn, file.path()).unwrap();
-        let affiliations = fact::facts_for_node(&conn, "p", 10).unwrap();
+        let affiliations =
+            fact::facts_for_node(&conn, "p", 10, crate::trust::Quotes::Omit).unwrap();
         assert_eq!(affiliations.len(), 2);
         for (id, name) in [("ror-a", "Quartz Grove"), ("ror-b", "Indigo Grove")] {
             let node = graph::get_node_by_identifier(&conn, "ror", id)
@@ -1125,7 +1126,12 @@ mod tests {
                 .id,
             "o"
         );
-        assert_eq!(fact::facts_for_node(&conn, "o", 10).unwrap().len(), 2);
+        assert_eq!(
+            fact::facts_for_node(&conn, "o", 10, crate::trust::Quotes::Omit)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -1174,7 +1180,8 @@ mod tests {
         let (conn, file) = fixture();
         person(&conn, &["quartz"]);
         apply(&conn, file.path()).unwrap();
-        let affiliation = &fact::facts_for_node(&conn, "p", 1).unwrap()[0];
+        let affiliation =
+            &fact::facts_for_node(&conn, "p", 1, crate::trust::Quotes::Omit).unwrap()[0];
         fact::invalidate_never_true(&conn, &affiliation.uid).unwrap();
         deny_affiliation(&conn, affiliation.object_id.as_deref().unwrap());
         assert_affiliation_decided_before(&conn, file.path());
@@ -1195,7 +1202,8 @@ mod tests {
         let (conn, file) = fixture();
         person(&conn, &["quartz"]);
         apply(&conn, file.path()).unwrap();
-        let affiliation = &fact::facts_for_node(&conn, "p", 1).unwrap()[0];
+        let affiliation =
+            &fact::facts_for_node(&conn, "p", 1, crate::trust::Quotes::Omit).unwrap()[0];
         fact::close_valid_time(&conn, &affiliation.uid, None).unwrap();
         assert_affiliation_decided_before(&conn, file.path());
     }
@@ -1261,7 +1269,7 @@ mod tests {
         let org = graph::get_node_by_identifier(&conn, "ror", "r2")
             .unwrap()
             .unwrap();
-        let facts = fact::facts_for_node(&conn, "p", 10).unwrap();
+        let facts = fact::facts_for_node(&conn, "p", 10, crate::trust::Quotes::Omit).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].object_id.as_ref(), Some(&org.id));
     }

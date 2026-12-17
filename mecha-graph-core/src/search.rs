@@ -933,6 +933,42 @@ mod serving_tests {
     }
 
     #[test]
+    fn surfaced_counted_measures_only_the_returned_page() {
+        use crate::trust::{Tier, MEASURED_FACTS};
+        let conn = fixture();
+        for value in ["clay", "glaze", "slip"] {
+            add(&conn, value, Some(1), "llm");
+            add(&conn, value, Some(2), "llm");
+        }
+        conn.execute_batch(
+            "UPDATE fact SET tier='shadow';
+             INSERT INTO retrieval_touch (kind, ref_id, touches, first_at, last_at)
+             SELECT 'fact', uid, 1, datetime('now'), datetime('now') FROM fact",
+        )
+        .unwrap();
+        MEASURED_FACTS.set(0);
+        let (page, total) = crate::shadow::surfaced_counted(&conn, 2).unwrap();
+        assert_eq!((page.len(), total), (2, 3));
+        assert_eq!(MEASURED_FACTS.get(), page.len());
+        for row in page {
+            assert_eq!(row.fact.evidence.evidence_tier, Tier::Repeated);
+            assert_eq!(row.fact.evidence.quote.as_deref(), Some("Clay test one"));
+        }
+    }
+
+    #[test]
+    fn context_charges_the_tier_once_and_includes_the_quote() {
+        let conn = fixture();
+        add(&conn, "glaze", Some(1), "llm");
+        // Four tokens for the labeled line and three for the quote.
+        let ctx = crate::context::assemble_context(&conn, "fixture", 25).unwrap();
+        assert_eq!(ctx.facts, ["glaze [unverified]"]);
+        assert_eq!(ctx.fact_evidence[0].quote.as_deref(), Some("Clay test one"));
+        let small = crate::context::assemble_context(&conn, "fixture", 20).unwrap();
+        assert!(small.truncated && small.facts.is_empty());
+    }
+
+    #[test]
     fn node_reranking_measures_at_most_three_times_the_limit() {
         let conn = fixture();
         for i in 0..3 {
@@ -942,14 +978,19 @@ mod serving_tests {
         conn.execute("UPDATE fact SET weight=0.95 WHERE uid=?1", [&fourth])
             .unwrap();
         assert_ne!(
-            fact::facts_for_node(&conn, "fixture", 1).unwrap()[0].uid,
+            fact::facts_for_node(&conn, "fixture", 1, crate::trust::Quotes::Omit).unwrap()[0].uid,
             fourth
         );
         assert_eq!(
-            fact::facts_for_node(&conn, "fixture", 2).unwrap()[0].uid,
+            fact::facts_for_node(&conn, "fixture", 2, crate::trust::Quotes::Omit).unwrap()[0].uid,
             fourth
         );
-        assert_eq!(fact::facts_for_node(&conn, "fixture", -1).unwrap().len(), 4);
+        assert_eq!(
+            fact::facts_for_node(&conn, "fixture", -1, crate::trust::Quotes::Omit)
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[test]

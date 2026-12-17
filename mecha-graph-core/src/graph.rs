@@ -2123,7 +2123,8 @@ mod tests {
             .unwrap();
         }
         merge_nodes(&conn, "keep", "dup").unwrap();
-        let facts = crate::fact::facts_for_node(&conn, "keep", 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, "keep", 20, crate::trust::Quotes::Omit).unwrap();
         let member = facts.iter().find(|f| f.predicate == "member_of").unwrap();
         assert_eq!(member.observation_count, 1);
         let trail = crate::fact::observations_for_fact(&conn, &member.uid).unwrap();
@@ -2187,7 +2188,8 @@ mod tests {
         merge_nodes(&conn, &keep.id, &dup.id).unwrap();
 
         assert!(get_node(&conn, &dup.id).unwrap().is_none());
-        let facts = crate::fact::facts_for_node(&conn, &keep.id, 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, &keep.id, 20, crate::trust::Quotes::Omit).unwrap();
         let member = facts.iter().find(|f| f.predicate == "member_of").unwrap();
         assert_eq!(
             member.observation_count, 2,
@@ -2892,7 +2894,8 @@ mod tests {
 
         merge_nodes(&conn, &keep.id, &dup.id).unwrap();
 
-        let facts = crate::fact::facts_for_node(&conn, &keep.id, 20).unwrap();
+        let facts =
+            crate::fact::facts_for_node(&conn, &keep.id, 20, crate::trust::Quotes::Omit).unwrap();
         let positive = facts
             .iter()
             .find(|f| f.predicate == "works_at" && f.polarity == "positive")

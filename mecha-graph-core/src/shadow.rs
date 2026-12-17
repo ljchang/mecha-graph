@@ -55,10 +55,16 @@ pub fn surfaced_counted(conn: &Connection, limit: usize) -> Result<(Vec<Surfaced
     let mut all = surfaced(conn, usize::MAX)?;
     let total = all.len();
     all.truncate(limit);
+    fact::attach_evidence(
+        conn,
+        all.iter_mut().map(|s| &mut s.fact),
+        crate::trust::Quotes::PublicAndPersonal,
+    );
     Ok((all, total))
 }
 
 /// The live shadow facts a human should look at now, most urgent first.
+/// Bare rows for counting and selection. Use [`surfaced_counted`] to serve a page with evidence.
 pub fn surfaced(conn: &Connection, limit: usize) -> Result<Vec<SurfacedFact>> {
     // Trigger 1: contradiction with a reviewed fact. The predicate list
     // is precheck's — one notion of single-valued, not two.
@@ -156,11 +162,6 @@ pub fn surfaced(conn: &Connection, limit: usize) -> Result<Vec<SurfacedFact>> {
             .then_with(|| a.fact.uid.cmp(&b.fact.uid))
     });
     out.truncate(limit);
-    fact::attach_evidence(
-        conn,
-        out.iter_mut().map(|s| &mut s.fact),
-        crate::trust::Quotes::PublicAndPersonal,
-    );
     Ok(out)
 }
 
@@ -264,7 +265,9 @@ mod tests {
         let served = mint(&conn, "Ada", "works_on", None, "Ada charts the reef survey");
         touch(&conn, &served, 2);
 
+        crate::trust::MEASURED_FACTS.set(0);
         let q = surfaced(&conn, 10).unwrap();
+        assert_eq!(crate::trust::MEASURED_FACTS.get(), 0);
         let uids: Vec<&str> = q.iter().map(|s| s.fact.uid.as_str()).collect();
         assert_eq!(uids, vec![contra.as_str(), served.as_str()]);
         assert!(q[0].reasons[0].starts_with("contradicts a reviewed fact"));

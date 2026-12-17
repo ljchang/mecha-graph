@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(due.as_deref(), Some("2026-08-07"));
 
         // waiting_on Nadia + originated_in episode.
-        let facts = fact::facts_for_node(&conn, &task_id, 10).unwrap();
+        let facts = fact::facts_for_node(&conn, &task_id, 10, crate::trust::Quotes::Omit).unwrap();
         assert!(facts.iter().any(|f| f.predicate == "waiting_on"));
         assert!(facts.iter().any(|f| f.predicate == "originated_in"));
     }

@@ -113,7 +113,14 @@ pub(crate) struct Measures {
     pub days: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEASURED_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn measure(sightings: &[Sighting], extractor: &str) -> Measures {
+    #[cfg(test)]
+    MEASURED_FACTS.set(MEASURED_FACTS.get() + 1);
     let mut episodes = HashSet::new();
     let mut days = HashSet::new();
     let mut origins = HashSet::new();
@@ -356,7 +363,7 @@ fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashM
 
 /// Surfaces outside the quote budget request tiers only.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Quotes {
+pub enum Quotes {
     Omit,
     PublicAndPersonal,
     IncludePrivate,

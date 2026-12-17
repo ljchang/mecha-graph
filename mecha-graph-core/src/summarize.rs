@@ -82,7 +82,12 @@ pub fn summary_evidence(conn: &Connection, node_id: &str) -> Result<Option<Strin
         ));
     }
 
-    let facts = crate::fact::facts_for_node(conn, node_id, SUMMARY_MAX_FACTS as i64)?;
+    let facts = crate::fact::facts_for_node(
+        conn,
+        node_id,
+        SUMMARY_MAX_FACTS as i64,
+        crate::trust::Quotes::PublicAndPersonal,
+    )?;
     if !facts.is_empty() {
         out.push_str("\nKnown facts:\n");
         for f in &facts {

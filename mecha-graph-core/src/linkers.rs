@@ -628,7 +628,7 @@ mod tests {
 
         let n = link_npmi(&conn).unwrap();
         assert!(n >= 1);
-        let facts = fact::facts_for_node(&conn, "nadia", 10).unwrap();
+        let facts = fact::facts_for_node(&conn, "nadia", 10, crate::trust::Quotes::Omit).unwrap();
         // Pair is ordered lexicographically: (aim2, nadia).
         let to_aim2 = facts
             .iter()
