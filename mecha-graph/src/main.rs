@@ -310,11 +310,14 @@ enum Command {
     Stats,
     /// Read-only counts of fact origins, corroboration, queue age and human verdicts
     Evidence,
-    /// Dry run of exact organisation and mail domain matches against active ROR records
+    /// Match organisations and mail domains against active ROR records (dry run by default)
     OrgIdentity {
         /// Local ROR v2 JSON dump supplied by the operator
         #[arg(long, value_name = "PATH")]
         ror: PathBuf,
+        /// Add ROR identifiers, missing organisations and mail-domain affiliations
+        #[arg(long)]
+        apply: bool,
     },
     /// Review pending fact candidates
     Review {
@@ -1450,10 +1453,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         _ => {}
     }
 
-    let conn = if matches!(cli.command, Command::Evidence | Command::OrgIdentity { .. }) {
-        db::open_read_only(&db_path)?
-    } else {
-        db::open(&db_path)?
+    let conn = match cli.command {
+        Command::Evidence | Command::OrgIdentity { apply: false, .. } => {
+            db::open_read_only(&db_path)?
+        }
+        Command::OrgIdentity { apply: true, .. } => db::open_existing(&db_path)?,
+        _ => db::open(&db_path)?,
     };
 
     match cli.command {
@@ -1967,8 +1972,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         }
 
-        Command::OrgIdentity { ror } => {
-            let report = mecha_graph_core::orgid::report(&conn, &ror)?;
+        Command::OrgIdentity { ror, apply } => {
+            let report = if apply {
+                mecha_graph_core::orgid::apply(&conn, &ror)?
+            } else {
+                mecha_graph_core::orgid::report(&conn, &ror)?
+            };
             if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -4882,6 +4891,36 @@ mod tests {
     }
 
     #[test]
+    fn org_identity_apply_opens_a_writable_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let ror = dir.path().join("fixture.json");
+        std::fs::write(
+            &ror,
+            r#"[{"id":"fixture","status":"active",
+            "names":[{"value":"Quartz Grove","types":["ror_display"]}]}]"#,
+        )
+        .unwrap();
+        let conn = db::open(&path).unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("o", "org", "Quartz Grove")).unwrap();
+        let cli = Cli::try_parse_from([
+            "mecha-graph",
+            "--db",
+            path.to_str().unwrap(),
+            "org-identity",
+            "--ror",
+            ror.to_str().unwrap(),
+            "--apply",
+            "--text",
+        ])
+        .unwrap();
+        run(cli).unwrap();
+        assert!(graph::get_node_by_identifier(&conn, "ror", "fixture")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn org_identity_does_not_create_a_missing_database() {
         let db = std::env::temp_dir().join(format!("missing-{}.db", uuid::Uuid::new_v4()));
         let cli = Cli::try_parse_from([
@@ -4899,14 +4938,39 @@ mod tests {
         assert!(!db.exists());
     }
 
+    #[test]
+    fn org_identity_apply_does_not_create_a_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let ror = dir.path().join("fixture.json");
+        std::fs::write(&ror, "[]").unwrap();
+        for path in ["fixture.db", "missing/fixture.db"] {
+            let db = dir.path().join(path);
+            let cli = Cli::try_parse_from([
+                "mecha-graph",
+                "--db",
+                db.to_str().unwrap(),
+                "org-identity",
+                "--ror",
+                ror.to_str().unwrap(),
+                "--apply",
+                "--text",
+            ])
+            .unwrap();
+            assert!(matches!(run(cli), Err(mecha_graph_core::Error::Db(_))));
+            assert!(!db.exists());
+        }
+        assert!(!dir.path().join("missing").exists());
+    }
+
     /// A record with no host cannot disagree with a mail domain, and a string
     /// a record types as an acronym is never its name, whatever else it is.
     #[test]
     fn org_identity_keeps_missing_hosts_and_acronyms_apart() {
         let conn = mecha_graph_core::db::open_memory().unwrap();
-        let ror = std::env::temp_dir().join(format!("fixture-dump-{}.json", uuid::Uuid::new_v4()));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ror = file.path();
         std::fs::write(
-            &ror,
+            ror,
             r#"[
               {"id":"r1","status":"active","names":[{"value":"Harbor Lab","types":["ror_display","label"]}]},
               {"id":"r2","status":"active","names":[{"value":"WFX","types":["acronym","ror_display"]}]},
@@ -4937,10 +5001,9 @@ mod tests {
             "manual",
         )
         .unwrap();
-        let o = mecha_graph_core::orgid::report(&conn, &ror)
+        let o = mecha_graph_core::orgid::report(&conn, ror)
             .unwrap()
             .org_nodes;
-        std::fs::remove_file(&ror).unwrap();
         assert_eq!((o.unique, o.acronym_only), (1, 2));
         assert_eq!(o.unique_with_people_domains, 1);
         assert_eq!(
@@ -4953,8 +5016,9 @@ mod tests {
     }
 
     #[test]
-    fn org_identity_counts_only_in_both_formats_without_writes() {
-        let path = std::env::temp_dir().join(format!("hidden-dump-{}.json", uuid::Uuid::new_v4()));
+    fn org_identity_preview_and_apply_show_only_counts_in_both_formats() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
         let cli = Cli::try_parse_from([
             "mecha-graph",
             "org-identity",
@@ -4963,7 +5027,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        let Command::OrgIdentity { ror } = cli.command else {
+        let Command::OrgIdentity { ror, .. } = cli.command else {
             panic!()
         };
         assert!(cli.json);
@@ -5129,10 +5193,14 @@ mod tests {
         let before = conn.total_changes();
         let report = mecha_graph_core::orgid::report(&conn, &ror).unwrap();
         assert_eq!(conn.total_changes(), before);
-        std::fs::remove_file(&ror).unwrap();
         let text = render::render_org_identity(&report, &render::Style { enabled: false });
         let json = serde_json::to_string_pretty(&report).unwrap();
-        for output in [&text, &json] {
+        let applied = mecha_graph_core::orgid::apply(&conn, &ror).unwrap();
+        let applied_text = render::render_org_identity(&applied, &render::Style { enabled: false });
+        let applied_json = serde_json::to_string_pretty(&applied).unwrap();
+        assert_eq!(applied_text, text.replace("would_write", "written    "));
+        assert_eq!(applied_json, json.replace("would_write", "written"));
+        for output in [&text, &json, &applied_text, &applied_json] {
             let lower = output.to_lowercase();
             for marker in [
                 "private",
@@ -5168,6 +5236,15 @@ mod tests {
             }
         }
         let expected = serde_json::json!({
+            "registry_records":4,
+            "would_write":{
+                "identifiers_added":1, "org_nodes_created":0, "affiliation_facts_written":4,
+                "org_already_has_ror":2, "ror_held_by_another_node":2, "affiliation_already_present":0,
+                "affiliation_decided_before":0, "org_node_may_exist":7,
+                "org_no_match":1, "org_acronym_only":1, "org_unresolved":1, "org_domain_disagrees":0,
+                "domain_no_match":1, "domain_unresolved":0, "domain_conflict":1,
+                "ror_holder_not_org":0, "missing_display_name":0
+            },
             "org_nodes": {
                 "total":8, "already_keyed":3, "unique":3, "ambiguous":3, "acronym_only":1, "none":1,
                 "unique_with_people_domains":2, "unique_and_domain_agrees":1, "unique_and_domain_disagrees":1,
@@ -5199,7 +5276,7 @@ mod tests {
             expected
         );
         let mut tables = text.split("\n\n");
-        for section in ["org_nodes", "text_employers", "mail_domains"] {
+        for section in ["org_nodes", "text_employers", "mail_domains", "would_write"] {
             let mut lines = tables.next().unwrap().lines();
             assert!(lines.next().unwrap().starts_with(section));
             let mut rows = expected[section].as_object().unwrap().clone();
@@ -5220,6 +5297,14 @@ mod tests {
             }
             assert!(rows.is_empty());
         }
+        assert_eq!(
+            tables
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["registry_records", "4"]
+        );
         assert_eq!(tables.next().unwrap().trim(), report.notes.join(" "));
         assert!(tables.next().is_none());
     }

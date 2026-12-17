@@ -809,6 +809,7 @@ dependencies = [
  "mecha-graph-core",
  "ratatui",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 

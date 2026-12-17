@@ -12,10 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saved node ids now resolve after a merge in CLI `entity` and MCP entity
   reads. JSON includes `redirected_from` when a lookup follows a merge.
   Repairs reject the old id and report the kept id.
-- `mecha-graph org-identity --ror <PATH> [--json]` counts exact matches for
-  organisations, text employers and institutional mail domains against a
-  ROR v2 dump supplied by the operator from outside the repo. This read-only
-  dry run writes nothing.
+- `mecha-graph org-identity --ror <PATH> [--apply] [--json]` previews
+  matches against a local ROR v2 dump. Both modes require an existing
+  database and report counts only. `--apply` adds ROR identifiers,
+  missing organisations and mail-domain affiliations in one transaction.
+  It skips possible duplicate organisations and their affiliations
+  (`org_node_may_exist`). Repeat runs leave live affiliations alone and
+  respect rejected or closed affiliations (`affiliation_decided_before`).
+  Students and alumni can hold institutional addresses. The `maildomain`
+  extractor confirms only the address claim and leaves `works_at` untouched.
+  Addresses can go stale, so `affiliated_with` uses the same re-verification
+  rate as `works_at` (λ = 0.23).
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.
@@ -30,8 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a future check and how often email and URL domains agree by evidence tier.
   This read-only section reports counts only.
 - `kg_upsert` marks a fact whose `source` names a structured importer
-  (`attendee`, `cv`, `manual`) as an agent's (`agent:<name>`), so a caller's
-  label cannot stand in for a structured source.
+  (`attendee`, `cv`, `manual`, `maildomain`) as an agent's (`agent:<name>`),
+  so a caller's label cannot stand in for a structured source.
 - `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
   over anything the caller sent. The evidence tiers give a stamped episode
   no credit as a sighting, whatever `source` the caller named. Episodes

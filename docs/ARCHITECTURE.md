@@ -109,7 +109,9 @@ both, embed the sentence, walk the triple.
 - `observation_count` accumulates corroboration: re-asserting an existing
   live fact bumps the count instead of duplicating. Re-observation is
   evidence.
-- Every fact points at the episode it came from.
+- Episode-backed facts cite their source episode. A structured assertion
+  from a node identifier, such as a mail-domain affiliation, records its
+  extractor and observation without inventing an episode.
 - **Beliefs have a polarity.** A negative fact ("Nadia does *not* work
   at NYU") is rejection memory: it records that something was asked and
   answered, so nothing re-proposes it. Traversal (`fact_current`, the
@@ -229,13 +231,52 @@ Aggregate derivations provide no sightings, and neither does an episode
 whose source marks it as agent or probe writing (`episode::own_source`).
 Computed tiers never change acceptance, serving, ranking or expiry.
 
-`mecha-graph org-identity --ror <PATH> [--json]` is a read-only dry run that
-writes nothing. The operator supplies a ROR v2 JSON dump from outside the
-repo. The command streams active records into memory and opens the graph
-with `db::open_read_only`. It counts exact normalised name and alias matches
-for organisations and live text employers, then checks institutional mail
-domains using the same whole-label rule as `evidence`. Acronyms alone never
-match. Both formats print only counts and fixed labels.
+`mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
+operator-supplied ROR v2 dump and counts distinct active registry ids.
+Both modes require an existing database. The default opens the graph with
+`db::open_read_only` and reports `would_write`. With `--apply`,
+`db::open_existing` runs migrations and the same planner reads and writes
+in one transaction. Both formats show only counts and fixed labels. The
+match counts describe the graph before any changes.
+
+An exact normalised name or alias can identify an organisation. Acronyms
+alone never qualify. If several records match, the planner checks the
+institutional mail domains of people with live `works_at` links to that
+node. One agreeing candidate suffices. For several candidates, a unique
+exact host or a single common ancestor among the candidates settles the
+match, unless the two rules disagree. Text employers contribute only to
+the report. Existing ROR keys stay put. When unkeyed nodes compete for
+one id, the first in node id order gets it and the others count as
+`ror_held_by_another_node`. Merging them is a separate decision.
+
+The `mail_domains` report still counts people across all their addresses.
+For affiliations the planner resolves each institutional domain separately,
+using the same whole-label matching and tie breakers. It reuses the org
+holding the ROR id, including one keyed in this plan. If no node holds the
+id and it is a name or alias candidate of any existing org node (unresolved,
+keyed to another record, or keyed in this plan), or an existing org node is
+named by the record's display name or one of its acronyms, the planner skips
+both node creation and affiliation and counts the pair under
+`org_node_may_exist`. A unique name does not key a node whose own people
+(through `works_at`) write only from hosts the record does not have
+(`org_domain_disagrees`). Registering `affiliated_with` also puts it in the
+extraction grammar, which lists every predicate; an extracted affiliation is
+an ordinary candidate from extractor `llm` and gets no structured standing. Otherwise it creates the missing org with the registry
+display name (falling back to a label) and no extra aliases.
+
+The planner checks all `affiliated_with` rows in `fact` for each person–org
+pair. A live positive counts as `affiliation_already_present` even if older
+rows exist. With no live positive, any negative, invalidated or closed row
+counts as `affiliation_decided_before`. Only pairs with no history reach
+`fact::assert_fact`, so reruns add no observations and respect prior decisions.
+
+The structured `maildomain` extractor confirms only the address claim
+`affiliated_with`. Students and alumni can have institutional addresses,
+and an address can be stale. V029 sets the annual change rate to 0.23 for
+new and auto-registered `affiliated_with` predicates, matching the
+re-verification rate for `works_at`. The command never changes or corroborates
+`works_at`. A local alias that would redirect an affiliation to another
+predicate stops the operation before any graph writes.
 
 The agent write door, `kg_upsert` in `mecha-graph-mcp/src/main.rs`, adds two
 guards. Every episode it writes gets `meta.via = "kg_upsert"`

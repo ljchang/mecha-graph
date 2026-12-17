@@ -4,7 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::migrations;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
@@ -68,7 +68,7 @@ pub fn resolve_key(db_path: &Path) -> Option<String> {
 /// Open an existing store without changing its journal mode or running migrations.
 pub fn open_read_only(path: &Path) -> Result<Connection> {
     register_vec_extension();
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if let Some(key) = resolve_key(path) {
         conn.pragma_update(None, "key", &key)?;
     }
@@ -93,8 +93,6 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
 /// A tool that cannot read SQLCipher reads an encrypted store through a
 /// `mecha-graph decrypt --out <snapshot>` copy.
 pub fn open(path: &Path) -> Result<Connection> {
-    register_vec_extension();
-
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         // Concentrated personal data: restrict the directory (spec §10).
@@ -105,7 +103,17 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
 
-    let conn = Connection::open(path)?;
+    open_writable(path, OpenFlags::default())
+}
+
+/// Run migrations on an existing store without creating a database or its directory.
+pub fn open_existing(path: &Path) -> Result<Connection> {
+    open_writable(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
+}
+
+fn open_writable(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    register_vec_extension();
+    let conn = Connection::open_with_flags(path, flags)?;
     if let Some(key) = resolve_key(path) {
         // Must be the first operation after opening.
         conn.pragma_update(None, "key", &key)?;

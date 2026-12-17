@@ -152,6 +152,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "node_redirect",
         sql: V028_NODE_REDIRECT,
     },
+    Migration {
+        version: 29,
+        name: "mail_domain_affiliation",
+        sql: V029_MAIL_DOMAIN_AFFILIATION,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1272,9 +1277,47 @@ BEGIN
 END;
 "#;
 
+const V029_MAIL_DOMAIN_AFFILIATION: &str = r#"
+INSERT INTO predicate (name, description, lambda) VALUES
+    ('affiliated_with', 'Person has an email address at Org. Students and alumni can hold addresses and addresses can be stale. This does not establish employment.', 0.23)
+ON CONFLICT(name) DO UPDATE SET description = excluded.description, lambda = excluded.lambda
+    WHERE predicate.description = 'auto-registered';
+
+INSERT OR IGNORE INTO node_slot
+    (node_type, slot, kind, predicate, cardinality, route, ceiling, required) VALUES
+    ('person', 'affiliations', 'predicate', 'affiliated_with', '0-n', 'derivable', 'private', 0);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affiliation_migrates_fresh_and_v028_stores_once() {
+        crate::db::register_vec_extension();
+        for (previous, auto_registered) in [(0, false), (28, false), (28, true)] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            apply_migrations(&conn, &MIGRATIONS[..previous]).unwrap();
+            if auto_registered {
+                crate::fact::normalize_predicate(&conn, "affiliated_with").unwrap();
+            }
+            run_migrations(&conn).unwrap();
+            run_migrations(&conn).unwrap();
+            let count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM predicate p JOIN node_slot s ON s.predicate=p.name
+                 WHERE p.name='affiliated_with' AND p.inverse IS NULL AND p.lambda=0.23
+                   AND p.description LIKE '%students%alumni%stale%employment%'
+                   AND s.node_type='person' AND s.cardinality='0-n'
+                   AND EXISTS (SELECT 1 FROM _migrations WHERE version=29)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
 
     #[test]
     fn node_redirect_migrates_fresh_and_v027_stores_once() {
