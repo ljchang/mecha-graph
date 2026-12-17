@@ -925,11 +925,12 @@ pub fn attach_derivation(conn: &Connection, uid: &str, contributors: &[i64]) -> 
 /// Recompute a fact's confidence from its observation trail and store
 /// it. Called after every trail write; also the batch path for
 /// `mecha-graph recompute-confidence`.
-pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
-    // Aggregate-method rows are one derivation, not independent
-    // sightings — excluded from support so a derived class's confidence
-    // rests on its class-ledger prior instead of its input count.
-    let supports: i64 = conn.query_row(
+/// Independent support on a fact's trail: each eligible episode once, plus
+/// each eligible episodeless assertion. Aggregate-method rows are one
+/// derivation, not independent sightings, so a derived class's confidence
+/// rests on its class-ledger prior instead of its input count.
+pub(crate) fn support_count(conn: &Connection, fact_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
         &format!(
             "SELECT (SELECT COUNT(DISTINCT o.episode_id) FROM fact_observation o
                      JOIN episode e ON e.id = o.episode_id
@@ -944,7 +945,11 @@ pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
         ),
         params![fact_id],
         |r| r.get(0),
-    )?;
+    )?)
+}
+
+pub fn recompute_confidence(conn: &Connection, fact_id: i64) -> Result<f64> {
+    let supports = support_count(conn, fact_id)?;
     let disputes: i64 = conn.query_row(
         "SELECT COUNT(*) FROM fact_observation
          WHERE fact_id = ?1 AND kind IN ('disputed','corrected')",

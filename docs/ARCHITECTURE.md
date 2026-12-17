@@ -108,9 +108,12 @@ both, embed the sentence, walk the triple.
   `works_on`/`working_on`/`is_working_on` become three relations.
 - On assertion, fold or duplicate of a live fact, `observation_count`
   counts each supporting episode once. Assertions without an episode
-  count individually unless the method marks agent or probe writing.
+  count individually unless the method marks agent or probe writing or is
+  an aggregate derivation (`npmi`, `temporal_join`, `linker:*`, `rule:*`).
   This preserves the owner's `manual` and `user` assertions. The trail
-  also records observations that supply no support.
+  also records observations that supply no support. A node merge moves a
+  colliding copy's trail onto the kept fact and raises the counter only by
+  the independent support that trail adds.
 - Episode-backed facts cite their source episode. A structured assertion
   from a node identifier, such as a mail-domain affiliation, records its
   extractor and observation without inventing an episode.

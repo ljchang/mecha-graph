@@ -1672,25 +1672,39 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
         // Fold their observation counts into keep's copy, then drop them —
         // fact.object_id and task_detail.parent_id have no ON DELETE CASCADE,
         // so anything still pointing at dup would block the node delete.
-        conn.execute(
-            // Polarity must match: merging a node that holds "X works_at Y"
-            // with one that holds a live DENIAL of the same predicate must
-            // not count the denial as corroboration of the claim. Same rule
-            // assert_fact enforces on the write path ("a positive sighting
-            // must never corroborate a negation") — merges are a write path
-            // too, and became reachable once corrections started producing
-            // real negations.
-            "UPDATE fact SET observation_count = observation_count + 1
-             WHERE valid_to IS NULL AND invalidated_at IS NULL
-               AND (subject_id = ?1 OR object_id = ?1)
-               AND EXISTS (
-                 SELECT 1 FROM fact d
+        // A leftover's trail moves onto keep's copy, and the counter rises by
+        // what that trail adds under the sighting rule: an episode both
+        // copies cite counts once, and an agent's or a derived copy adds
+        // nothing. Polarity must match, as on the write path: a live denial
+        // never corroborates the claim.
+        let pairs: Vec<(i64, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT d.id, k.id FROM fact d JOIN fact k
+                   ON k.id != d.id AND k.predicate = d.predicate AND k.polarity = d.polarity
+                  AND k.valid_to IS NULL AND k.invalidated_at IS NULL
+                  AND k.subject_id = CASE WHEN d.subject_id = ?2 THEN ?1 ELSE d.subject_id END
+                  AND k.object_id IS CASE WHEN d.object_id = ?2 THEN ?1 ELSE d.object_id END
                  WHERE (d.subject_id = ?2 OR d.object_id = ?2)
-                   AND d.predicate = fact.predicate
-                   AND d.polarity = fact.polarity
-                   AND d.valid_to IS NULL AND d.invalidated_at IS NULL)",
-            params![keep_id, dup_id],
-        )?;
+                   AND d.valid_to IS NULL AND d.invalidated_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![keep_id, dup_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (dup_fact, keep_fact) in pairs {
+            let before = crate::fact::support_count(conn, keep_fact)?;
+            conn.execute(
+                "UPDATE OR IGNORE fact_observation SET fact_id = ?1 WHERE fact_id = ?2",
+                params![keep_fact, dup_fact],
+            )?;
+            let added = crate::fact::support_count(conn, keep_fact)? - before;
+            if added > 0 {
+                conn.execute(
+                    "UPDATE fact SET observation_count = observation_count + ?2 WHERE id = ?1",
+                    params![keep_fact, added],
+                )?;
+            }
+            crate::fact::recompute_confidence(conn, keep_fact)?;
+        }
         conn.execute(
             "DELETE FROM fact WHERE subject_id = ?1 OR object_id = ?1",
             params![dup_id],
@@ -2054,6 +2068,36 @@ mod tests {
         // Both display names became aliases.
         assert!(b.aliases.contains(&"nadia".to_string()));
         assert!(b.aliases.contains(&"nadia petrova".to_string()));
+    }
+
+    /// A merge is a write path: a copy an agent founded adds no support.
+    #[test]
+    fn a_merged_copy_an_agent_founded_adds_no_observation() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("keep", "person", "Dana Fields")).unwrap();
+        upsert_node(&conn, &Node::new("dup", "person", "Dana Fields")).unwrap();
+        upsert_node(&conn, &Node::new("lab", "org", "The Lab")).unwrap();
+        for (node, method) in [("keep", "manual"), ("dup", "agent:fixture")] {
+            crate::fact::assert_fact(
+                &conn,
+                node,
+                "member_of",
+                Some("lab"),
+                None,
+                "Dana is in the lab",
+                None,
+                None,
+                0.9,
+                method,
+            )
+            .unwrap();
+        }
+        merge_nodes(&conn, "keep", "dup").unwrap();
+        let facts = crate::fact::facts_for_node(&conn, "keep", 20).unwrap();
+        let member = facts.iter().find(|f| f.predicate == "member_of").unwrap();
+        assert_eq!(member.observation_count, 1);
+        let trail = crate::fact::observations_for_fact(&conn, &member.uid).unwrap();
+        assert_eq!(trail.len(), 2, "the copy's provenance moves with it");
     }
 
     #[test]
