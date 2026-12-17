@@ -118,6 +118,9 @@ pub fn render_pack(pack: &ContextPack, style: &Style) -> String {
                     item.text,
                     style.dim(label)
                 ));
+                if let Some(ev) = &item.evidence {
+                    out.push_str(&format!("   {}\n", ev.label()));
+                }
             }
             _ => {
                 let when = item
@@ -201,6 +204,12 @@ fn render_tiers(out: &mut String, tiers: &mecha_graph_core::evidence::ComputedTi
             ("reviewed", &tiers.reviewed),
             ("shadow", &tiers.shadow),
         ],
+    );
+    out.push('\n');
+    table(
+        out,
+        "acceptance route",
+        tiers.by_route.iter().map(|(&k, v)| (k, v)),
     );
     out.push('\n');
     table(

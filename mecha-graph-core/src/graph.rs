@@ -103,6 +103,8 @@ pub struct Edge {
     pub predicate: String,
     pub to_id: String,
     pub weight: f64,
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
     pub tags: Option<String>,
 }
 
@@ -141,6 +143,7 @@ fn row_to_node_bare(row: &rusqlite::Row) -> std::result::Result<Node, rusqlite::
 
 fn row_to_edge(row: &rusqlite::Row) -> std::result::Result<Edge, rusqlite::Error> {
     Ok(Edge {
+        evidence: Default::default(),
         id: row.get("id")?,
         from_id: row.get("from_id")?,
         predicate: row.get("predicate")?,
@@ -1467,19 +1470,34 @@ pub fn search_nodes(
 
 // ─── Edges (read side — writes go through fact::assert_fact) ─────────────────
 
+fn attach_edge_evidence<'a>(
+    conn: &Connection,
+    edges: impl IntoIterator<Item = &'a mut Edge>,
+) -> Result<()> {
+    let edges: Vec<_> = edges.into_iter().collect();
+    let uids: Vec<_> = edges.iter().map(|e| e.id.as_str()).collect();
+    let mut evidence = crate::trust::evidence_by_uid(conn, &uids, false)?;
+    for edge in edges {
+        edge.evidence = evidence.remove(&edge.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
 pub fn get_edges_from(conn: &Connection, node_id: &str) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached("SELECT * FROM edges WHERE from_id = ?1")?;
-    let edges = stmt
+    let mut edges = stmt
         .query_map(params![node_id], row_to_edge)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_edge_evidence(conn, &mut edges)?;
     Ok(edges)
 }
 
 pub fn get_edges_to(conn: &Connection, node_id: &str) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached("SELECT * FROM edges WHERE to_id = ?1")?;
-    let edges = stmt
+    let mut edges = stmt
         .query_map(params![node_id], row_to_edge)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_edge_evidence(conn, &mut edges)?;
     Ok(edges)
 }
 
@@ -1526,6 +1544,7 @@ pub fn get_neighborhood(
 
     let map_row = |row: &rusqlite::Row| -> std::result::Result<(Edge, Node), rusqlite::Error> {
         let edge = Edge {
+            evidence: Default::default(),
             id: row.get("edge_id")?,
             from_id: row.get("from_id")?,
             predicate: row.get("predicate")?,
@@ -1590,6 +1609,7 @@ pub fn get_neighborhood(
         }
     }
 
+    attach_edge_evidence(conn, results.iter_mut().filter_map(|r| r.edge.as_mut()))?;
     Ok(results)
 }
 

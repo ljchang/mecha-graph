@@ -31,6 +31,8 @@ pub struct TaskItem {
     pub project_id: Option<String>,
     /// Who this waits on (live `waiting_on` fact), if anyone.
     pub waiting_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on_evidence: Option<crate::trust::FactEvidence>,
     /// Who held it before — names from `waiting_on` facts that have been
     /// closed in valid time, newest first.
     ///
@@ -41,6 +43,7 @@ pub struct TaskItem {
     /// a finished task appears under anyone. A row whose presence has no
     /// visible cause reads like a bug in the filter.
     pub previously_waiting_on: Vec<String>,
+    pub previously_waiting_on_evidence: Vec<crate::trust::FactEvidence>,
     /// The model's `when` when it could not be read as a date, verbatim.
     ///
     /// The task exists and has no due date; this says why, on the task, where
@@ -113,6 +116,8 @@ pub struct TaskItem {
 /// what it is not told.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskAbout {
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
     pub name: String,
     /// True while the association sits at any tier other than `reviewed`.
     /// Fail-closed, matching `Fact::is_shadow`: a tier this build has never
@@ -219,11 +224,11 @@ fn list_tasks_filtered(
                 json_extract(n.properties, '$.captured_from'),
                 json_extract(n.properties, '$.unreadable_when'),
                 (SELECT p.name FROM nodes p WHERE p.id = td.parent_id),
-                (SELECT pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
+                (SELECT f.id || char(30) || pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
                  WHERE f.subject_id = n.id AND f.predicate = 'waiting_on' LIMIT 1),
                 -- Name and tier together, so the reviewed flag cannot be lost
                 -- between the two columns that would otherwise carry them.
-                (SELECT group_concat(an.name || char(30) || af.tier, char(31))
+                (SELECT group_concat(af.id || char(30) || an.name || char(30) || af.tier, char(31))
                  FROM fact_current af
                  JOIN nodes an ON an.id = af.object_id
                  WHERE af.subject_id = n.id AND af.predicate = 'about'),
@@ -238,7 +243,7 @@ fn list_tasks_filtered(
                 -- doc promises was not happening and only a second closed
                 -- claim would have shown it.
                 (SELECT group_concat(name, char(31)) FROM (
-                   SELECT pn.name AS name, MAX(pf.valid_to) AS last_held
+                   SELECT pf.id || char(30) || pn.name AS name, MAX(pf.valid_to) AS last_held
                    FROM fact pf
                    JOIN nodes pn ON pn.id = pf.object_id
                    WHERE pf.subject_id = n.id AND pf.predicate = 'waiting_on'
@@ -315,8 +320,37 @@ fn list_tasks_filtered(
                   td.completed_at DESC, n.created_at ASC"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let tasks = stmt
+    // Carry ids inside each packed field so same-named links cannot
+    // exchange evidence. Resolve the board in a single batch.
+    let mut links = Vec::new();
+    let mut tasks = stmt
         .query_map(params![include_closed, entity_id, only_task], |r| {
+            let mut unpack = |s: &str| {
+                let (id, name) = s.split_once(FIELD_SEP).unwrap_or(("", s));
+                links.push(id.parse::<i64>().unwrap_or_default());
+                name.to_owned()
+            };
+            let waiting_on = r.get::<_, Option<String>>(12)?.map(|v| unpack(&v));
+            let about = r
+                .get::<_, Option<String>>(13)?
+                .iter()
+                .flat_map(|s| s.split(NAME_SEP))
+                .map(|entry| {
+                    let entry = unpack(entry);
+                    let (name, tier) = entry.split_once(FIELD_SEP).unwrap_or((&entry, ""));
+                    TaskAbout {
+                        name: name.to_owned(),
+                        unreviewed: tier != "reviewed",
+                        evidence: Default::default(),
+                    }
+                })
+                .collect();
+            let previously_waiting_on = r
+                .get::<_, Option<String>>(14)?
+                .iter()
+                .flat_map(|s| s.split(NAME_SEP))
+                .map(unpack)
+                .collect();
             Ok(TaskItem {
                 node_id: r.get(0)?,
                 name: r.get(1)?,
@@ -336,33 +370,11 @@ fn list_tasks_filtered(
                     .and_then(|raw| serde_json::from_str(&raw).ok()),
                 unreadable_when: r.get(10)?,
                 project: r.get(11)?,
-                waiting_on: r.get(12)?,
-                about: r
-                    .get::<_, Option<String>>(13)?
-                    .map(|joined| {
-                        joined
-                            .split(NAME_SEP)
-                            .map(|entry| match entry.split_once(FIELD_SEP) {
-                                // Fail-closed on the tier, like `is_shadow`:
-                                // only an explicit "reviewed" counts as
-                                // vetted, and a missing half reads unvetted
-                                // rather than fine.
-                                Some((name, tier)) => TaskAbout {
-                                    name: name.to_string(),
-                                    unreviewed: tier != "reviewed",
-                                },
-                                None => TaskAbout {
-                                    name: entry.to_string(),
-                                    unreviewed: true,
-                                },
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                previously_waiting_on: r
-                    .get::<_, Option<String>>(14)?
-                    .map(|joined| joined.split(NAME_SEP).map(str::to_string).collect())
-                    .unwrap_or_default(),
+                waiting_on,
+                waiting_on_evidence: None,
+                about,
+                previously_waiting_on,
+                previously_waiting_on_evidence: Vec::new(),
                 project_id: r.get(15)?,
                 created_at: r.get(16)?,
                 // A number or NULL by construction (the `CASE` in the query
@@ -371,7 +383,23 @@ fn list_tasks_filtered(
                 position: r.get(17)?,
             })
         })?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut evidence = crate::trust::evidence_for(conn, &links, false);
+    let mut ordered = links
+        .into_iter()
+        .map(|id| evidence.remove(&id).unwrap_or_default());
+    for t in &mut tasks {
+        if t.waiting_on.is_some() {
+            t.waiting_on_evidence = ordered.next();
+        }
+        for a in &mut t.about {
+            a.evidence = ordered.next().unwrap_or_default();
+        }
+        t.previously_waiting_on_evidence = ordered
+            .by_ref()
+            .take(t.previously_waiting_on.len())
+            .collect();
+    }
     Ok(tasks)
 }
 
@@ -2585,26 +2613,35 @@ pub fn generate_memory_md(conn: &Connection, max_tokens: usize) -> Result<String
     );
     let mut spent = out.len() / 4;
 
-    // Most-salient current facts: weight × confidence × log(observations),
-    // human-curated (manual) and deterministic extractors first.
+    // Keep the salience formula and tie breakers. Apply the same evidence
+    // weights and shadow ceiling as search before taking the first 20.
     let mut stmt = conn.prepare(
-        "SELECT statement, valid_from, extractor FROM fact_current
-         ORDER BY (weight * confidence * (1.0 + MIN(observation_count, 10) * 0.1)) DESC,
-                  CASE WHEN extractor IN ('manual','attendee') THEN 0 ELSE 1 END,
-                  ingested_at DESC
-         LIMIT 40",
+        "SELECT *, weight * confidence * (1.0 + MIN(observation_count, 10) * 0.1) AS salience
+         FROM fact_current
+         ORDER BY salience DESC, CASE WHEN extractor IN ('manual','attendee') THEN 0 ELSE 1 END,
+                  ingested_at DESC LIMIT 40",
     )?;
-    let facts: Vec<(String, Option<String>, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<std::result::Result<_, _>>()?;
-
+    let mut facts = stmt
+        .query_map([], |r| {
+            Ok(crate::search::FactHit::new(
+                crate::fact::row_to_fact(r)?,
+                r.get("salience")?,
+                "salience",
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::fact::attach_evidence(conn, facts.iter_mut().map(|h| &mut h.fact), false);
+    crate::search::rank_facts(&mut facts);
     if !facts.is_empty() {
         out.push_str("## Facts\n");
-        for (statement, valid_from, _extractor) in facts.into_iter().take(20) {
-            let line = match valid_from {
-                Some(v) => format!("- as of {}: {}\n", &v[..10.min(v.len())], statement),
-                None => format!("- {}\n", statement),
-            };
+        for hit in facts.into_iter().take(20) {
+            let f = hit.fact;
+            let date = f
+                .valid_from
+                .as_deref()
+                .map(|v| format!("as of {}: ", &v[..10.min(v.len())]))
+                .unwrap_or_default();
+            let line = format!("- {date}{} {}\n", f.statement, f.evidence.label());
             let t = line.len() / 4;
             if spent + t > max_tokens {
                 break;

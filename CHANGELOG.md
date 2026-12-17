@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fact search, entity lists and boot memory now rank by evidence. Served
+  facts carry `evidence_tier` and an available quote below confirmed.
+  Acceptance history stays intact.
+- `evidence` counts evidence tiers by acceptance route.
+  `evidence-compare --queries <PATH> [--k 10]` compares keyword rankings
+  on a read-only graph and prints counts only.
+
 - Saved node ids now resolve after a merge in CLI `entity` and MCP entity
   reads. JSON includes `redirected_from` when a lookup follows a merge.
   Repairs reject the old id and report the kept id.
@@ -29,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mecha-graph evidence` now counts unverified, repeated and confirmed
   facts by stored tier, extractor family and the 15 most common predicates.
   It also counts conflicts within and across evidence tiers for single-valued
-  predicates. These counts have no effect on which facts the graph accepts,
-  serves, ranks or expires. Its corroboration counts now group sources by
+  predicates. Its corroboration counts now group sources by
   kind (the name before the first dot), so two sources of one kind no
   longer count as independent.
 - `mecha-graph evidence` shows how many live `works_at` facts have keys for

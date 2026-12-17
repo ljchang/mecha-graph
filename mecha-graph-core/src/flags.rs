@@ -50,6 +50,7 @@ pub struct PackFlag {
     pub detail: String,
     /// The facts involved — served ones and their off-pack peers alike.
     pub fact_uids: Vec<String>,
+    pub fact_evidence: Vec<crate::trust::FactEvidence>,
 }
 
 /// A (subject, predicate) key the pack touches, with the serving fact.
@@ -99,6 +100,18 @@ pub fn flag_pack(conn: &Connection, pack: &mut ContextPack, include_private: boo
     }
 
     flags.truncate(MAX_FLAGS_PER_PACK);
+    let uids: Vec<_> = flags
+        .iter()
+        .flat_map(|f| f.fact_uids.iter().map(String::as_str))
+        .collect();
+    let evidence = crate::trust::evidence_by_uid(conn, &uids, include_private).unwrap_or_default();
+    for flag in &mut flags {
+        flag.fact_evidence = flag
+            .fact_uids
+            .iter()
+            .map(|uid| evidence.get(uid).cloned().unwrap_or_default())
+            .collect();
+    }
     pack.flags = flags;
     Ok(())
 }
@@ -167,6 +180,7 @@ fn detect_contradiction(
                 .collect::<Vec<_>>()
                 .join(" ⇄ ")
         ),
+        fact_evidence: vec![],
         fact_uids: rows.into_iter().map(|(u, _)| u).collect(),
     }))
 }
@@ -200,6 +214,7 @@ fn detect_denial(
         subject_id: key.subject_id.clone(),
         predicate: key.predicate.clone(),
         detail: format!("contested: \"{}\" vs \"{}\"", poss[0].1, negs[0].1),
+        fact_evidence: vec![],
         fact_uids: rows.iter().map(|(u, _, _)| u.clone()).collect(),
     }))
 }
@@ -267,6 +282,7 @@ fn detect_staleness(conn: &Connection, key: &PackKey) -> Result<Option<PackFlag>
             std::f64::consts::LN_2 / lambda,
             p_changed * 100.0
         ),
+        fact_evidence: vec![],
         fact_uids: vec![uid],
     }))
 }
@@ -297,6 +313,7 @@ mod tests {
                 source: None,
                 tags: vec![],
                 tier: None,
+                evidence: None,
                 text: String::new(),
             }],
             truncated: false,

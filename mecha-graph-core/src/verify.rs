@@ -61,6 +61,8 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaimCheck {
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
     pub fact_uid: String,
     pub statement: String,
     pub predicate: String,
@@ -93,7 +95,7 @@ pub fn verify_fact(conn: &Connection, uid: &str) -> Result<ClaimCheck> {
 /// the gossip harness runs before it trusts anything, ordered by
 /// severity so the findings come first.
 pub fn verify_node(conn: &Connection, node_id: &str, limit: usize) -> Result<Vec<ClaimCheck>> {
-    let facts: Vec<Fact> = {
+    let mut facts: Vec<Fact> = {
         let mut stmt = conn.prepare(
             "SELECT * FROM fact_current WHERE subject_id = ?1
              ORDER BY observation_count ASC, ingested_at DESC",
@@ -103,6 +105,7 @@ pub fn verify_node(conn: &Connection, node_id: &str, limit: usize) -> Result<Vec
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows
     };
+    fact::attach_evidence(conn, &mut facts, false);
     let mut out: Vec<ClaimCheck> = facts
         .iter()
         .map(|f| check(conn, f))
@@ -129,6 +132,7 @@ fn severity(v: Verdict) -> u8 {
 
 fn missing(uid: &str, detail: &str) -> ClaimCheck {
     ClaimCheck {
+        evidence: Default::default(),
         fact_uid: uid.into(),
         statement: String::new(),
         predicate: String::new(),
@@ -370,6 +374,7 @@ fn assembled(
     conflicts_with: Vec<String>,
 ) -> ClaimCheck {
     ClaimCheck {
+        evidence: f.evidence.clone(),
         fact_uid: f.uid.clone(),
         statement: f.statement.clone(),
         predicate: f.predicate.clone(),

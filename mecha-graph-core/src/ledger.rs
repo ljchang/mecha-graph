@@ -115,17 +115,30 @@ pub fn record(conn: &Connection, tool: &str, pack: &ContextPack) -> Result<i64> 
 /// Clamped to [-2, 4]: activation is a tie-break arm, and even a
 /// thousand-touch node must stay a nudge, not a takeover.
 pub fn activation(conn: &Connection, kind: &str, ref_id: &str) -> Result<Option<f64>> {
-    use rusqlite::OptionalExtension;
-    let row: Option<(f64, f64)> = conn
-        .query_row(
-            "SELECT touches,
-                    MAX(julianday('now') - julianday(first_at), 0.02)
-             FROM retrieval_touch WHERE kind = ?1 AND ref_id = ?2",
-            params![kind, ref_id],
-            |r| Ok((r.get::<_, i64>(0)? as f64, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(row.map(|(n, days)| ((n / 0.5).ln() - 0.5 * days.ln()).clamp(-2.0, 4.0)))
+    Ok(activations(conn, kind, &[ref_id])?.remove(ref_id))
+}
+
+pub(crate) fn activations(
+    conn: &Connection,
+    kind: &str,
+    ids: &[&str],
+) -> Result<std::collections::HashMap<String, f64>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT ref_id, touches, MAX(julianday('now') - julianday(first_at), 0.02)
+         FROM retrieval_touch WHERE kind = ?1 AND ref_id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = stmt.query_map(params![kind, serde_json::to_string(ids)?], |r| {
+        let n = r.get::<_, i64>(1)? as f64;
+        let days: f64 = r.get(2)?;
+        Ok((
+            r.get(0)?,
+            ((n / 0.5).ln() - 0.5 * days.ln()).clamp(-2.0, 4.0),
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Append one observability event (PLAN.md event_log kinds). Payload is

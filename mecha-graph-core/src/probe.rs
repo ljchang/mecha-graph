@@ -58,6 +58,9 @@ pub struct ProbeTarget {
     /// a probe session about a node should also check what it thinks
     /// it knows.
     pub verify_facts: Vec<(String, String)>,
+    /// Aligned with the original (predicate, statement) pairs.
+    pub stale_evidence: Vec<crate::trust::FactEvidence>,
+    pub verify_evidence: Vec<crate::trust::FactEvidence>,
     pub score: f64,
 }
 
@@ -174,9 +177,9 @@ pub fn probe_targets_opts(
         // Goal 2 — live facts past their half-life, world-time clock
         // (episode occurred_at beats observation observed_at; the same
         // rule as flags::detect_staleness).
-        let stale_facts: Vec<(String, String)> = {
+        let (stale_ids, stale_facts): (Vec<i64>, Vec<(String, String)>) = {
             let mut stmt = conn.prepare_cached(
-                "SELECT f.predicate, f.statement
+                "SELECT f.id, f.predicate, f.statement
                  FROM fact_current f
                  JOIN predicate p ON p.name = f.predicate
                  LEFT JOIN fact_observation o
@@ -193,9 +196,14 @@ pub fn probe_targets_opts(
                         > 0.6931",
             )?;
             let rows = stmt
-                .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?;
-            rows
+                .query_map([&node_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().unzip()
         };
 
         let gaps = (missing_slots.len() + stale_facts.len()) as f64;
@@ -227,23 +235,33 @@ pub fn probe_targets_opts(
         };
 
         // Fresh λ>0 facts, minus the stale set — verification candidates.
-        let verify_facts: Vec<(String, String)> = {
+        let (verify_ids, verify_facts): (Vec<i64>, Vec<(String, String)>) = {
             let mut stmt = conn.prepare_cached(
-                "SELECT f.predicate, f.statement
+                "SELECT f.id, f.predicate, f.statement
                  FROM fact_current f
                  JOIN predicate p ON p.name = f.predicate
                  WHERE f.subject_id = ?1 AND p.lambda IS NOT NULL AND p.lambda > 0
                  ORDER BY f.observation_count ASC, f.ingested_at DESC LIMIT 3",
             )?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?;
+            let rows = stmt
+                .query_map([&node_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .filter(|f| !stale_facts.contains(f))
-                .collect()
+                .filter(|(_, f)| !stale_facts.contains(f))
+                .unzip()
         };
 
+        let ids: Vec<_> = stale_ids.iter().chain(&verify_ids).copied().collect();
+        let evidence = crate::trust::evidence_for(conn, &ids, false);
+        let project = |id| evidence.get(id).cloned().unwrap_or_default();
         out.push(ProbeTarget {
+            stale_evidence: stale_ids.iter().map(project).collect(),
+            verify_evidence: verify_ids.iter().map(project).collect(),
             score: ((1 + touches) as f64).ln() * gaps,
             node_id,
             name,
@@ -281,6 +299,32 @@ mod tests {
             params![node, n],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn probe_claims_keep_their_evidence_beside_the_legacy_pairs() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("fixture", "person", "Zellifin")).unwrap();
+        touch(&conn, "fixture", 1);
+        assert_fact(
+            &conn,
+            "fixture",
+            "works_at",
+            None,
+            Some("Kilnfixture"),
+            "Zellifin works at Kilnfixture",
+            None,
+            None,
+            0.9,
+            "llm",
+        )
+        .unwrap();
+        let targets = serde_json::to_value(probe_targets(&conn, 1).unwrap()).unwrap();
+        assert_eq!(targets[0]["verify_facts"][0][0], "works_at");
+        assert_eq!(
+            targets[0]["verify_evidence"][0]["evidence_tier"],
+            "unverified"
+        );
     }
 
     #[test]

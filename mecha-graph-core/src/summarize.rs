@@ -95,9 +95,12 @@ pub fn summary_evidence(conn: &Connection, node_id: &str) -> Result<Option<Strin
             } else {
                 ""
             };
+            let evidence = f.evidence.label();
             match &f.valid_from {
-                Some(v) => out.push_str(&format!("- {neg}(as of {v}) {}\n", f.statement)),
-                None => out.push_str(&format!("- {neg}{}\n", f.statement)),
+                Some(v) => {
+                    out.push_str(&format!("- {neg}(as of {v}) {} {evidence}\n", f.statement))
+                }
+                None => out.push_str(&format!("- {neg}{} {evidence}\n", f.statement)),
             }
         }
     }

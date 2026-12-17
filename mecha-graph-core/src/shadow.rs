@@ -156,6 +156,7 @@ pub fn surfaced(conn: &Connection, limit: usize) -> Result<Vec<SurfacedFact>> {
             .then_with(|| a.fact.uid.cmp(&b.fact.uid))
     });
     out.truncate(limit);
+    fact::attach_evidence(conn, out.iter_mut().map(|s| &mut s.fact), false);
     Ok(out)
 }
 

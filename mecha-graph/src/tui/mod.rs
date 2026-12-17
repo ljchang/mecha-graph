@@ -854,6 +854,7 @@ fn run_search(app: &mut App, deep: bool) -> mecha_graph_core::Result<()> {
                     source: Some(r.get(1)?),
                     tags: vec![],
                     tier: None,
+                    evidence: None,
                     text: body.chars().take(200).collect(),
                 })
             })?
@@ -2376,7 +2377,16 @@ fn handle_search(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph
                     },
                     _ => {
                         app.search.detail = Some(DetailState {
-                            base: format!("{}\n\nkind: {} · id: {}", item.text, item.kind, item.id),
+                            base: format!(
+                                "{}\n{}\nkind: {} · id: {}",
+                                item.text,
+                                item.evidence
+                                    .as_ref()
+                                    .map(|ev| ev.label())
+                                    .unwrap_or_default(),
+                                item.kind,
+                                item.id
+                            ),
                             episode_id: None,
                             anns: vec![],
                             annotate: None,
@@ -3418,13 +3428,14 @@ fn draw_review_shadow(f: &mut Frame, app: &mut App, area: Rect) {
             let detail = match app.selected_shadow() {
                 Some(sf) => {
                     let mut text = format!(
-                        "{}
+                        "{} {}
 
 class:      {} · {}
 confidence: {:.2}
 since:      {}
 ",
                         sf.fact.statement,
+                        sf.fact.evidence.label(),
                         sf.fact.extractor.as_deref().unwrap_or("?"),
                         sf.fact.predicate,
                         sf.fact.confidence,
@@ -3926,6 +3937,12 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             lines.push(ListItem::new(Line::from(vec![
                 Span::styled(format!("{when} "), Style::default().fg(Color::DarkGray)),
                 Span::raw(
+                    item.evidence
+                        .as_ref()
+                        .map(|e| format!("[{}] ", e.evidence_tier.label()))
+                        .unwrap_or_default(),
+                ),
+                Span::raw(
                     item.text
                         .lines()
                         .next()
@@ -4232,7 +4249,15 @@ fn draw_entity(f: &mut Frame, app: &mut App, area: Rect) {
                         Span::styled(arrow, Style::default().fg(Color::Yellow)),
                         Span::styled(mark, Style::default().fg(Color::Red)),
                         Span::styled(unrev, Style::default().fg(Color::Yellow)),
+                        Span::raw(format!("[{}] ", fact.evidence.evidence_tier.label())),
                         Span::styled(fact.statement.chars().take(70).collect::<String>(), body),
+                        Span::raw(
+                            fact.evidence
+                                .quote
+                                .as_ref()
+                                .map(|q| format!(" {q:?}"))
+                                .unwrap_or_default(),
+                        ),
                     ]))
                 })
                 .collect();

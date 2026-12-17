@@ -40,9 +40,9 @@ Extraction output lands as *shadow facts*: retrievable, but marked.
   written to an append-only store is a wire format: unknown tier loads
   as `shadow` (fail-closed: unreviewed).
 - Context packs may include shadow facts but must label provenance
-  (`unreviewed` beside the existing extractor/confidence), and ranking
-  discounts the tier — a shadow fact never outranks a reviewed fact at
-  equal relevance.
+  (`unreviewed` beside the existing extractor/confidence). Ranking
+  discounts by evidence. A shadow fact stays behind accepted facts
+  with the same or stronger evidence.
 - Accepting a candidate today = minting a `reviewed` fact. The
   fact_candidate queue as a *human surface* disappears; precheck's
   machine tiers keep running against shadow facts at ingest (dedup,
@@ -112,8 +112,9 @@ already shipped in phase 1.
    is a different signal with a different owner (the query stream, not
    the reviewer); a human reject still never demotes. Demotion is ONE
    rung per run (`ladder::utility_demotions`), never straight to staged.
-2. Shadow facts in context packs — **on by default, labeled**. The tier
-   discount is `search::SHADOW_DISCOUNT` post-fusion; the label rides
+2. Shadow facts in context packs — **on by default, labeled**. After fusion,
+   `search::rank_facts` applies evidence weights and caps shadow scores.
+   The acceptance label rides
    `PackItem.tier`, the rendered `[fact · unreviewed]`, the context
    line's `[UNREVIEWED] ` prefix, and `kg_entity`'s `tier` field.
 3. Floor and window — **still deferred on purpose**: `UtilityFloors` are

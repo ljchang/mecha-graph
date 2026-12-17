@@ -34,11 +34,13 @@ pub struct Fact {
     /// statement text carries the negation.
     pub polarity: String,
     /// V021: 'reviewed' | 'shadow' (review-on-use). A shadow fact is
-    /// retrievable but unvetted: rank-discounted, labeled `unreviewed`
+    /// retrievable but unvetted, capped in rank and labeled `unreviewed`
     /// wherever it is served, and surfaced for a human verdict only when
     /// it is about to matter. Test with [`Fact::is_shadow`], never
     /// `== "shadow"` — an unknown tier must read as unreviewed.
     pub tier: String,
+    #[serde(flatten)]
+    pub evidence: crate::trust::FactEvidence,
 }
 
 impl Fact {
@@ -72,6 +74,7 @@ pub fn row_to_fact(row: &rusqlite::Row) -> std::result::Result<Fact, rusqlite::E
         sensitivity: row.get("sensitivity")?,
         polarity: row.get("polarity")?,
         tier: row.get("tier")?,
+        evidence: Default::default(),
     })
 }
 
@@ -1086,14 +1089,30 @@ pub fn supersede_fact(conn: &Connection, uid: &str, valid_to: Option<&str>) -> R
     Ok(())
 }
 
+/// Enrich a whole projection together, including fact-backed review rows.
+pub(crate) fn attach_evidence<'a>(
+    conn: &Connection,
+    facts: impl IntoIterator<Item = &'a mut Fact>,
+    include_private: bool,
+) {
+    let facts: Vec<_> = facts.into_iter().collect();
+    let ids: Vec<_> = facts.iter().map(|f| f.id).collect();
+    let mut evidence = crate::trust::evidence_for(conn, &ids, include_private);
+    for f in facts {
+        f.evidence = evidence.remove(&f.id).unwrap_or_default();
+    }
+}
+
 pub fn get_fact_by_uid(conn: &Connection, uid: &str) -> Result<Option<Fact>> {
-    Ok(conn
+    let mut fact = conn
         .query_row(
             "SELECT * FROM fact WHERE uid = ?1",
             params![uid],
             row_to_fact,
         )
-        .optional()?)
+        .optional()?;
+    attach_evidence(conn, &mut fact, false);
+    Ok(fact)
 }
 
 /// Current facts for a subject (both directions).
@@ -1147,12 +1166,24 @@ pub fn facts_for_node(conn: &Connection, node_id: &str, limit: i64) -> Result<Ve
                     AND f.object_id IS ?1
                     AND EXISTS (SELECT 1 FROM task_detail td
                                 WHERE td.node_id = f.subject_id))
-         ORDER BY f.weight DESC, f.observation_count DESC, f.ingested_at DESC LIMIT ?2",
+         ORDER BY f.weight DESC, f.observation_count DESC, f.ingested_at DESC",
     )?;
-    let facts = stmt
-        .query_map(params![node_id, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(facts)
+    let mut facts = stmt
+        .query_map([node_id], row_to_fact)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, false);
+    let mut hits: Vec<_> = facts
+        .into_iter()
+        .map(|f| {
+            let weight = f.weight;
+            crate::search::FactHit::new(f, weight, "weight")
+        })
+        .collect();
+    crate::search::rank_facts(&mut hits);
+    if limit >= 0 {
+        hits.truncate(limit as usize);
+    }
+    Ok(hits.into_iter().map(|h| h.fact).collect())
 }
 
 /// Bi-temporal point query: what was true (VALID time) about a node at `as_of`.
@@ -1167,9 +1198,10 @@ pub fn facts_as_of(conn: &Connection, node_id: &str, as_of: &str, limit: i64) ->
            AND (valid_to IS NULL OR valid_to > ?2)
          ORDER BY ingested_at DESC LIMIT ?3",
     )?;
-    let facts = stmt
+    let mut facts = stmt
         .query_map(params![node_id, as_of, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, false);
     Ok(facts)
 }
 
@@ -1187,9 +1219,10 @@ pub fn timeline(
            AND (?3 IS NULL OR COALESCE(valid_from, ingested_at) <= ?3)
          ORDER BY COALESCE(valid_from, ingested_at) ASC",
     )?;
-    let facts = stmt
+    let mut facts = stmt
         .query_map(params![node_id, from, to], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, false);
     Ok(facts)
 }
 
@@ -2083,9 +2116,10 @@ pub fn facts_by_tag(conn: &Connection, tag: &str, limit: i64) -> Result<Vec<Fact
         "SELECT * FROM fact_current WHERE LOWER(COALESCE(tags,'')) LIKE ?1
          ORDER BY ingested_at DESC LIMIT ?2",
     )?;
-    let facts = stmt
+    let mut facts = stmt
         .query_map(params![pattern, limit], row_to_fact)?
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attach_evidence(conn, &mut facts, false);
     Ok(facts)
 }
 

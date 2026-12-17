@@ -359,7 +359,7 @@ fn kg_shadow_queue(conn: &Connection, args: &Value) -> mecha_graph_core::Result<
     let (live, served) = mecha_graph_core::shadow::shadow_counts(conn)?;
     Ok(json!({
         "surfaced_total": total,
-        "surfaced": q.iter().map(|s| json!({
+        "surfaced": q.iter().map(|s| s.fact.evidence.annotate(json!({
             "fact_uid": s.fact.uid,
             "statement": s.fact.statement,
             "predicate": s.fact.predicate,
@@ -368,7 +368,7 @@ fn kg_shadow_queue(conn: &Connection, args: &Value) -> mecha_graph_core::Result<
             "reasons": s.reasons,
             "touches": s.touches,
             "last_served": s.last_served,
-        })).collect::<Vec<_>>(),
+        }))).collect::<Vec<_>>(),
         "shadow_live": live,
         "shadow_served": served,
         "note": "verdicts are human-gated: mecha-graph shadow --confirm <uid> / --refute <uid> --reason '…'",
@@ -465,10 +465,10 @@ fn kg_search(
         let mut items = vec![];
         for e in &entities {
             for f in fact::facts_as_of(conn, &e.node_id, as_of, 25)? {
-                items.push(json!({
+                items.push(f.evidence.annotate(json!({
                     "kind": "fact", "id": f.uid, "text": f.statement,
                     "valid_from": f.valid_from, "valid_to": f.valid_to
-                }));
+                })));
             }
         }
         return Ok(json!({
@@ -601,7 +601,7 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
     let facts: Vec<Value> = fact::facts_for_node(conn, &node.id, 25)?
         .into_iter()
         .map(|f| {
-            json!({
+            f.evidence.annotate(json!({
                 "uid": f.uid, "statement": f.statement, "predicate": f.predicate,
                 // 'negative' is a recorded DENIAL, not a weak belief: it
                 // means this was asked and answered no. Do not re-assert it.
@@ -611,7 +611,7 @@ fn kg_entity(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
                 // review-on-use: 'shadow' facts are served but unvetted;
                 // anything not 'reviewed' is unreviewed.
                 "tier": f.tier
-            })
+            }))
         })
         .collect();
     let episodes: Vec<Value> = episode::episodes_for_node(conn, &node.id, 8)?
@@ -721,12 +721,12 @@ fn kg_timeline(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Valu
         fact::timeline(conn, &node.id, args["from"].as_str(), args["to"].as_str())?
             .into_iter()
             .map(|f| {
-                json!({
+                f.evidence.annotate(json!({
                     "uid": f.uid, "statement": f.statement,
                     "valid_from": f.valid_from, "valid_to": f.valid_to,
                     "ingested_at": f.ingested_at, "invalidated_at": f.invalidated_at,
                     "superseded": f.invalidated_at.is_some()
-                })
+                }))
             })
             .collect();
 
@@ -966,9 +966,9 @@ fn kg_related(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value
             json!({
                 "id": e.node.id, "name": e.node.name, "type": e.node.node_type,
                 "depth": e.depth,
-                "via": e.edge.map(|ed| json!({
+                "via": e.edge.map(|ed| ed.evidence.annotate(json!({
                     "predicate": ed.predicate, "from": ed.from_id, "to": ed.to_id
-                }))
+                })))
             })
         })
         .collect();
@@ -1205,7 +1205,7 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
     let items: Vec<Value> = checks
         .iter()
         .map(|c| {
-            json!({
+            c.evidence.annotate(json!({
                 "fact_uid": c.fact_uid,
                 "statement": c.statement,
                 "predicate": c.predicate,
@@ -1215,7 +1215,7 @@ fn kg_verify(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
                 "supported_by": c.supported_by,
                 "observations": c.observations,
                 "conflicts_with": c.conflicts_with,
-            })
+            }))
         })
         .collect();
     let findings = items
@@ -1275,6 +1275,8 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         // cites (`project:<id>`), where the name is prose.
         "project_id": t.project_id,
         "waiting_on": t.waiting_on, "about": t.about,
+        "waiting_on_evidence": t.waiting_on_evidence,
+        "previously_waiting_on_evidence": t.previously_waiting_on_evidence,
         // Why a task with no live association is on this entity's card.
         "previously_waiting_on": t.previously_waiting_on,
         // Present only when the extractor's date could not be read, which is
@@ -3194,5 +3196,65 @@ mod tests {
         // The uncapped route is the one the card points at.
         let full = kg_task_list(&conn, &json!({ "entity": "Wren" })).unwrap();
         assert_eq!(full["items"].as_array().unwrap().len(), 20);
+    }
+}
+
+#[cfg(test)]
+mod serving_tests {
+    use super::*;
+    #[test]
+    fn task_links_retain_their_acceptance_and_support() {
+        let conn = db::open_memory().unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("fixture", "person", "Zellifin")).unwrap();
+        let created =
+            kg_task_create(&conn, &json!({"name":"inspect kiln","about":["Zellifin"]})).unwrap();
+        assert_eq!(created["about"][0]["unreviewed"], false);
+        assert_eq!(created["about"][0]["evidence_tier"], "confirmed");
+        let updated = kg_task_update(
+            &conn,
+            &json!({"task":created["id"],"waiting_on":"Zellifin"}),
+        )
+        .unwrap();
+        assert_eq!(
+            updated["task"]["waiting_on_evidence"]["evidence_tier"],
+            "confirmed"
+        );
+    }
+
+    #[test]
+    fn fact_projections_include_evidence_even_for_a_traversed_edge() {
+        let conn = db::open_memory().unwrap();
+        for name in ["Kilnfixture", "Clayfixture"] {
+            graph::upsert_node(&conn, &graph::Node::new(name, "topic", name)).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO episode (id,uid,source,source_id,body,occurred_at,content_hash)
+            VALUES (1,'a','note','a','Clay sample','2026-01-01','a')",
+        )
+        .unwrap();
+        let uid = fact::assert_fact(
+            &conn,
+            "Kilnfixture",
+            "uses",
+            Some("Clayfixture"),
+            None,
+            "Kilnfixture uses clay",
+            Some(1),
+            None,
+            0.9,
+            "llm",
+        )
+        .unwrap();
+        let args = json!({"name_or_id":"Kilnfixture","entity":"Kilnfixture","id":"Kilnfixture","query":"Kilnfixture","as_of":"2099-01-01","fact":uid});
+        for row in [
+            &kg_entity(&conn, &args).unwrap()["facts"][0],
+            &kg_related(&conn, &args).unwrap()["items"][0]["via"],
+            &kg_timeline(&conn, &args).unwrap()["facts"][0],
+            &kg_search(&conn, &embed::Embedder::default(), &args).unwrap()["items"][0],
+            &kg_verify(&conn, &args).unwrap()["items"][0],
+        ] {
+            assert_eq!(row["evidence_tier"], "unverified", "{row}");
+            assert_eq!(row["quote"], "Clay sample");
+        }
     }
 }

@@ -37,11 +37,27 @@ JSON, no flag needed.
 | `episodes` | Browse episodes. |
 | `raw <uid>` | The archived raw content behind an episode, from inside the encrypted store. |
 | `stats` | Health stats: episodes by source, nodes by type, live facts, enrichment/embedding coverage. |
-| `evidence [--json]` | Read-only report on fact origins, evidence tiers, corroboration, employment coverage, review queues and human verdicts. For live person-to-org `works_at` facts, `affiliation_agrees` counts a live `affiliated_with` link to the same org, `affiliation_differs` counts links only to other orgs and `affiliation_none` counts no org link. An address does not establish employment. Shows aggregate counts and rates without fact text. |
+| `evidence [--json]` | Read-only report on fact origins, evidence tiers by acceptance route (`tiers.by_route`), corroboration, employment coverage, review queues and human verdicts. For live person-to-org `works_at` facts, `affiliation_agrees` counts a live `affiliated_with` link to the same org, `affiliation_differs` counts links only to other orgs and `affiliation_none` counts no org link. An address does not establish employment. Shows aggregate counts and rates without fact text. |
+| `evidence-compare --queries <PATH> [--k 10]` | Compare the old and new fact rankings read-only. Supply one query per line. Blank lines are skipped. |
 | `summarize` | Refresh generated entity-scope summaries. |
 | `memory-md` | Generate the boot-injection memory file (~500 tokens) — a digest an agent can load at session start. |
 | `tags` | Every tag in use. |
 | `contacts <prefix>` | Address-book lookup for a recipient field: contacts whose name, alias or address starts with the prefix (any word start of a name, after a space or hyphen), those beginning with it first, then your busiest correspondents, no-reply addresses left out. `--limit` counts contacts (default 8, max 50), each with every address on file. Names and addresses only. `--json`: `[{node_id, node_type, name, email, interaction_count, last_email_at, last_seen_at}]`. |
+
+Fact results include `evidence_tier` (`confirmed`, `repeated` or
+`unverified`). Repeated and unverified facts can include a supporting
+`quote`. The existing `tier` field still describes acceptance. A ladder
+acceptance alone leaves a fact unverified. `query --as-of` now honors
+JSON output and lists the facts in `items`. See
+`evidence --json` under `tiers.by_route.precheck_auto.unverified` for the count.
+
+`evidence-compare` uses keyword search on the default sensitivity setting.
+Both rankings use the same candidate pool, before the router adds demand
+or mixes in episodes. Each output row corresponds to one query in file
+order. `old` and `new` count the evidence tiers among the first k facts.
+`positions_changed` counts slots containing a different fact, including
+replacements. `entered` and `left` count changes in membership. The command
+prints no queries, names, ids or statements and records no retrievals.
 
 ## Curate — the review loop
 

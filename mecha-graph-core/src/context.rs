@@ -100,6 +100,8 @@ pub struct AssembledContext {
     /// Facts from the bounded edge neighborhood, rendered with valid_from
     /// ("as of ..."), because undated personal facts age badly (§8.3).
     pub facts: Vec<String>,
+    /// In the same order as the rendered facts, including after truncation.
+    pub fact_evidence: Vec<crate::trust::FactEvidence>,
     pub truncated: bool,
     pub budget_tokens: usize,
 }
@@ -170,6 +172,7 @@ pub fn assemble_context(
     }
 
     // Neighborhood facts, bounded.
+    let mut fact_evidence = Vec::new();
     let mut fact_lines = Vec::new();
     let mut spent_facts = 0usize;
     for f in fact::facts_for_node(conn, node_id, 50)? {
@@ -187,18 +190,21 @@ pub fn assemble_context(
             Some(v) => format!("{unrev}{neg}as of {}: {}", v, f.statement),
             None => format!("{unrev}{neg}{}", f.statement),
         };
-        let t = estimate_tokens(&line);
+        let line = format!("{line} [{}]", f.evidence.evidence_tier.label());
+        let t = estimate_tokens(&line) + estimate_tokens(&f.evidence.label());
         if spent_facts + t > fact_budget {
             truncated = true;
             break;
         }
         spent_facts += t;
         fact_lines.push(line);
+        fact_evidence.push(f.evidence);
     }
 
     Ok(AssembledContext {
         sections,
         facts: fact_lines,
+        fact_evidence,
         truncated,
         budget_tokens,
     })
