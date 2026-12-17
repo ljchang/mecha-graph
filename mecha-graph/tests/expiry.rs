@@ -185,9 +185,16 @@ fn windows_bands_acceptance_and_oldest_first_cap_use_the_latest_clock() {
         UPDATE fact_observation SET observed_at=datetime('now','-180 days') WHERE fact_id=(SELECT id FROM fact WHERE object_value='shadow');
         UPDATE fact SET ingested_at=datetime('now','-90 days') WHERE object_value='boundary';
         UPDATE fact SET ingested_at=datetime('now','-89 days') WHERE object_value='young';").unwrap();
+    // A preview shows the cap: what an apply would close, with nothing closed.
+    let preview = f.json(&["expire", "--limit", "1", "--json"]);
+    assert_eq!(preview["eligible"], 3);
+    assert_eq!(preview["within_limit"], 1);
+    assert_eq!(preview["closed"], 0);
+    assert_eq!(preview["remaining"], 3);
     let r = f.json(&["expire", "--limit", "1", "--apply", "--json"]);
     assert_eq!(r["eligible"], 3);
     assert_eq!(r["closed"], 1);
+    assert_eq!(r["within_limit"], 1);
     assert_eq!(r["remaining"], 2);
     assert_eq!(r["by_tier"]["unverified"], 2);
     assert_eq!(r["by_tier"]["repeated"], 1);

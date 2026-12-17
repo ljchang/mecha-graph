@@ -66,6 +66,9 @@ pub struct Report {
     pub limit: usize,
     pub closed: usize,
     pub remaining: usize,
+    /// What an apply at this limit would close. On an applied run it
+    /// equals `closed`.
+    pub within_limit: usize,
     pub kept_by_retrieval: usize,
     pub protected: Protected,
     pub by_tier: TierCounts,
@@ -210,6 +213,7 @@ pub fn sweep(conn: &Connection, apply: bool, limit: usize) -> Result<(Report, Op
     let now = ids::now();
     let (mut report, due) = plan(&tx, &now, limit)?;
     report.remaining = report.eligible;
+    report.within_limit = due.len();
     if !apply {
         return Ok((report, None));
     }

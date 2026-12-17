@@ -366,8 +366,8 @@ pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> Strin
     }
     writeln!(
         out,
-        "scanned {} · eligible {} · closed {} · limit {} · remaining {}",
-        r.scanned, r.eligible, r.closed, r.limit, r.remaining
+        "scanned {} · eligible {} · within limit {} · closed {} · limit {} · remaining {}",
+        r.scanned, r.eligible, r.within_limit, r.closed, r.limit, r.remaining
     )
     .unwrap();
     writeln!(
@@ -638,7 +638,7 @@ pub fn render_stats(h: &HealthStats, style: &Style) -> String {
         h.merge_queue_depth, h.live_contradictions, h.llm_only_facts
     ));
     out.push_str(&format!(
-        "  decayed beliefs {} (valid time closed, never invalidated)\n",
+        "  decayed beliefs {} (valid time closed by decay; expiry is counted apart)\n",
         h.decayed_beliefs
     ));
 

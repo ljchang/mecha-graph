@@ -153,7 +153,8 @@ without expiring anything.
 The report counts all eligible facts before the cap by evidence tier,
 reviewed or shadow acceptance, route, the 15 most common predicates and
 elapsed days (90 to under 180, 180 to under 365, and 365 or more).
-`remaining` counts eligible facts left live. `kept_by_retrieval` counts
+`remaining` counts eligible facts left live. `within_limit` is what an
+apply at this limit would close, so a preview shows the cap. `kept_by_retrieval` counts
 facts that would otherwise have expired. Each protected fact counts once,
 in order of denial, aggregate, correction, task association, dispute and
 Confirmed evidence.
