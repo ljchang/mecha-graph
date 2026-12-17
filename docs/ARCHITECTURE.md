@@ -253,8 +253,9 @@ The `mail_domains` report still counts people across all their addresses.
 For affiliations the planner resolves each institutional domain separately,
 using the same whole-label matching and tie breakers. It reuses the org
 holding the ROR id, including one keyed in this plan. If no node holds the
-id and it remains a name or alias candidate for an unresolved org, the
-planner skips both node creation and affiliation and counts the pair under
+id and it is a name or alias candidate of any existing org node (unresolved,
+keyed to another record, or keyed in this plan), the planner skips both node
+creation and affiliation and counts the pair under
 `org_node_may_exist`. Otherwise it creates the missing org with the registry
 display name (falling back to a label) and no extra aliases.
 

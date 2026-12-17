@@ -5238,9 +5238,9 @@ mod tests {
         let expected = serde_json::json!({
             "registry_records":4,
             "would_write":{
-                "identifiers_added":2, "org_nodes_created":1, "affiliation_facts_written":8,
+                "identifiers_added":1, "org_nodes_created":0, "affiliation_facts_written":4,
                 "org_already_has_ror":2, "ror_held_by_another_node":2, "affiliation_already_present":0,
-                "affiliation_decided_before":0, "org_node_may_exist":3,
+                "affiliation_decided_before":0, "org_node_may_exist":7,
                 "org_no_match":1, "org_acronym_only":1, "org_unresolved":1,
                 "domain_no_match":1, "domain_unresolved":0, "domain_conflict":1,
                 "ror_holder_not_org":0, "missing_display_name":0

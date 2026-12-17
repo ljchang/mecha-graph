@@ -660,8 +660,12 @@ impl Plan {
             });
             holders.insert(ror, holder);
         }
-        let mut unresolved = Candidates::new();
+        // Every record an existing org node's names could mean. A holder is
+        // looked up first, so this only stops a second node being created
+        // for a record some node may already be, keyed or not.
+        let mut may_exist = Candidates::new();
         for (node, org) in &orgs.nodes {
+            may_exist.extend(&org.names.ids);
             if org.has_ror {
                 counts.org_already_has_ror += 1;
                 continue;
@@ -669,7 +673,6 @@ impl Plan {
             let Some(id) = org.matched(registry) else {
                 if !org.names.ids.is_empty() {
                     counts.org_unresolved += 1;
-                    unresolved.extend(&org.names.ids);
                 } else if org.names.acronym {
                     counts.org_acronym_only += 1;
                 } else {
@@ -702,7 +705,7 @@ impl Plan {
                         counts.ror_holder_not_org += 1;
                         continue;
                     }
-                    None if unresolved.contains(&id) => {
+                    None if may_exist.contains(&id) => {
                         counts.org_node_may_exist += 1;
                         continue;
                     }
@@ -951,6 +954,22 @@ mod tests {
         assert_eq!(result["written"]["org_unresolved"], 1);
         assert_eq!(result["org_nodes"]["acronym_only"], 1);
         assert_eq!(result["org_nodes"]["ambiguous_unresolved"], 1);
+    }
+
+    /// A node keyed to another record can still share this record's name.
+    #[test]
+    fn settled_domain_does_not_duplicate_an_org_keyed_to_another_record() {
+        let (conn, file) = fixture();
+        org(&conn, "o", "Shared Grove");
+        graph::upsert_identifier(&conn, "ror", "ror-b", "o", "fixture").unwrap();
+        person(&conn, &["quartz"]);
+        let before = conn.total_changes();
+        let result = serde_json::to_value(apply(&conn, file.path()).unwrap()).unwrap();
+        let counts = &result["written"];
+        assert_eq!(counts["org_nodes_created"], 0);
+        assert_eq!(counts["affiliation_facts_written"], 0);
+        assert_eq!(counts["org_node_may_exist"], 1);
+        assert_eq!(conn.total_changes(), before);
     }
 
     #[test]

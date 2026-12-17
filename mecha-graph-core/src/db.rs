@@ -108,7 +108,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 
 /// Run migrations on an existing store without creating a database or its directory.
 pub fn open_existing(path: &Path) -> Result<Connection> {
-    open_writable(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    open_writable(path, OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE)
 }
 
 fn open_writable(path: &Path, flags: OpenFlags) -> Result<Connection> {
