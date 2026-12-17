@@ -1,4 +1,4 @@
-//! Report-only evidence tiers. Nothing here writes a belief or its stored tier.
+//! Shared sighting rules and report-only evidence tiers.
 
 use crate::{episode, fact, Result};
 use chrono::{DateTime, NaiveDate};
@@ -149,6 +149,16 @@ pub(crate) fn measure(sightings: &[Sighting], extractor: &str) -> Measures {
     }
 }
 
+/// The episode and method must both be independent evidence. The caller
+/// supplies a SQL method expression and aliases the episode as `e`.
+pub(crate) fn sighting_sql(method: &str) -> String {
+    format!(
+        "{} AND {}",
+        episode::can_corroborate_sql(),
+        fact::not_aggregate_expr(method)
+    )
+}
+
 /// Load the founding citation (including legacy citation-only facts) and
 /// the observation trail together. Keep methods distinct so a later attendee
 /// observation can confirm an existing fact even on the same episode.
@@ -167,21 +177,18 @@ pub(crate) fn sightings(
             SELECT id, episode_id, COALESCE(extractor,'') AS extractor FROM {scope}
          ), citations AS (
             SELECT id AS fact_id, episode_id, 'asserted' AS kind, extractor AS method
-            FROM facts WHERE episode_id IS NOT NULL AND {founding}
+            FROM facts WHERE episode_id IS NOT NULL
             UNION
             SELECT o.fact_id, o.episode_id, o.kind, o.method
             FROM fact_observation o JOIN facts f ON f.id=o.fact_id
-            WHERE (o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL AND {observed})
+            WHERE (o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL)
                OR (o.kind='verified' AND o.method='user')
          )
          SELECT c.fact_id, c.kind, c.method, e.source, e.source_id, e.occurred_at
          FROM citations c LEFT JOIN episode e ON e.id=c.episode_id
          WHERE c.kind='verified'
-            OR (e.id IS NOT NULL AND NOT ({own}) AND NOT ({door}))",
-        founding = fact::not_aggregate_expr("extractor"),
-        observed = fact::not_aggregate_expr("o.method"),
-        own = episode::own_source_sql(),
-        door = episode::agent_door_sql(),
+            OR ({sighting})",
+        sighting = sighting_sql("c.method"),
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(fact_id))?;
     let mut by_fact = HashMap::<i64, Vec<Sighting>>::new();

@@ -564,10 +564,10 @@ enum Command {
     /// to entities: identifiers, works_at/authored/role facts, mentions
     ReflectProcess,
     /// Auto-triage the review queue: drop duplicates (vs the graph and
-    /// within the queue), flag contradictions, optionally accept the rest
+    /// within the queue), flag contradictions and triage novel candidates
     Precheck {
-        /// Also accept clean novel candidates (resolvable subject, no
-        /// conflict). Conflicts and unknown subjects always stay for review.
+        /// Accept clean novel candidates when the autonomy ladder permits.
+        /// A supported vet verdict never grants acceptance.
         #[arg(long)]
         auto_accept: bool,
         /// Run blind on purpose: skip the embedding tier (deterministic
@@ -5380,7 +5380,19 @@ mod tests {
             serde_json::to_value(&report).unwrap()["tiers"]["total"]["confirmed"],
             1
         );
+        let value = serde_json::to_value(&report).unwrap();
+        for (label, count) in [
+            ("affiliation_agrees", 0),
+            ("affiliation_differs", 0),
+            ("affiliation_none", 1),
+        ] {
+            assert!(text
+                .lines()
+                .any(|line| line.split_whitespace().eq([label, &count.to_string()])));
+            assert_eq!(value["works_at"][label], count);
+        }
         for output in [text, json] {
+            assert!(output.contains("An affiliation is an address, not employment."));
             assert!(
                 output.contains("unverified")
                     && output.contains("repeated")

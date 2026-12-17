@@ -258,6 +258,9 @@ pub struct WorksAt {
     pub domain_agrees: usize,
     pub domain_agrees_by_tier: TierCounts,
     pub domain_disagrees: usize,
+    pub affiliation_agrees: usize,
+    pub affiliation_differs: usize,
+    pub affiliation_none: usize,
 }
 
 #[derive(Default)]
@@ -297,6 +300,12 @@ impl WorksAtReport {
             }
         }
 
+        // MAX over live org links: any match wins, and no rows yield NULL.
+        match row.get::<_, Option<bool>>("affiliation_matches")? {
+            Some(true) => c.affiliation_agrees += 1,
+            Some(false) => c.affiliation_differs += 1,
+            None => c.affiliation_none += 1,
+        }
         c.facts += 1;
         c.people += usize::from(self.people.insert(person));
         c.orgs += usize::from(self.orgs.insert(org));
@@ -359,7 +368,7 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
     Ok(decision)
 }
 
-// Both precheck and kg_upsert call accept_candidate_opts with the same
+// Historically precheck and kg_upsert both wrote the same auto
 // reviewer. Promotions set promoted_at and demotions never clear it. A
 // class with no promotion cannot have used the ladder. A promotion alone
 // cannot tell us which branch a specific acceptance took.
@@ -569,6 +578,11 @@ SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
        ) AND (f.object_id IS NULL OR EXISTS (
            SELECT 1 FROM nodes WHERE id=f.object_id AND node_type='org'
        )) END AS person_subject,
+       CASE WHEN f.predicate='works_at' THEN (
+           SELECT MAX(a.object_id=f.object_id)
+           FROM fact_current a JOIN nodes org ON org.id=a.object_id AND org.node_type='org'
+           WHERE a.subject_id=f.subject_id AND a.predicate='affiliated_with'
+       ) END AS affiliation_matches,
        julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
@@ -672,6 +686,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
             "Historical verdicts follow review --proposers, including legacy accepts without a reviewer.",
             "Days use UTC episode dates. Kinds group sources by prefix. Repetition requires two dates and two origins.",
             "Computed tiers are report-only. Owner verification or structured evidence can confirm even a single sighting.",
+            "An affiliation is an address, not employment.",
             "The public mail provider list is fixed and small, so person_has_org_email is an upper bound.",
             "Pending contradictions take precedence over similarity. Retrieval is read for facts only; a pending candidate has none.",
         ],
@@ -844,6 +859,69 @@ mod tests {
         assert_eq!(w.domain_disagrees, 1);
         let t = w.domain_agrees_by_tier;
         assert_eq!((t.unverified, t.repeated, t.confirmed), (1, 1, 1));
+    }
+
+    #[test]
+    fn works_at_compares_each_live_pair_with_live_org_affiliations_once() {
+        let conn = fixture();
+        for (id, kind) in [
+            ("hidden-p1", "person"),
+            ("hidden-p2", "person"),
+            ("hidden-p3", "person"),
+            ("hidden-a", "org"),
+            ("hidden-b", "org"),
+            ("hidden-c", "org"),
+        ] {
+            graph::upsert_node(&conn, &graph::Node::new(id, kind, id)).unwrap();
+        }
+        let link = |person, predicate, org: Option<&str>, extractor| {
+            fact::assert_fact(
+                &conn,
+                person,
+                predicate,
+                org,
+                org.is_none().then_some("hidden-text"),
+                "hidden-statement",
+                None,
+                None,
+                0.8,
+                extractor,
+            )
+            .unwrap()
+        };
+        for org in ["hidden-a", "hidden-b", "hidden-c"] {
+            link("hidden-p1", "works_at", Some(org), "llm");
+        }
+        link("hidden-p2", "works_at", Some("hidden-a"), "llm");
+        link("hidden-p3", "works_at", Some("hidden-a"), "llm");
+        link("hidden-p1", "works_at", None, "llm");
+        link("widget", "works_at", Some("hidden-a"), "llm");
+        link(
+            "hidden-p1",
+            "affiliated_with",
+            Some("hidden-a"),
+            "maildomain",
+        );
+        link("hidden-p1", "affiliated_with", Some("hidden-b"), "llm");
+        link("hidden-p2", "affiliated_with", Some("widget"), "maildomain");
+        link("hidden-p2", "affiliated_with", None, "llm");
+        for (org, change) in [
+            ("hidden-a", "polarity='negative'"),
+            ("hidden-b", "invalidated_at='2026-02-01'"),
+            ("hidden-c", "valid_to='2026-02-01'"),
+        ] {
+            let uid = link("hidden-p2", "affiliated_with", Some(org), "maildomain");
+            conn.execute(&format!("UPDATE fact SET {change} WHERE uid=?1"), [uid])
+                .unwrap();
+        }
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        let report = serde_json::to_value(report(&conn).unwrap()).unwrap();
+        let w = &report["works_at"];
+        assert_eq!(w["facts"], 5);
+        assert_eq!(w["affiliation_agrees"], 2);
+        assert_eq!(w["affiliation_differs"], 1);
+        assert_eq!(w["affiliation_none"], 2);
+        assert!(!report.to_string().contains("hidden-"));
     }
 
     #[test]

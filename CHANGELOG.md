@@ -35,7 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer count as independent.
 - `mecha-graph evidence` shows how many live `works_at` facts have keys for
   a future check and how often email and URL domains agree by evidence tier.
-  This read-only section reports counts only.
+  It also counts how often live affiliations match the employer, point
+  only to other organisations or are absent. An address does not establish
+  employment. This read-only section reports counts only.
 - `kg_upsert` marks a fact whose `source` names a structured importer
   (`attendee`, `cv`, `manual`, `maildomain`) as an agent's (`agent:<name>`),
   so a caller's label cannot stand in for a structured source.
@@ -43,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over anything the caller sent. The evidence tiers give a stamped episode
   no credit as a sighting, whatever `source` the caller named. Episodes
   written before this change carry no stamp.
+
+### Changed
+
+- `kg_upsert` stages fact proposals at every confidence, including 0.9 and
+  above. The response contains the candidate id.
+- `precheck --auto-accept` now uses only the autonomy ladder. Vet verdicts
+  remain on file. A `supported` verdict cannot promote a candidate.
+  `evidence` still identifies both historical acceptance routes.
 
 ### Removed
 - **The Bee suggested-facts lane, both directions** (`bee-facts`, and its
@@ -70,6 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fact assertions, restatement folds and confidence recomputation now
+  exclude episodes stamped by `kg_upsert` even under an importer's name.
+  Agent and probe episodes retain provenance and supply zero observations.
+  Redaction and undo follow the same rule.
 - **The 08:00 precheck (`nightly-mecha.sh`) now sees last night's facts.**
   `nightly.sh` embeds before its own precheck, so everything that pass
   minted or accepted had no vector until the next night, and the morning

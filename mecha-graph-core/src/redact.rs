@@ -409,24 +409,23 @@ fn purge_one(
             touched.insert(o.clone());
         }
     }
-    // Its sightings of facts founded elsewhere, and whether any of them
-    // moved the counter. `fact::assert_fact` counts a corroboration once
-    // per distinct episode and never for probe/agent sources; undoing it
-    // follows the same rule.
+    // Every affected fact needs a recompute. Only a supporting episode
+    // moved its counter, once even if it appears several times.
     let sighted: Vec<(i64, bool)> = {
-        let mut stmt = conn.prepare(
-            "SELECT fact_id, MAX(kind = 'corroborated') FROM fact_observation
-             WHERE episode_id = ?1
-               AND fact_id NOT IN (SELECT id FROM fact WHERE episode_id = ?1
+        let mut stmt = conn.prepare(&format!(
+            "SELECT o.fact_id, MAX(o.kind='corroborated' AND {sighting})
+             FROM fact_observation o JOIN episode e ON e.id=o.episode_id
+             WHERE o.episode_id = ?1
+               AND o.fact_id NOT IN (SELECT id FROM fact WHERE episode_id = ?1
                                    AND NOT (extractor IS 'npmi' AND object_id IS NOT NULL))
-             GROUP BY fact_id",
-        )?;
+             GROUP BY o.fact_id",
+            sighting = crate::trust::sighting_sql("o.method"),
+        ))?;
         let rows = stmt
             .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
         rows
     };
-    let counted = source_counts(&t.source);
 
     // Facts it founded, with everything keyed on them — less the derived
     // beliefs, which are settled once the mentions are gone.
@@ -474,9 +473,9 @@ fn purge_one(
         if !live {
             continue;
         }
-        if *corroborated && counted {
+        if *corroborated {
             conn.execute(
-                "UPDATE fact SET observation_count = MAX(observation_count - 1, 1) WHERE id = ?1",
+                "UPDATE fact SET observation_count = MAX(observation_count - 1, 0) WHERE id = ?1",
                 params![fid],
             )?;
         }
@@ -659,12 +658,6 @@ fn purge_one(
     rep.redacted += 1;
     rep.uids.push(t.uid.clone());
     Ok(())
-}
-
-/// Does a sighting from this source move a fact's corroboration counter?
-/// Exclude probe and agent sources using the same rule as `episode::own_source_sql`.
-pub(crate) fn source_counts(source: &str) -> bool {
-    !crate::episode::own_source(source)
 }
 
 /// `retrieval_touch` and `event_log` rows naming an episode or its facts.
@@ -2085,6 +2078,77 @@ mod tests {
         assert_eq!(state(&conn).0, 2);
         redact_source(&conn, "Agent:mecha", "s", false).unwrap();
         assert_eq!(state(&conn).0, 2);
+    }
+
+    #[test]
+    fn redaction_and_undo_leave_counts_alone_for_a_stamped_sighting() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("p1", "person", "Fixture One")).unwrap();
+        let mut stamped = ep("calendar.event", "door", "fixture");
+        stamped.meta = Some(serde_json::json!({"via":"kg_upsert"}));
+        let (id, _) = upsert_episode(&conn, &stamped).unwrap();
+        let uid = uid_of(&conn, id);
+        let claim = || {
+            assert_fact(
+                &conn,
+                "p1",
+                "uses",
+                None,
+                Some("kiln"),
+                "Uses a kiln.",
+                None,
+                None,
+                0.7,
+                "test",
+            )
+            .unwrap()
+        };
+        let fuid = claim();
+        claim();
+        let fact = || crate::fact::get_fact_by_uid(&conn, &fuid).unwrap().unwrap();
+        let before = fact();
+        crate::fact::record_observation(
+            &conn,
+            before.id,
+            Some(id),
+            "corroborated",
+            "llm",
+            Some(1.0),
+        )
+        .unwrap();
+        assert!(redact_episode_undoable(&conn, &uid).unwrap());
+        assert_eq!(fact().observation_count, before.observation_count);
+        undo_last(&conn).unwrap().unwrap();
+        assert_eq!(fact().observation_count, before.observation_count);
+        assert_eq!(fact().confidence, before.confidence);
+    }
+
+    #[test]
+    fn removing_the_only_independent_sighting_can_restore_a_zero_count() {
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("p1", "person", "Fixture One")).unwrap();
+        let (agent, _) = upsert_episode(&conn, &ep("agent:fixture", "door", "fixture")).unwrap();
+        let (note, _) = upsert_episode(&conn, &ep("note", "one", "fixture")).unwrap();
+        let claim = |id| {
+            assert_fact(
+                &conn,
+                "p1",
+                "uses",
+                None,
+                Some("kiln"),
+                "Uses a kiln.",
+                Some(id),
+                None,
+                0.7,
+                "llm",
+            )
+            .unwrap()
+        };
+        let uid = claim(agent);
+        claim(note);
+        redact_source(&conn, "note", "one", false).unwrap();
+        let f = crate::fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap();
+        assert_eq!(f.observation_count, 0);
     }
 
     #[test]

@@ -463,6 +463,9 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
             Some(&w.domain_agrees_by_tier),
         ),
         ("domain_disagrees", w.domain_disagrees, None),
+        ("affiliation_agrees", w.affiliation_agrees, None),
+        ("affiliation_differs", w.affiliation_differs, None),
+        ("affiliation_none", w.affiliation_none, None),
     ] {
         write!(out, "{label:<width$} {count:>9}").unwrap();
         if let Some(t) = tiers {

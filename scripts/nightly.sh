@@ -12,7 +12,7 @@
 #   EXTRACT_EXCLUDE="calendar.event"  # sources kept OUT of LLM extraction
 #                            # (space-separated; empty string = extract all)
 #   SUMMARIZE_LIMIT=30       # scope summaries refreshed per night (§4.5)
-#   PRECHECK_AUTO_ACCEPT=0   # 0 disables auto-accept (durable predicates only)
+#   PRECHECK_AUTO_ACCEPT=0   # 0 disables ladder auto-accept
 #   PRECHECK_TRIAGE=0        # 0 disables the calibrated triage lanes (fold
 #                            # restatements, reject one-off subjects)
 #   PRECHECK_RETRY_WAIT=150  # seconds before the one retry of a precheck
@@ -248,7 +248,7 @@ if [ "$GPU_UTIL" -le "$GPU_BUSY_THRESHOLD" ]; then
                  -e 's/^extract: stopping — \([0-9]*\) episode(s) tried, \([0-9]*\) charged.*/\2 of \1/p' \
         | tail -n 1)"
     # Auto-triage the fresh candidates: duplicates die, contradictions get
-    # flagged, and (opt-in) clean novel facts accept themselves. --triage
+    # flagged, and --auto-accept uses the autonomy ladder. --triage
     # adds the lanes calibrated on the owner's verdicts (precheck.rs):
     # restatements fold into their fact, one-off subjects are rejected.
     # A failed embed leaves a partial gap, which does not make precheck
