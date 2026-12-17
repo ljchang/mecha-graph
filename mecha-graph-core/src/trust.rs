@@ -321,8 +321,8 @@ fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashM
     let mut stmt = conn.prepare_cached(&format!(
         "{}, excerpts AS (
           SELECT f.id, e.id AS ep, e.id IS f.episode_id AS founding, e.body,
-                 COALESCE(NULLIF(instr(lower(e.body), lower(claim.statement)),0),
-                          NULLIF(instr(lower(e.body), lower(COALESCE(obj.name,claim.object_value))),0)) AS pos,
+                 COALESCE(NULLIF(instr(lower(e.body), lower(NULLIF(trim(claim.statement),''))),0),
+                          NULLIF(instr(lower(e.body), lower(NULLIF(trim(COALESCE(obj.name,claim.object_value)),''))),0)) AS pos,
                  CASE WHEN json_valid(p.payload) THEN
                     COALESCE(json_extract(p.payload,'$.evidence'),json_extract(p.payload,'$.quote'))
                  END AS excerpt

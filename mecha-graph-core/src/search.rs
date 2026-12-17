@@ -1063,6 +1063,32 @@ mod serving_tests {
     }
 
     #[test]
+    fn an_empty_object_is_not_found_at_the_start_of_every_episode() {
+        // instr(body, '') is 1 in SQLite, not 0: an empty needle would
+        // quote the opening lines of an episode that never mentions the claim.
+        let conn = fixture();
+        let body = "Other material. ".repeat(40);
+        conn.execute("UPDATE episode SET body=?1 WHERE id=1", [&body])
+            .unwrap();
+        fact::assert_fact(
+            &conn,
+            "fixture",
+            "uses",
+            None,
+            Some(""),
+            "glaze",
+            Some(1),
+            None,
+            0.99,
+            "llm",
+        )
+        .unwrap();
+        let rows = pack(&conn);
+        assert_eq!(rows[0]["evidence_tier"], "unverified");
+        assert!(rows[0].get("quote").is_none());
+    }
+
+    #[test]
     fn a_long_episode_that_never_mentions_the_fact_gives_no_quote() {
         let conn = fixture();
         let body = "Other material. ".repeat(40);
