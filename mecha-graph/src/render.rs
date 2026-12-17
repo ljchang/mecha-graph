@@ -303,6 +303,42 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
     ] {
         writeln!(out, "{label:<32} {count:>10}").unwrap();
     }
+    use mecha_graph_core::orgid::Writes;
+    let (label, counts) = match &report.writes {
+        Writes::WouldWrite(c) => ("would_write", c),
+        Writes::Written(c) => ("written", c),
+    };
+    out.push_str(&style.bold(&format!("\n{label:<32} {:>10}\n", "count")));
+    for (label, count) in [
+        ("identifiers_added", counts.identifiers_added),
+        ("org_nodes_created", counts.org_nodes_created),
+        (
+            "affiliation_facts_written",
+            counts.affiliation_facts_written,
+        ),
+        ("org_already_has_ror", counts.org_already_has_ror),
+        ("org_no_match", counts.org_no_match),
+        ("org_acronym_only", counts.org_acronym_only),
+        ("org_unresolved", counts.org_unresolved),
+        ("ror_held_by_another_node", counts.ror_held_by_another_node),
+        (
+            "affiliation_already_present",
+            counts.affiliation_already_present,
+        ),
+        ("domain_no_match", counts.domain_no_match),
+        ("domain_unresolved", counts.domain_unresolved),
+        ("domain_conflict", counts.domain_conflict),
+        ("ror_holder_not_org", counts.ror_holder_not_org),
+        ("missing_display_name", counts.missing_display_name),
+    ] {
+        writeln!(out, "{label:<32} {count:>10}").unwrap();
+    }
+    writeln!(
+        out,
+        "\n{:<32} {:>10}",
+        "registry_records", report.registry_records
+    )
+    .unwrap();
     writeln!(out, "\n{}", report.notes.join(" ")).unwrap();
     out
 }

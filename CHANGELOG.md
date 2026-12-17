@@ -12,10 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saved node ids now resolve after a merge in CLI `entity` and MCP entity
   reads. JSON includes `redirected_from` when a lookup follows a merge.
   Repairs reject the old id and report the kept id.
-- `mecha-graph org-identity --ror <PATH> [--json]` counts exact matches for
-  organisations, text employers and institutional mail domains against a
-  ROR v2 dump supplied by the operator from outside the repo. This read-only
-  dry run writes nothing.
+- `mecha-graph org-identity --ror <PATH> [--apply] [--json]` previews
+  matches against a local ROR v2 dump. It reports active registry records,
+  planned writes and skips by reason. `--apply` adds ROR identifiers,
+  missing organisations and one `affiliated_with` fact per distinct
+  person–organisation pair in one transaction. Repeat runs skip existing
+  facts. Students and alumni can hold institutional addresses, and an
+  address can be stale. The `maildomain` extractor confirms the address
+  claim and leaves `works_at` untouched.
 - `mecha-graph evidence [--json]` reports live fact origins and corroboration,
   shadow retrieval by age, pending review flags and past human verdicts.
   It opens the database read-only and prints aggregate counts and rates.
@@ -30,8 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a future check and how often email and URL domains agree by evidence tier.
   This read-only section reports counts only.
 - `kg_upsert` marks a fact whose `source` names a structured importer
-  (`attendee`, `cv`, `manual`) as an agent's (`agent:<name>`), so a caller's
-  label cannot stand in for a structured source.
+  (`attendee`, `cv`, `manual`, `maildomain`) as an agent's (`agent:<name>`),
+  so a caller's label cannot stand in for a structured source.
 - `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
   over anything the caller sent. The evidence tiers give a stamped episode
   no credit as a sighting, whatever `source` the caller named. Episodes

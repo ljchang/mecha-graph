@@ -3611,8 +3611,8 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        // 15 person slots seeded by V013, plus 'research' from V014.
-        assert_eq!((people, events), (16, 6));
+        // 15 person slots in V013, research in V014 and affiliations in V029.
+        assert_eq!((people, events), (17, 6));
     }
 
     /// The leak, closed: a write whose predicate is a morphological variant

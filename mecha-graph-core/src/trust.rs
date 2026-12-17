@@ -36,7 +36,7 @@ pub struct Support {
 }
 
 const DAILY_FAMILIES: &[&str] = &["bee", "reflect"];
-const STRUCTURED_EXTRACTORS: &[&str] = &["attendee", "cv", "manual"];
+const STRUCTURED_EXTRACTORS: &[&str] = &["attendee", "cv", "manual", "maildomain"];
 
 /// Whether a structured importer writes `name` as a fact's extractor.
 /// A door that takes its proposer from a caller must not let one through:
@@ -355,7 +355,7 @@ mod tests {
         let s = classify(&[verified], "llm");
         assert!(s.owner);
         assert_eq!((s.origins, s.tier), (0, Confirmed));
-        for extractor in ["attendee", "cv", "manual"] {
+        for extractor in ["attendee", "cv", "manual", "maildomain"] {
             let s = classify(&[], extractor);
             assert!(s.structured);
             assert_eq!(s.tier, Confirmed);

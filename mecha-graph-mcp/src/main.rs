@@ -1805,7 +1805,7 @@ mod tests {
 
     #[test]
     fn a_caller_cannot_name_itself_a_structured_source() {
-        for name in ["manual", "cv", "attendee"] {
+        for name in ["manual", "cv", "attendee", "maildomain"] {
             let conn = open_memory().unwrap();
             upsert_node(&conn, &Node::new("rowan-1", "person", "Rowan Ellery")).unwrap();
             let v = kg_upsert(
