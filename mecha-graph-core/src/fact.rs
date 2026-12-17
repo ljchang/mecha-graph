@@ -287,6 +287,9 @@ fn assert_fact_polarity(
     Ok(uid)
 }
 
+/// Deciding the counter at insert makes it agree with `recompute_confidence`:
+/// a fact founded by an agent's or an aggregate method (`linker:*`, `rule:*`)
+/// starts at zero observations, not one.
 /// Check before writing the trail. A derivation or verification on the same
 /// episode must not use up its first independent observation.
 fn counts_as_new(
@@ -1585,7 +1588,7 @@ pub fn alias_worthy(s: &str) -> bool {
 ///
 /// This is the way through the commonest accept failure — `cannot resolve
 /// subject 'X'` — without abandoning the review surface that surfaced it:
-/// the extractor wrote a name the graph almost knows ("John Kulvicki" for a
+/// the extractor wrote a name the graph almost knows ("Rowan Ellery" for a
 /// node named slightly otherwise), and the fix is a rebind plus an alias so
 /// the *next* candidate with that spelling resolves on its own.
 ///
@@ -4130,7 +4133,7 @@ mod tests {
     /// `bind` fixes the commonest accept failure and teaches the graph the
     /// spelling, so the failure does not recur.
     ///
-    /// The scenario is #4499 verbatim: an extractor writes "John Kulvicki",
+    /// The scenario: an extractor writes "Rowan Ellery",
     /// the graph holds a nearly-identical node, `accept` fails with `cannot
     /// resolve subject`, and before this the only way through was another
     /// program. After a bind: the candidate accepts, and a SECOND candidate
@@ -4139,22 +4142,22 @@ mod tests {
     #[test]
     fn bind_rebinds_the_subject_and_the_alias_prevents_the_recurrence() {
         let conn = setup();
-        // A middle initial is the real shape of #4499: "John Kulvicki" is
-        // not a substring of "John V. Kulvicki", so even the fuzzy LIKE
+        // A middle initial is the shape that matters: "Rowan Ellery" is
+        // not a substring of "Rowan V. Ellery", so even the fuzzy LIKE
         // tier cannot resolve it.
         crate::graph::upsert_node(
             &conn,
-            &crate::graph::Node::new("jk", "person", "John V. Kulvicki"),
+            &crate::graph::Node::new("re", "person", "Rowan V. Ellery"),
         )
         .unwrap();
         let stage = |stmt: &str| {
             propose_fact(
                 &conn,
                 &ProposedFact {
-                    subject: "John Kulvicki".into(),
+                    subject: "Rowan Ellery".into(),
                     predicate: "works_on".into(),
                     object: None,
-                    object_value: Some("chairing Philosophy".into()),
+                    object_value: Some("chairing Ceramics".into()),
                     statement: stmt.into(),
                     valid_from: None,
                     confidence: Some(0.9),
@@ -4166,7 +4169,7 @@ mod tests {
             )
             .unwrap()
         };
-        let cid = stage("John Kulvicki chairs the Philosophy department.");
+        let cid = stage("Rowan Ellery chairs the Ceramics department.");
         let err = accept_candidate(&conn, cid).unwrap_err();
         assert!(
             format!("{err}").contains("cannot resolve subject"),
@@ -4176,14 +4179,14 @@ mod tests {
         // Bound by explicit name — the CLI's `--to`. (Whether the top
         // *suggestion* would also have found it is `suggest_entities`'
         // business, tested where it lives.)
-        let (old, new) = bind_subject(&conn, cid, Some("John V. Kulvicki")).unwrap();
-        assert_eq!(old, "John Kulvicki");
-        assert_eq!(new, "John V. Kulvicki");
+        let (old, new) = bind_subject(&conn, cid, Some("Rowan V. Ellery")).unwrap();
+        assert_eq!(old, "Rowan Ellery");
+        assert_eq!(new, "Rowan V. Ellery");
         accept_candidate(&conn, cid).expect("bound subject accepts");
 
         // The alias outlives the bind: the same wrong spelling now resolves
         // without anyone binding anything.
-        let cid2 = stage("John Kulvicki also teaches aesthetics.");
+        let cid2 = stage("Rowan Ellery also teaches glazing.");
         accept_candidate(&conn, cid2).expect("the alias makes the next one resolve on its own");
     }
 

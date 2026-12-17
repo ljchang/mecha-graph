@@ -158,7 +158,8 @@ be staged for review:
 The staging queue (`fact_candidate`) is the membrane between "a model
 said so" and "the graph believes it": **extraction proposes, promotion
 disposes.** `mecha-graph precheck` auto-triages that queue — duplicates of known
-facts are rejected with an observation bump, in-queue repeats collapse,
+facts are rejected and recorded as a sighting (the counter moves only for
+new independent support), in-queue repeats collapse,
 conversational recaps ("X discussed Y") are dropped as bloat since the
 episode already records them, contradictions on single-valued predicates
 are flagged and always held for a human. With `--auto-accept`, only the
@@ -296,11 +297,13 @@ is recorded on the proposal and cannot trigger acceptance.
 Every episode the tool writes gets `meta.via = "kg_upsert"`
 (`episode::VIA_KEY`, `episode::VIA_AGENT_DOOR`), overwriting the caller's
 value. `trust::sightings` gives a stamped episode no credit whatever
-`source` the caller named. For a fact whose `source` names a structured
-importer (`trust::is_structured_extractor`), the door stores the extractor
-as `agent:<name>`. Other fact proposals keep the caller's source label,
-so identifying an episodeless agent proposal depends on its prefix.
-Every new agent write door must stamp episodes and protect importer names.
+`source` the caller named. For a fact proposal the door stores the
+extractor through `trust::agent_label`: any label that is not already an
+agent's becomes `agent:<label>`, so a caller can name neither a structured
+importer nor an independent method. A fact an agent's or an aggregate method
+founds starts at zero observations.
+Every new agent write door must stamp episodes and label its proposer with
+`trust::agent_label`.
 
 The evidence report, fact assertions and confidence recomputation share
 the sighting rules in `trust`. A stamped episode or an `agent:` or `probe`

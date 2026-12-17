@@ -38,9 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It also counts how often live affiliations match the employer, point
   only to other organisations or are absent. An address does not establish
   employment. This read-only section reports counts only.
-- `kg_upsert` marks a fact whose `source` names a structured importer
-  (`attendee`, `cv`, `manual`, `maildomain`) as an agent's (`agent:<name>`),
-  so a caller's label cannot stand in for a structured source.
+- `kg_upsert` marks every fact proposal's `source` as an agent's
+  (`agent:<label>`) unless it already is one, so a caller's label can stand
+  in for neither a structured source nor an independent method.
 - `kg_upsert` stamps `meta.via = "kg_upsert"` on every episode it writes,
   over anything the caller sent. The evidence tiers give a stamped episode
   no credit as a sighting, whatever `source` the caller named. Episodes
