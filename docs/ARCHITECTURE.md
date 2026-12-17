@@ -228,7 +228,11 @@ The report also groups pending candidates by age and precheck flags and
 applies `ladder::HUMAN_VERDICT_SQL` to past decisions, as `review --proposers`
 does. Both formats show aggregates without fact text. Historical
 `durable_supported` and `agent_kg_upsert` routes still describe past
-decisions. The `works_at` section counts each live person-to-org fact
+decisions. Migration 30 is a marker with no schema change: its
+`applied_at` is when the store first ran a build where only the ladder
+writes the `auto` reviewer, and an automatic acceptance reviewed after it
+is `precheck_auto` without a tie-break. A server process still running an
+older build can accept through its own door until it restarts. The `works_at` section counts each live person-to-org fact
 once against live `affiliated_with` links to org nodes. A matching org
 wins even if there are other affiliations. The other buckets cover
 only different orgs and no orgs. An address does not establish employment.

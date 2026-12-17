@@ -157,6 +157,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "mail_domain_affiliation",
         sql: V029_MAIL_DOMAIN_AFFILIATION,
     },
+    Migration {
+        version: 30,
+        name: "only_the_ladder_writes_auto",
+        sql: V030_ONLY_THE_LADDER_WRITES_AUTO,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1287,6 +1292,12 @@ INSERT OR IGNORE INTO node_slot
     (node_type, slot, kind, predicate, cardinality, route, ceiling, required) VALUES
     ('person', 'affiliations', 'predicate', 'affiliated_with', '0-n', 'derivable', 'private', 0);
 "#;
+
+/// A marker, not a schema change. Its `applied_at` is when this store
+/// started running a build in which the ladder is the only writer of the
+/// `auto` reviewer (the supported-verdict lane and the `kg_upsert` accept
+/// are gone). `evidence` reads it to label later automatic acceptances.
+const V030_ONLY_THE_LADDER_WRITES_AUTO: &str = "SELECT 1;";
 
 #[cfg(test)]
 mod tests {

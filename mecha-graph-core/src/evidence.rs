@@ -368,12 +368,17 @@ fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusql
     Ok(decision)
 }
 
-// Historically precheck and kg_upsert both wrote the same auto
-// reviewer. Promotions set promoted_at and demotions never clear it. A
+// Historically precheck, the supported-verdict lane and kg_upsert all wrote
+// the same auto reviewer. Promotions set promoted_at and demotions never clear it. A
 // class with no promotion cannot have used the ladder. A promotion alone
 // cannot tell us which branch a specific acceptance took.
 fn auto_route(row: &Row<'_>, extractor: &str, predicate: &str) -> rusqlite::Result<Route> {
     use Route::{Known, Undetermined};
+    // Since the marker migration only the ladder writes `auto`, so a later
+    // acceptance needs no tie-break. An unknown review time stays historical.
+    if row.get::<_, bool>("ladder_only_era")? {
+        return Ok(Known("precheck_auto"));
+    }
     let ladder: bool = row.get("ever_promoted")?;
     let durable = DURABLE_CLASSES.contains(&(extractor, predicate)) && row.get("supported")?;
     let upsert: bool = row.get("high_confidence_no_episode")?;
@@ -586,6 +591,8 @@ SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
        julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
+       COALESCE(c.reviewed_at >= (SELECT applied_at FROM _migrations WHERE version=30), 0)
+           AS ladder_only_era,
        EXISTS (SELECT 1 FROM class_ledger l
                WHERE l.proposer=COALESCE(c.proposed_by,'?') AND l.predicate={KEY_SQL}
                  AND (l.promoted_at IS NOT NULL OR l.rung <> 'staged')) AS ever_promoted,
@@ -702,6 +709,13 @@ mod tests {
     fn fixture() -> Connection {
         let conn = db::open_memory().unwrap();
         graph::upsert_node(&conn, &graph::Node::new("widget", "topic", "Widgetxyz")).unwrap();
+        // The fixture's acceptances are historical: reviewed before the
+        // ladder became the only writer of the auto reviewer.
+        conn.execute(
+            "UPDATE _migrations SET applied_at='2999-01-01 00:00:00' WHERE version=30",
+            [],
+        )
+        .unwrap();
         conn
     }
 
@@ -988,6 +1002,23 @@ mod tests {
         assert!(r.undetermined.keys().any(|why| why.contains("kg_upsert")));
         assert!(r.undetermined.keys().any(|why| why.contains("Supported")));
         assert_eq!(r.all.total.total, 13);
+        // The same rows reviewed after the marker have one possible writer.
+        let before = r.routes["precheck_auto"].total;
+        conn.execute(
+            "UPDATE _migrations SET applied_at='2000-01-01 00:00:00' WHERE version=30",
+            [],
+        )
+        .unwrap();
+        let later = report(&conn).unwrap();
+        assert!(
+            !later.routes.contains_key("undetermined") || later.routes["undetermined"].total < 3
+        );
+        assert!(later.routes["precheck_auto"].total > before);
+        conn.execute(
+            "UPDATE _migrations SET applied_at='2999-01-01 00:00:00' WHERE version=30",
+            [],
+        )
+        .unwrap();
         let json = serde_json::to_string(&r).unwrap();
         for private in ["Widgetxyz", "hidden-", "agent:fixture"] {
             assert!(!json.contains(private));
