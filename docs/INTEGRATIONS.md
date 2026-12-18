@@ -108,7 +108,6 @@ runs `reflect-process` to promote structured notes.
   spacing aside: the same note written slightly differently by another app
   is not read by the extractor again. One whose words changed since the
   export is read again.
-  A later edit is.
 - An empty file, a whitespace-only file and a note that is only front
   matter make no episode and are counted as empty.
 - One file never stops the rest. A file or a folder under `notes/` that
@@ -117,7 +116,7 @@ runs `reflect-process` to promote structured notes.
   UTF-8 is skipped and counted as unreadable; a file sync could not read
   is not also reported as gone. A day file not named `YYYY-MM-DD.md`, and
   a folder inside `daily/`, are counted as misplaced. Only the folder
-  itself, `daily/` or `notes/` failing to open or being a symlink, or the
+  itself, `daily/` or `notes/` failing to open, vanishing mid-scan or being a symlink, or the
   folder holding neither, fails the sync. Of two files carrying one `id`, the first by path is the note
   and the other is counted. A leading `---` block that is not a YAML
   mapping is the note's own text, so the whole file is the body and the

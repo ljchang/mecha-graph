@@ -174,9 +174,10 @@ impl Scan {
                 // It can never be keyed, so the count is its only trace.
                 // A note, or a folder whose notes would all go unseen.
                 if !root {
-                    let lossy = entry.file_name().to_string_lossy().into_owned();
-                    self.summary
-                        .unread(&relative.join(lossy), "name is not UTF-8");
+                    let entry = relative.join(&*entry.file_name().to_string_lossy());
+                    self.summary.unread(&entry, "name is not UTF-8");
+                    // Like every other folder the scan could not look inside.
+                    self.shut(&entry);
                 }
                 continue;
             };
@@ -188,6 +189,12 @@ impl Scan {
             let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => stat,
                 Err(e) => {
+                    // These two are the folder: one that was listed and then
+                    // could not be looked at fails the sync, as one that
+                    // cannot be opened does.
+                    if root && matches!(name, "daily" | "notes") {
+                        return Err(io::Error::from(e).into());
+                    }
                     // A note or a folder of notes: either way it was listed
                     // and then could not be looked at.
                     if !root {
