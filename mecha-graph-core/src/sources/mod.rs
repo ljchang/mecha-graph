@@ -41,7 +41,12 @@ pub trait Source {
     fn fetch(&self, since: Option<&str>) -> Result<Vec<Episode>>;
     /// Load large attachments one episode at a time, before opening a write
     /// transaction. Return false to leave a previously ingested item alone.
-    fn prepare_episode(&self, _conn: &Connection, _ep: &mut Episode) -> Result<bool> {
+    fn prepare_episode(
+        &self,
+        _conn: &Connection,
+        _ep: &mut Episode,
+        _report: &mut IngestReport,
+    ) -> Result<bool> {
         Ok(true)
     }
     /// Identity this source already knows — calendar: attendees; email:
@@ -96,6 +101,8 @@ pub struct IngestReport {
     pub transcripts_pending: usize,
     pub transcripts_missing: usize,
     pub transcripts_retried_stored: usize,
+    pub transcripts_absent: usize,
+    pub bee_tool_fault: Option<bee::BeeToolFault>,
 }
 
 impl IngestReport {
@@ -139,7 +146,7 @@ pub fn ingest_with(
     };
 
     for mut ep in episodes {
-        if !source.prepare_episode(conn, &mut ep)? {
+        if !source.prepare_episode(conn, &mut ep, &mut report)? {
             report.unchanged += 1;
             continue;
         }

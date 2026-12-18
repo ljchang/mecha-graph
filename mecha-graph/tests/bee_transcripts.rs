@@ -14,9 +14,17 @@ fn fixture() -> tempfile::TempDir {
     fs::write(&bin, r#"#!/bin/sh
 echo "$*" >> calls
 case "$1 $2" in
-  "daily list") echo '{"daily_summaries":[]}' ;;
+  "daily list")
+    if [ -f vanish ]; then /bin/mv bee gone; fi
+    echo '{"daily_summaries":[]}' ;;
   "conversations list")
-    if [ -f edited ]; then
+    if [ -f list-fault ]; then
+      echo 'private output'
+      echo 'private error' >&2
+      exit 9
+    elif [ -f ready ]; then
+      echo '{"conversations":[{"id":12,"start_time":102000,"summary":"Finished firing","state":"COMPLETED"}]}'
+    elif [ -f edited ]; then
       echo '{"conversations":[{"id":11,"start_time":101000,"summary":"Updated","state":"COMPLETED"}]}'
     else
       echo '{"conversations":[
@@ -27,6 +35,13 @@ case "$1 $2" in
     fi ;;
   "conversations get")
     [ "$4" = "--json" ] || exit 1
+    if [ -f get-fault ]; then
+      echo 'private output'
+      echo 'private error' >&2
+      exit 7
+    fi
+    if [ -f "gone-$3" ]; then echo 'private error' >&2; exit 1; fi
+    if [ -f stuck ] && [ "$3" -le 120 ]; then echo '{'; exit 0; fi
     if [ "$3" = 12 ] && [ ! -f ready ]; then
       echo '{"state":"PROCESSING"}'
     else
@@ -34,7 +49,8 @@ case "$1 $2" in
     fi ;;
   "conversations transcript")
     [ "$4" = "--json" ] || exit 1
-    if [ "$3" = 13 ] && [ ! -f ready ]; then exit 1; fi
+    if [ -f transcript-fault ]; then exit 8; fi
+    if [ "$3" = 13 ] && [ ! -f ready ]; then echo '{"transcript":[]}'; exit 0; fi
     if [ -f edited ]; then
       echo '{"conversationId":11,"transcript":[{"speaker":"Unknown","start":2,"text":"Corrected"}]}'
     else
@@ -49,7 +65,7 @@ esac
     dir
 }
 
-fn sync(dir: &Path, full: bool) -> String {
+fn source(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mecha-graph"));
     cmd.current_dir(dir)
         .env_clear()
@@ -59,23 +75,30 @@ fn sync(dir: &Path, full: bool) -> String {
         .env("MECHA_GRAPH_BEE_BIN", dir.join("bee"))
         .arg("--db")
         .arg(dir.join("graph.db"))
-        .args(["source", "sync"]);
-    if full {
-        cmd.arg("--full");
-    }
+        .arg("source")
+        .args(args);
     let result = cmd.output().unwrap();
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let log = String::from_utf8(result.stdout).unwrap();
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("private"));
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn sync(dir: &Path, full: bool) -> String {
+    let log = if full {
+        source(dir, &["sync", "wearable", "--full"])
+    } else {
+        source(dir, &["sync", "wearable"])
+    };
     assert!(!log.contains("FAILED"), "{log}");
     log
 }
 
 #[test]
-fn stream_stores_separate_speech_retries_marks_and_leaves_legacy_episodes_alone() {
+fn stream_stores_separate_speech_retries_marks_and_skips_legacy_speech() {
     let fixture = fixture();
     let dir = fixture.path();
     let conn = db::open(&dir.join("graph.db")).unwrap();
@@ -161,14 +184,14 @@ fn stream_stores_separate_speech_retries_marks_and_leaves_legacy_episodes_alone(
     );
     assert_eq!(
         scalar("SELECT body FROM episode WHERE uid='old'"),
-        "Historical"
+        "New paraphrase"
     );
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     assert!(!calls.contains(" 14 "));
     assert_eq!(calls.matches("transcript 12 ").count(), 1);
     assert_eq!(calls.matches("transcript 11 ").count(), 1);
 
-    fs::write(dir.join("edited"), "").unwrap();
+    fs::rename(dir.join("ready"), dir.join("edited")).unwrap();
     assert!(sync(dir, true).contains("1 updated"));
     assert_eq!(
         scalar(
@@ -179,10 +202,7 @@ fn stream_stores_separate_speech_retries_marks_and_leaves_legacy_episodes_alone(
     );
 }
 
-#[test]
-fn retry_takes_only_the_twenty_oldest_marks() {
-    let fixture = fixture();
-    let dir = fixture.path();
+fn backlog(dir: &Path) {
     let conn = db::open(&dir.join("graph.db")).unwrap();
     for day in (1..=21).rev() {
         conn.execute("INSERT INTO episode(uid,source,source_id,body,occurred_at,content_hash,meta,sensitivity)
@@ -194,6 +214,13 @@ fn retry_takes_only_the_twenty_oldest_marks() {
         [],
     )
     .unwrap();
+}
+
+#[test]
+fn retry_takes_only_the_twenty_oldest_marks() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    backlog(dir);
     let log = sync(dir, false);
     assert!(
         log.contains("1 pending, 0 missing, 20 retried and stored"),
@@ -220,12 +247,320 @@ fn transcript_fetch_skips_tombstones_and_agent_supplied_marks() {
                  json_object('via','kg_upsert','transcript','pending'));",
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO episode(uid,source,source_id,body,occurred_at,content_hash,meta)
+         VALUES ('broken','bee.conversation','13','Old summary','2001-01-01','hash','{')",
+        [],
+    )
+    .unwrap();
     let log = sync(dir, true);
+    assert_eq!(
+        conn.query_row(
+            "SELECT body || meta FROM episode WHERE uid='broken'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "No speech yet{"
+    );
     assert!(log.contains("1 deleted-skipped"), "{log}");
-    assert!(log.contains("0 stored, 1 pending, 1 missing"), "{log}");
+    assert!(log.contains("0 stored, 1 pending, 0 missing"), "{log}");
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     assert!(
-        !calls.contains(" 11 ") && !calls.contains(" 14 "),
+        !calls.contains(" 11 ") && !calls.contains(" 13 ") && !calls.contains(" 14 "),
         "{calls}"
     );
+}
+
+#[test]
+fn processing_summary_updates_without_bypassing_the_retry_queue() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    sync(dir, true);
+    fs::write(dir.join("ready"), "").unwrap();
+    let log = sync(dir, true);
+    assert!(
+        log.contains("1 updated") && log.contains("2 retried and stored"),
+        "{log}"
+    );
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM episode WHERE source_id='12'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(body, "Finished firing");
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(calls.matches("transcript 12 ").count(), 1);
+}
+
+#[test]
+fn rotates_retries_retires_and_revives_only_known_marks() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    backlog(dir);
+    fs::write(dir.join("stuck"), "").unwrap();
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    conn.execute_batch("INSERT INTO episode(uid,source,source_id,body,occurred_at,content_hash,meta)
+        VALUES ('unknown','bee.conversation','90','Old','1970','hash','{\"transcript\":\"other\"}'),
+               ('broken','bee.conversation','91','Old','1970','hash','{'),
+               ('none','bee.conversation','92','Old','1970','hash',NULL),
+               ('agent','bee.conversation','93','Old','1970','hash','{\"via\":\"kg_upsert\",\"transcript\":\"absent\"}');").unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, usize>(0)).unwrap();
+    assert!(sync(dir, false).contains("20 missing"));
+    assert_eq!(count("SELECT count(*) FROM episode WHERE source_id='101'
+        AND json_extract(meta,'$.transcript_tries')=1 AND datetime(json_extract(meta,'$.transcript_tried_at')) IS NOT NULL"), 1);
+    assert!(sync(dir, false).contains("1 retried and stored"));
+    assert_eq!(count("SELECT count(*) FROM episode JOIN episode_utterance ON episode_id=id WHERE source_id='121'"), 2);
+    for _ in 0..3 {
+        sync(dir, false);
+    }
+    assert_eq!(count("SELECT count(*) FROM episode WHERE source_id='101'
+        AND json_extract(meta,'$.transcript')='absent' AND json_extract(meta,'$.transcript_tries')=5"), 1);
+    assert!(sync(dir, false).contains("20 given up"));
+    assert!(sync(dir, false).contains("20 given up"));
+    let log = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(log.matches("get 101 ").count(), 5);
+    let log = source(dir, &["sync", "wearable", "--retry-absent"]);
+    assert!(
+        log.contains("20 missing") && log.contains("0 given up"),
+        "{log}"
+    );
+    assert_eq!(
+        count("SELECT json_extract(meta,'$.transcript_tries') FROM episode WHERE source_id='101'"),
+        1
+    );
+    fs::rename(dir.join("stuck"), dir.join("fixed")).unwrap();
+    assert!(sync(dir, false).contains("20 retried and stored"));
+    assert_eq!(
+        count("SELECT count(*) FROM episode WHERE uid='101' AND meta IS NULL"),
+        1
+    );
+    assert!(!fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .contains("get 9"));
+}
+
+#[test]
+fn pending_has_a_longer_retry_budget() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    sync(dir, true);
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    conn.execute(
+        "UPDATE episode SET meta=json_set(meta,'$.transcript_tries',28) WHERE source_id='12'",
+        [],
+    )
+    .unwrap();
+    assert!(sync(dir, false).contains("1 pending"));
+    assert!(sync(dir, false).contains("1 given up"));
+}
+
+#[test]
+fn tool_fault_stops_retries_and_never_charges_the_conversation() {
+    for (flag, reason) in [
+        ("get-fault", "exit status: 7"),
+        ("transcript-fault", "exit status: 8"),
+        ("vanish", "NotFound"),
+    ] {
+        let fixture = fixture();
+        let dir = fixture.path();
+        backlog(dir);
+        fs::write(dir.join(flag), "").unwrap();
+        let conn = db::open(&dir.join("graph.db")).unwrap();
+        conn.execute(
+            "UPDATE episode SET meta=json_object('transcript','missing','transcript_tries',4)",
+            [],
+        )
+        .unwrap();
+        let log = sync(dir, false);
+        assert!(
+            log.contains(&format!("Bee tool failed: {reason}")) && !log.contains("private"),
+            "{log}"
+        );
+        assert!(
+            log.contains("21 missing") && log.contains("0 given up"),
+            "{log}"
+        );
+        // A tool that cannot start stops at once. A non-zero exit may be about
+        // one conversation, so three in a row with no answer between them stop
+        // the pass. Neither charges a try; a refusal only moves to the back.
+        let (spawned, rotated) = if flag == "vanish" { (0, 0) } else { (3, 3) };
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("conversations get ").count(), spawned);
+        let (uncharged, moved): (usize, usize) = conn.query_row("SELECT count(*) FILTER (WHERE json_extract(meta,'$.transcript_tries')=4 AND json_extract(meta,'$.transcript')='missing'), count(*) FILTER (WHERE json_extract(meta,'$.transcript_tried_at') IS NOT NULL) FROM episode", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((uncharged, moved), (21, rotated));
+    }
+}
+
+#[test]
+fn one_refused_conversation_is_charged_and_does_not_stop_the_pass() {
+    // The CLI exits non-zero for a conversation that no longer exists, exactly
+    // as it does for a lost login. With the tool answering for the others, the
+    // refusal is the conversation's own, and the pass goes on past it.
+    let fixture = fixture();
+    let dir = fixture.path();
+    backlog(dir);
+    fs::write(dir.join("gone-101"), "").unwrap();
+    let log = sync(dir, false);
+    assert!(!log.contains("Bee tool failed"), "{log}");
+    assert!(
+        log.contains("1 pending, 1 missing, 19 retried and stored") && !log.contains("private"),
+        "{log}"
+    );
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    let (mark, tries): (String, i64) = conn
+        .query_row(
+            "SELECT json_extract(meta,'$.transcript'), json_extract(meta,'$.transcript_tries')
+             FROM episode WHERE source_id='101'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((mark.as_str(), tries), ("missing", 1));
+    // It retires on its own budget while everything newer has been served.
+    for _ in 0..4 {
+        sync(dir, false);
+    }
+    let log = sync(dir, false);
+    assert!(
+        log.contains("0 pending, 0 missing") && log.contains("1 given up"),
+        "{log}"
+    );
+}
+
+#[test]
+fn tool_fault_during_ingest_leaves_new_speech_for_later() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("transcript-fault"), "").unwrap();
+    let log = sync(dir, true);
+    assert_eq!(log.matches("Bee tool failed: exit status: 8").count(), 1);
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(calls.matches("conversations transcript ").count(), 1);
+    assert!(!calls.contains("conversations get "));
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    let missing: usize = conn.query_row("SELECT count(*) FROM episode WHERE json_extract(meta,'$.transcript')='missing' AND coalesce(json_extract(meta,'$.transcript_tries'),0)=0", [], |r| r.get(0)).unwrap();
+    assert_eq!(missing, 3);
+}
+
+#[test]
+fn listing_faults_report_only_the_status_and_keep_the_success_exit_code() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(dir.join("list-fault"), "").unwrap();
+    let log = source(dir, &["sync", "wearable"]);
+    assert!(
+        log.contains("wearable: FAILED — Bee tool failed: exit status: 9"),
+        "{log}"
+    );
+    assert!(!log.contains("private") && !log.contains("Bee transcripts:"));
+}
+
+#[test]
+fn source_list_json_reports_stream_configuration_without_probing_or_secrets() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    fs::write(
+        dir.join("config.toml"),
+        "[sources.wearable]\nkind='bee'\nmode='stream'\ntoken='secret'\n",
+    )
+    .unwrap();
+    let log = source(dir, &["list", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&log).unwrap();
+    assert!(rows.contains(
+        &serde_json::json!({"name":"wearable", "kind":"bee", "mode":"stream", "enabled":true})
+    ));
+    assert!(!log.contains("secret") && !dir.join("calls").exists());
+}
+
+#[test]
+fn nightly_alerts_on_this_sync_only_and_counts_all_stream_reports() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    fs::create_dir(dir.join("scripts")).unwrap();
+    for script in ["nightly.sh", "nightly-env.sh"] {
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../scripts")
+                .join(script),
+            dir.join("scripts").join(script),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(dir.join("target/release")).unwrap();
+    let bin = dir.join("target/release/mecha-graph");
+    fs::write(&bin, r#"#!/bin/sh
+case "$*" in
+    "source sync") echo "$SYNC" ;;
+    "source list --json") echo "$SOURCES" ;;
+    stats) echo '{"merge_queue_depth":0,"isolated_pct":0,"live_contradictions":0,"ingest_state":[]}' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |sync: &str, sources: &str| {
+        let result = Command::new("bash")
+            .arg("scripts/nightly.sh")
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", dir)
+            .env("USER", "Owner")
+            .env("MECHA_GRAPH_DIR", dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GPU_WAIT_MINUTES", "0")
+            .env("SYNC", sync)
+            .env("SOURCES", sources)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let log = fs::read_dir(dir.join("logs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .rev()
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    let enabled = r#"[{"kind":"bee","mode":"stream","enabled":true}]"#;
+    let log = run(
+        "Bee transcripts: 0 stored, 0 pending, 2 missing, 0 retried and stored, 1 given up
+Bee tool failed: NotFound
+Bee transcripts: 0 stored, 0 pending, 3 missing, 0 retried and stored, 6 given up",
+        enabled,
+    );
+    assert!(
+        log.contains("5 Bee transcript(s) missing")
+            && !log.contains("given up")
+            && log.contains("Bee tool failed"),
+        "{log}"
+    );
+    let log = run(
+        "wearable: FAILED — private error\nmail: FAILED — private error",
+        enabled,
+    );
+    assert!(
+        log.contains("source wearable failed")
+            && log.contains("source mail failed")
+            && !log.contains("private"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Bee transcript backlog unknown: sync did not report"),
+        "{log}"
+    );
+    let log = run(
+        "",
+        r#"[{"kind":"bee","mode":"stream","enabled":false},{"kind":"bee","enabled":true}]"#,
+    );
+    assert!(log.contains("health: no alerts"), "{log}");
 }

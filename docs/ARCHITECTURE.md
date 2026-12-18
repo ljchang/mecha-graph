@@ -181,7 +181,15 @@ utterances for context. If those would crowd out new speech, fewer are
 repeated. An oversized line is clipped only for the model. The first 40
 windows are eligible and the report counts the rest as dropped. The
 transcript prompt warns against guessing who spoke or treating background
-media as evidence. Each answer has its own fact and commitment caps.
+media as evidence.
+
+Extraction ranks candidates by confidence across the episode. For multiple
+windows it keeps the strongest version of each fact, matching normalized
+subject, predicate and object (or statement when there is no object).
+Commitments match on the normalized deliverable. Each window adds room for
+eight facts and four commitments, up to provisional episode limits of 24
+facts and 12 commitments. A single answer still allows eight facts and
+four commitments. The extraction counts reflect candidates actually staged.
 All windows must succeed before `extract::extract_episode` writes anything.
 One failed window invokes the same canary and retry rules as a failed
 single request. Episodes without utterances use the existing body path,

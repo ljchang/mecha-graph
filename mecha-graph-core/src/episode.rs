@@ -198,10 +198,16 @@ pub fn upsert_episode(conn: &Connection, ep: &Episode) -> Result<(i64, IngestOut
     match existing {
         Some((id, old_hash)) if old_hash == hash => Ok((id, IngestOutcome::Unchanged)),
         Some((id, _)) => {
+            // A streamed summary edit without a speech fetch leaves metadata
+            // with the retry writer, even if it changed since preparation.
+            let summary_only = ep.source == "bee.conversation"
+                && ep.source_ref.is_none()
+                && ep.utterances.is_none()
+                && ep.meta.is_none();
             conn.execute(
                 "UPDATE episode SET body = ?2, occurred_at = ?3, occurred_end = ?4,
                         content_hash = ?5, lat = ?6, lon = ?7, location = ?8,
-                        sensitivity = ?9, meta = ?10, source_ref = ?11
+                        sensitivity = ?9, meta = CASE WHEN ?12 THEN meta ELSE ?10 END, source_ref = ?11
                  WHERE id = ?1",
                 params![
                     id,
@@ -215,6 +221,7 @@ pub fn upsert_episode(conn: &Connection, ep: &Episode) -> Result<(i64, IngestOut
                     ep.sensitivity,
                     ep.meta.as_ref().map(|m| m.to_string()),
                     ep.source_ref,
+                    summary_only,
                 ],
             )?;
             // Content changed: cached embedding and enrichment are stale.

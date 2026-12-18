@@ -15,7 +15,7 @@ mecha-graph source add slack --token xoxp-…            # validated via auth.te
 mecha-graph source add imessage --db ~/.mecha-graph/chat.db --self-handles '+16035550123'
 mecha-graph source add mbox --path ~/Takeout/mail.mbox --me you@example.edu
 mecha-graph source test [name]                         # auth/connectivity, no writes
-mecha-graph source sync [name] [--full]                # ingest all enabled (cursored, idempotent)
+mecha-graph source sync [name] [--full] [--retry-absent]
 mecha-graph source enable|disable|remove <name>
 ```
 
@@ -72,16 +72,34 @@ need zero config.
   conversation item for native enrichment. Extraction uses speech when
   available. Quotes from such episodes require a matching utterance and
   include its speaker. Dailies and the markdown mirror are unchanged.
-- **Retries**. Before completion, `meta.transcript` is `pending`. A failed,
-  malformed or empty transcript is `missing`. After each stream ingest,
-  `bee::retry_transcripts` checks up to 20 marked conversations, oldest
-  first, using `bee conversations get <id> --json` even behind the cursor.
-  A successful fetch clears the mark and the episode’s `extract_state`
-  so the next extraction reads speech. Unmarked historical summaries
-  stay as they are, including on `source sync --full`.
-- **Monitoring**. `source sync` reports direct stores, outstanding pending
-  and missing counts after retries, and successful retry stores.
-  `scripts/nightly.sh` includes any remaining missing count in `ALERTS`.
+- **Retries**. A conversation still processing has `meta.transcript` set to
+  `pending`. Empty speech and malformed or mismatched replies give `missing`.
+  Each stream sync checks up to 20 such conversations, even behind the
+  cursor, using `bee conversations get <id> --json`. Untried conversations
+  go first, then the least recently tried, with ties by occurrence and ID.
+  An unsuccessful retry increments `meta.transcript_tries` and records
+  `meta.transcript_tried_at` in UTC. The mark becomes `absent` at five
+  tries for `missing` or 30 for `pending`. Only `source sync --retry-absent`
+  reopens retired conversations as `missing` and clears both counters.
+  Success clears the mark, both counters and the episode’s `extract_state`
+  so the next extraction reads speech. A full sync can refresh a changed
+  summary without fetching speech for unmarked historical conversations.
+- **Tool failures**. A Bee executable that cannot start stops transcript
+  retries for that sync without using a try. A non-zero exit is ambiguous:
+  the tool exits the same way for a conversation that no longer exists as
+  for a lost login. Such a conversation moves to the back of the queue and
+  the pass goes on. The pass runs only after the listing succeeded, so a
+  refusal counts as a `missing` try for that conversation. The exception is
+  three refusals in a row with no answer for any conversation: the pass
+  stops, no try is used, and the sync reports a tool failure. A new completed
+  conversation seen during a failure stays `missing`. The diagnostic gives
+  only the spawn error kind or exit status.
+- **Monitoring**. `source sync` reports direct and retry stores, outstanding
+  pending and missing counts, and retired marks as `given up`. Nightly alerts
+  name failed sources and flag tool failures, missing transcripts, and a
+  missing report when a Bee stream is enabled. Retired transcripts are
+  logged as a count and not alerted. `source list --json`
+  returns name, kind, enabled state and mode without probing credentials.
   `extract` reports transcript episodes, windows sent and windows dropped.
 - **Privacy**: episodes land as sensitivity `private` — excluded from default
   retrieval; opt in per query (`--private` / `include_private: true`).

@@ -30,8 +30,8 @@ const TRANSCRIPT_RULES: &str = "The input is a transcript of spoken conversation
 Most speaker labels are Unknown. Never attribute a statement to a named person unless the transcript itself names who said it.
 Speech from media playing in the background (TV, podcasts, videos) is not evidence of anything.";
 
-/// Ceiling on staged facts per call (one window for transcripts), enforced in the grammar (`maxItems`)
-/// and again on the parsed list. The prompt has always said "few good facts
+/// Per-answer grammar limit and budget per window before the episode cap.
+/// The prompt has always said "few good facts
 /// beat many weak ones", but prose is a suggestion to a small model: with no
 /// cap, generation ran 15–25× the owner's review throughput and the queue
 /// reached 9,395 pending — 4× every verdict ever given. When the model
@@ -41,6 +41,10 @@ pub const MAX_FACTS_PER_EPISODE: usize = 8;
 /// Same ceiling for commitments — each accepted one materializes a task the
 /// owner sees daily, so over-extraction is costlier here, not cheaper.
 pub const MAX_COMMITMENTS_PER_EPISODE: usize = 4;
+
+// Provisional episode ceilings for transcripts with multiple windows.
+const MAX_TRANSCRIPT_FACTS: usize = 24;
+const MAX_TRANSCRIPT_COMMITMENTS: usize = 12;
 
 /// The entity types the prompt admits. Duplicated into the schema below so
 /// the sampler enforces what the prose asks for — keep the two in step.
@@ -738,7 +742,7 @@ fn server_answers(
     })
 }
 
-/// Apply caps per answer and record one combined extraction for the episode.
+/// Stage one confidence-ranked set of candidates for the whole episode.
 fn extract_episode(
     conn: &Connection,
     episode: &Pending,
@@ -749,7 +753,10 @@ fn extract_episode(
 ) -> Result<()> {
     let episode_id = episode.id;
     let mut created = 0i64;
-    for parsed in answers {
+    let windows = answers.len();
+    let fact_limit = (windows * MAX_FACTS_PER_EPISODE).min(MAX_TRANSCRIPT_FACTS);
+    let commitment_limit = (windows * MAX_COMMITMENTS_PER_EPISODE).min(MAX_TRANSCRIPT_COMMITMENTS);
+    for parsed in &answers {
         // Entities: mention when they resolve to an existing node; create only
         // when a deterministic identifier (email) is present. LLMs must not
         // invent nodes (§4.2).
@@ -772,91 +779,104 @@ fn extract_episode(
                 }
             }
         }
+    }
+    // Rank before deduplication so the strongest version from overlapping
+    // windows survives. Keep the original single-answer order and cap rules.
+    let mut facts: Vec<_> = answers.iter().flat_map(|a| &a.facts).collect();
+    if windows > 1 || facts.len() > fact_limit {
+        facts.sort_by(|a, b| {
+            b.confidence
+                .unwrap_or(0.5)
+                .partial_cmp(&a.confidence.unwrap_or(0.5))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    if windows > 1 {
+        use crate::precheck::normalize;
+        let mut seen = std::collections::HashSet::new();
+        facts.retain(|f| {
+            let object = f
+                .object
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(f.object_value.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or(&f.statement);
+            seen.insert((
+                normalize(&f.subject),
+                normalize(&f.predicate),
+                normalize(object),
+            ))
+        });
+    }
+    for f in facts.into_iter().take(fact_limit) {
+        if f.subject.trim().is_empty() || f.statement.trim().is_empty() {
+            continue;
+        }
+        let proposed = ProposedFact {
+            subject: f.subject.clone(),
+            predicate: f.predicate.clone(),
+            object: f.object.clone(),
+            object_value: f.object_value.clone(),
+            statement: f.statement.clone(),
+            valid_from: Some(episode.occurred_at.clone()),
+            confidence: f.confidence,
+            tags: None,
+            ..Default::default()
+        };
+        fact::propose_fact(conn, &proposed, "llm", Some(episode_id))?;
+        report.fact_candidates += 1;
+        created += 1;
+    }
 
-        // Facts → staged candidates (§4.3: the sole non-deterministic write path).
-        // The grammar caps the list, but a schema is a request to a sampler,
-        // not a proof about it — enforce the cap on what actually parsed,
-        // keeping the highest-confidence facts when the model overran.
-        let mut facts: Vec<&ExtractedFact> = parsed.facts.iter().collect();
-        if facts.len() > MAX_FACTS_PER_EPISODE {
-            facts.sort_by(|a, b| {
-                b.confidence
-                    .unwrap_or(0.5)
-                    .partial_cmp(&a.confidence.unwrap_or(0.5))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            facts.truncate(MAX_FACTS_PER_EPISODE);
-        }
-        for f in facts {
-            if f.subject.trim().is_empty() || f.statement.trim().is_empty() {
-                continue;
-            }
-            let proposed = ProposedFact {
-                subject: f.subject.clone(),
-                predicate: f.predicate.clone(),
-                object: f.object.clone(),
-                object_value: f.object_value.clone(),
-                statement: f.statement.clone(),
-                valid_from: Some(episode.occurred_at.clone()),
-                confidence: f.confidence,
-                tags: None,
-                ..Default::default()
-            };
-            fact::propose_fact(conn, &proposed, "llm", Some(episode_id))?;
-            report.fact_candidates += 1;
-            created += 1;
-        }
-
-        // Commitments → staged with kind marker; acceptance materializes a
-        // Task. Validity is checked BEFORE the cap and the cap is
-        // confidence-ranked, mirroring the facts path above — a `take(N)`
-        // over the raw list let N junk entries consume the cap and drop a
-        // real commitment listed fifth.
-        let mut commitments: Vec<&ExtractedCommitment> = parsed
-            .commitments
-            .iter()
-            .filter(|c| {
-                !c.what.trim().is_empty()
-                    // unknown direction: skip, don't guess (§6)
-                    && matches!(c.direction.as_str(), "owed_by_me" | "owed_to_me")
-            })
-            .collect();
-        if commitments.len() > MAX_COMMITMENTS_PER_EPISODE {
-            commitments.sort_by(|a, b| {
-                b.confidence
-                    .unwrap_or(0.5)
-                    .partial_cmp(&a.confidence.unwrap_or(0.5))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            commitments.truncate(MAX_COMMITMENTS_PER_EPISODE);
-        }
-        for c in commitments {
-            // Commitments used to skip every dedup tier (precheck `continue`s
-            // past them), so a PROMPT_VERSION bump re-proposed every old
-            // commitment and the owner re-judged each one. Any prior
-            // candidate with the same deliverable — pending, accepted, or
-            // HUMAN-rejected — blocks a re-file: asked and answered. See
-            // `commitment_block_set` for why machine rejects don't block.
-            let what_norm = crate::precheck::normalize(&c.what);
-            if !what_norm.is_empty() && !committed.insert(what_norm) {
-                continue;
-            }
-            let payload = serde_json::json!({
-                "kind": "commitment",
-                "who": c.who,
-                "what": c.what,
-                "when": c.when,
-                "direction": c.direction,
-                "confidence": c.confidence.unwrap_or(0.6),
-            });
-            conn.execute(
-                "INSERT INTO fact_candidate (payload, proposed_by, episode_id, confidence)
-                 VALUES (?1, 'llm:commitment', ?2, ?3)",
-                params![payload.to_string(), episode_id, c.confidence.unwrap_or(0.6)],
-            )?;
-            report.commitment_candidates += 1;
-            created += 1;
-        }
+    // Commitments → staged with kind marker; acceptance materializes a
+    // Task. Validity is checked BEFORE the cap and the cap is
+    // confidence-ranked, mirroring the facts path above — a `take(N)`
+    // over the raw list let N junk entries consume the cap and drop a
+    // real commitment listed fifth.
+    let mut commitments: Vec<_> = answers
+        .iter()
+        .flat_map(|a| &a.commitments)
+        .filter(|c| {
+            !c.what.trim().is_empty()
+                // unknown direction: skip, don't guess (§6)
+                && matches!(c.direction.as_str(), "owed_by_me" | "owed_to_me")
+        })
+        .collect();
+    if windows > 1 || commitments.len() > commitment_limit {
+        commitments.sort_by(|a, b| {
+            b.confidence
+                .unwrap_or(0.5)
+                .partial_cmp(&a.confidence.unwrap_or(0.5))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    // Preserve the single-answer cap before the historical block check.
+    // For transcripts, duplicates must not consume the remaining budget.
+    if windows == 1 {
+        commitments.truncate(commitment_limit);
+    }
+    let distinct = commitments.into_iter().filter(|c| {
+        // Pending, accepted and human-rejected deliverables block a re-file.
+        // See `commitment_block_set` for why machine rejects do not.
+        let what = crate::precheck::normalize(&c.what);
+        what.is_empty() || committed.insert(what)
+    });
+    for c in distinct.take(commitment_limit) {
+        let payload = serde_json::json!({
+            "kind": "commitment",
+            "who": c.who,
+            "what": c.what,
+            "when": c.when,
+            "direction": c.direction,
+            "confidence": c.confidence.unwrap_or(0.6),
+        });
+        conn.execute(
+            "INSERT INTO fact_candidate (payload, proposed_by, episode_id, confidence)
+             VALUES (?1, 'llm:commitment', ?2, ?3)",
+            params![payload.to_string(), episode_id, c.confidence.unwrap_or(0.6)],
+        )?;
+        report.commitment_candidates += 1;
+        created += 1;
     }
     conn.execute(
         "INSERT OR REPLACE INTO extract_state
@@ -1616,13 +1636,12 @@ mod tests {
     }
 
     #[test]
-    fn transcript_reextraction_caps_each_answer_and_records_the_total() {
+    fn transcript_reextraction_stages_an_overlapping_fact_once() {
         let conn = open_memory().unwrap();
         speech(&conn, &[&"a".repeat(4000), &"b".repeat(4000)]);
-        let fact =
-            serde_json::json!({"subject":"Kiln","predicate":"uses","statement":"Kiln uses gas."});
-        let reply = serde_json::json!({"facts":vec![fact; 10]}).to_string();
-        let chat = ChatClient::at(&stub(vec![answer(&reply), answer(&reply)]));
+        let first = r#"{"facts":[{"subject":"Kiln","predicate":"uses","object":"Gas","statement":"Kiln uses gas."}]}"#;
+        let second = r#"{"facts":[{"subject":"kiln","predicate":"uses","object":"gas","statement":"Gas fuels the kiln."}]}"#;
+        let chat = ChatClient::at(&stub(vec![answer(first), answer(second)]));
         let report = reextract_episode(&conn, &chat, "1").unwrap();
         assert_eq!(
             (
@@ -1630,14 +1649,92 @@ mod tests {
                 report.windows_sent,
                 report.fact_candidates
             ),
-            (1, 2, 16)
+            (1, 2, 1)
         );
-        assert_eq!(
-            conn.query_row("SELECT candidates_created FROM extract_state", [], |r| r
-                .get::<_, i64>(0))
+    }
+
+    #[test]
+    fn extraction_ranks_distinct_candidates_across_the_episode() {
+        for (windows, expected_facts, expected_commitments) in [(1, 8, 4), (2, 16, 8), (5, 24, 12)]
+        {
+            let conn = open_memory().unwrap();
+            if windows == 1 {
+                episodes(&conn, 1);
+            } else {
+                // Three lines fit, then two repeat in each subsequent window.
+                let line = "a".repeat(1900);
+                speech(&conn, &vec![line.as_str(); windows + 2]);
+            }
+            let episode = pending_episodes(&conn, 1, None, None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            if episode.has_utterances {
+                assert_eq!(
+                    transcript_windows(&conn, episode.id).unwrap().0.len(),
+                    windows
+                );
+            }
+            let mut answers = Vec::new();
+            for w in 0..windows {
+                let mut facts = Vec::new();
+                let mut commitments = Vec::new();
+                for i in 0..10 {
+                    facts.push(serde_json::json!({
+                        "subject": "Kiln", "predicate": "uses",
+                        "statement": format!("Kiln uses glaze {w}-{i}"),
+                        "confidence": 0.1 * w as f64
+                    }));
+                    commitments.push(serde_json::json!({
+                        "who": "Owner", "direction": "owed_by_me",
+                        "what": format!("Order glaze {w}-{i}"), "confidence": 0.1 * w as f64
+                    }));
+                }
+                facts.push(serde_json::json!({
+                    "subject": if w == 0 { "Kiln" } else { " KILN " }, "predicate":"uses",
+                    "statement": if w == 0 { "Kiln uses gas." } else { "kiln uses GAS" },
+                    "confidence": if w == 0 { 0.8 } else { 0.9 }
+                }));
+                answers.push(
+                    serde_json::from_value(serde_json::json!({
+                        "facts":facts, "commitments":commitments
+                    }))
+                    .unwrap(),
+                );
+            }
+            let mut report = ExtractReport::default();
+            extract_episode(
+                &conn,
+                &episode,
+                "test",
+                answers,
+                &mut Default::default(),
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(report.fact_candidates, expected_facts);
+            assert_eq!(report.commitment_candidates, expected_commitments);
+            let rows = fact::pending_candidates(&conn, 100).unwrap();
+            assert_eq!(rows.len(), expected_facts + expected_commitments);
+            assert_eq!(
+                conn.query_row("SELECT candidates_created FROM extract_state", [], |r| {
+                    r.get::<_, usize>(0)
+                })
                 .unwrap(),
-            16
-        );
+                rows.len()
+            );
+            assert_eq!(
+                rows.iter().filter(|r| r.confidence.unwrap() >= 0.8).count(),
+                1
+            );
+            assert_eq!(
+                rows[0].confidence.unwrap(),
+                if windows == 1 { 0.8 } else { 0.9 }
+            );
+            if windows == 5 {
+                assert!(rows.iter().all(|r| r.confidence.unwrap() >= 0.2));
+            }
+        }
     }
 
     /// The 2026-09-27 shape — every request refused, the canary with them —

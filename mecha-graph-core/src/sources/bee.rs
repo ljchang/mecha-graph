@@ -284,29 +284,62 @@ pub(crate) fn command() -> std::process::Command {
     )
 }
 
-// Failed and malformed responses are retryable. Keep private output out of logs.
-fn conversation(action: &str, id: &str) -> Option<Value> {
-    let output = command()
-        .args(["conversations", action, id, "--json"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
+/// Only these diagnostics may leave the Bee process boundary.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum BeeToolFault {
+    #[error("{0:?}")]
+    Spawn(std::io::ErrorKind),
+    #[error("{0}")]
+    Exit(std::process::ExitStatus),
 }
 
-fn transcript(id: &str) -> Option<Vec<Utterance>> {
-    let response = conversation("transcript", id)?;
-    if let Some(actual) = response.get("conversationId") {
+fn bee_output(cmd: &mut std::process::Command) -> std::result::Result<Vec<u8>, BeeToolFault> {
+    let output = cmd.output().map_err(|e| BeeToolFault::Spawn(e.kind()))?;
+    if !output.status.success() {
+        return Err(BeeToolFault::Exit(output.status));
+    }
+    Ok(output.stdout)
+}
+
+#[derive(Debug)]
+enum SpeechError {
+    Tool(BeeToolFault),
+    Malformed,
+    Empty,
+    Pending,
+}
+
+type SpeechResult<T> = std::result::Result<T, SpeechError>;
+
+fn conversation(action: &str, id: &str) -> SpeechResult<Value> {
+    let bytes = bee_output(command().args(["conversations", action, id, "--json"]))
+        .map_err(SpeechError::Tool)?;
+    let response: Value = serde_json::from_slice(&bytes).map_err(|_| SpeechError::Malformed)?;
+    let actual = response.get("conversationId").or_else(|| {
+        if action == "get" {
+            response
+                .get("id")
+                .or_else(|| response["conversation"].get("id"))
+        } else {
+            None
+        }
+    });
+    if let Some(actual) = actual {
         if actual.as_str() != Some(id)
             && actual.as_i64().map(|v| v.to_string()).as_deref() != Some(id)
         {
-            return None;
+            return Err(SpeechError::Malformed);
         }
     }
-    let lines = response["transcript"].as_array()?;
-    let first = lines.first()?["start"].as_f64();
+    Ok(response)
+}
+
+fn transcript(id: &str) -> SpeechResult<Vec<Utterance>> {
+    let response = conversation("transcript", id)?;
+    let lines = response["transcript"]
+        .as_array()
+        .ok_or(SpeechError::Malformed)?;
+    let first = lines.first().ok_or(SpeechError::Empty)?["start"].as_f64();
     let utterances = lines
         .iter()
         .map(|line| {
@@ -314,43 +347,78 @@ fn transcript(id: &str) -> Option<Vec<Utterance>> {
                 .as_i64()
                 .and_then(chrono::DateTime::from_timestamp_millis)
                 .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string());
-            Some(Utterance {
+            Ok(Utterance {
                 speaker: line["speaker"].as_str().map(str::to_owned),
                 spoken_at,
                 offset_s: line["start"]
                     .as_f64()
                     .zip(first)
                     .map(|(start, base)| start - base),
-                text: line["text"].as_str()?.to_owned(),
+                text: line["text"]
+                    .as_str()
+                    .ok_or(SpeechError::Malformed)?
+                    .to_owned(),
             })
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<SpeechResult<Vec<_>>>()?;
     utterances
         .iter()
         .any(|u| !u.text.trim().is_empty())
         .then_some(utterances)
+        .ok_or(SpeechError::Empty)
 }
 
-fn fetch_speech(id: &str, state: &str) -> std::result::Result<Vec<Utterance>, &'static str> {
-    if state != "COMPLETED" {
-        return Err("pending");
+fn fetch_speech(
+    id: &str,
+    item: &Value,
+    fault: Option<BeeToolFault>,
+) -> SpeechResult<Vec<Utterance>> {
+    match item["state"]
+        .as_str()
+        .or_else(|| item["conversation"]["state"].as_str())
+    {
+        Some("COMPLETED") => match fault {
+            Some(e) => Err(SpeechError::Tool(e)),
+            None => transcript(id),
+        },
+        Some("") | None => Err(SpeechError::Malformed),
+        Some(_) => Err(SpeechError::Pending),
     }
-    transcript(id).ok_or("missing")
 }
 
 const RETRY_LIMIT: usize = 20;
+const MISSING_ATTEMPTS: usize = 5;
+const PENDING_ATTEMPTS: usize = 30;
+/// Non-zero exits in a row, with no answer between them, before a pass stops
+/// spawning the tool.
+const REFUSALS_BEFORE_STOP: usize = 3;
+
 // kg_upsert callers control source and metadata. Their stamp must never
 // turn an arbitrary episode into a request to import private speech.
-const MARKED: &str = "source = 'bee.conversation' AND source_ref IS NULL AND
-    CASE WHEN json_valid(meta) THEN json_extract(meta, '$.via') IS NOT 'kg_upsert'
-        AND json_extract(meta, '$.transcript') IN ('pending','missing') END";
+const STREAM_MARK: &str = "CASE WHEN source = 'bee.conversation' AND source_ref IS NULL
+    AND json_valid(meta) THEN CASE WHEN json_extract(meta, '$.via') IS NOT 'kg_upsert'
+    THEN json_extract(meta, '$.transcript') END END";
+
+/// Reopen retired stream conversations only on an explicit owner request.
+pub fn reset_absent(conn: &Connection) -> Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE episode SET meta = json_set(json_remove(meta, '$.transcript_tries',
+         '$.transcript_tried_at'), '$.transcript', 'missing')
+         WHERE {STREAM_MARK} = 'absent'"
+        ),
+        [],
+    )?;
+    Ok(())
+}
 
 /// Recheck only marked episodes, including those now behind the stream cursor.
 pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) -> Result<()> {
+    let marked = format!("{STREAM_MARK} IN ('pending','missing')");
     let retries = conn
         .prepare(&format!(
-            "SELECT id, uid, source_id FROM episode WHERE {MARKED}
-             ORDER BY occurred_at, id LIMIT ?1"
+            "SELECT id, uid, source_id FROM episode WHERE {marked}
+             ORDER BY json_extract(meta,'$.transcript_tried_at'), occurred_at, id LIMIT ?1"
         ))?
         .query_map([RETRY_LIMIT], |r| {
             Ok((
@@ -360,21 +428,39 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The CLI exits the same way for a conversation that no longer exists as
+    // for a lost login, so one non-zero exit proves nothing about the tool.
+    // Rotate past it and keep going; whether it counts against the
+    // conversation is decided once the pass has seen the others.
+    let count_try = |id: i64, uid: &str, mark: &str, limit: usize| -> Result<()> {
+        let tries = "coalesce(json_extract(meta,'$.transcript_tries'),0) + 1";
+        let update = format!(
+            "UPDATE episode SET meta = json_set(meta,
+             '$.transcript', CASE WHEN {tries} >= ?4 THEN 'absent' ELSE ?3 END,
+             '$.transcript_tries', {tries}, '$.transcript_tried_at', ?5)
+             WHERE id = ?1 AND uid = ?2 AND {marked}"
+        );
+        conn.execute(&update, params![id, uid, mark, limit, crate::ids::now()])?;
+        Ok(())
+    };
+    let mut refused: Vec<(i64, String)> = Vec::new();
+    let mut refusals_in_a_row = 0;
+    let mut last_refusal = None;
+    let mut tool_answered = false;
     for (id, uid, source_id) in retries {
-        let Some(item) = conversation("get", &source_id) else {
-            continue;
-        };
-        let state = item["state"]
-            .as_str()
-            .or_else(|| item["conversation"]["state"].as_str());
-        let Some(state) = state else { continue };
-        // The CLI ran outside the transaction. A redaction may have freed
-        // the rowid in the meantime. Check the uid and mark again on write.
-        match fetch_speech(&source_id, state) {
+        if report.bee_tool_fault.is_some() || refusals_in_a_row >= REFUSALS_BEFORE_STOP {
+            break;
+        }
+        let result =
+            conversation("get", &source_id).and_then(|item| fetch_speech(&source_id, &item, None));
+        // A redaction may have freed the rowid during the CLI call.
+        // Check the uid and mark again on every write.
+        match result {
             Ok(lines) => {
                 let clear = format!(
-                    "UPDATE episode SET meta = NULLIF(json_remove(meta, '$.transcript'), '{{}}')
-                     WHERE id = ?1 AND uid = ?2 AND {MARKED}"
+                    "UPDATE episode SET meta = NULLIF(json_remove(meta, '$.transcript',
+                     '$.transcript_tries', '$.transcript_tried_at'), '{{}}')
+                     WHERE id = ?1 AND uid = ?2 AND {marked}"
                 );
                 report.transcripts_retried_stored +=
                     crate::redact::in_savepoint(conn, "retry_transcript", || {
@@ -385,25 +471,61 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
                         Ok(changed)
                     })?;
             }
-            Err(mark) => {
-                let update = format!(
-                    "UPDATE episode SET meta = json_set(meta, '$.transcript', ?3)
-                     WHERE id = ?1 AND uid = ?2 AND {MARKED}
-                     AND json_extract(meta, '$.transcript') IS NOT ?3"
-                );
-                conn.execute(&update, params![id, uid, mark])?;
+            Err(SpeechError::Tool(fault @ BeeToolFault::Spawn(_))) => {
+                report.bee_tool_fault = Some(fault);
+                break;
+            }
+            Err(SpeechError::Tool(fault)) => {
+                // Move it to the back of the queue without counting a try.
+                conn.execute(
+                    &format!(
+                        "UPDATE episode SET meta = json_set(meta, '$.transcript_tried_at', ?3)
+                         WHERE id = ?1 AND uid = ?2 AND {marked}"
+                    ),
+                    params![id, uid, crate::ids::now()],
+                )?;
+                refused.push((id, uid));
+                refusals_in_a_row += 1;
+                last_refusal = Some(fault);
+                continue;
+            }
+            Err(error) => {
+                let (mark, limit) = match error {
+                    SpeechError::Pending => ("pending", PENDING_ATTEMPTS),
+                    _ => ("missing", MISSING_ATTEMPTS),
+                };
+                count_try(id, &uid, mark, limit)?;
+            }
+        }
+        tool_answered = true;
+        refusals_in_a_row = 0;
+    }
+    if report.bee_tool_fault.is_none() {
+        // This pass runs only after the listing succeeded with the same tool
+        // and login. A refusal is therefore the conversation's own unless a
+        // run of them, with no answer for anyone, says the endpoint is down.
+        if !tool_answered && refused.len() >= REFUSALS_BEFORE_STOP {
+            report.bee_tool_fault = last_refusal;
+        } else {
+            for (id, uid) in &refused {
+                count_try(*id, uid, "missing", MISSING_ATTEMPTS)?;
             }
         }
     }
-    // Report the outstanding backlog once, including failures beyond today's limit.
-    (report.transcripts_pending, report.transcripts_missing) = conn.query_row(
+    // Include the whole backlog, even when a tool fault cut the loop short.
+    (
+        report.transcripts_pending,
+        report.transcripts_missing,
+        report.transcripts_absent,
+    ) = conn.query_row(
         &format!(
             "SELECT count(*) FILTER (WHERE json_extract(meta,'$.transcript')='pending'),
-                    count(*) FILTER (WHERE json_extract(meta,'$.transcript')='missing')
-             FROM episode WHERE {MARKED}"
+                    count(*) FILTER (WHERE json_extract(meta,'$.transcript')='missing'),
+                    count(*) FILTER (WHERE json_extract(meta,'$.transcript')='absent')
+             FROM episode WHERE {STREAM_MARK} IN ('pending','missing','absent')"
         ),
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(())
 }
@@ -438,17 +560,10 @@ fn stream_list(endpoint: &str, since: Option<&str>) -> Result<Vec<Episode>> {
         if let Some(c) = &cursor {
             cmd.args(["--cursor", c]);
         }
-        let output = cmd
-            .output()
-            .map_err(|e| Error::Other(format!("bee CLI not runnable: {e}")))?;
-        if !output.status.success() {
-            return Err(Error::Other(format!(
-                "bee {endpoint} list failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let body: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| Error::Parse(format!("bee {endpoint} json: {e}")))?;
+        let bytes =
+            bee_output(&mut cmd).map_err(|e| Error::Other(format!("Bee tool failed: {e}")))?;
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Parse(format!("bee {endpoint} returned malformed JSON")))?;
         let items = body
             .get("conversations")
             .or_else(|| body.get("daily_summaries"))
@@ -618,7 +733,12 @@ impl Source for BeeStreamSource {
     fn fetch(&self, since: Option<&str>) -> Result<Vec<Episode>> {
         fetch_stream(since)
     }
-    fn prepare_episode(&self, conn: &Connection, ep: &mut Episode) -> Result<bool> {
+    fn prepare_episode(
+        &self,
+        conn: &Connection,
+        ep: &mut Episode,
+        report: &mut IngestReport,
+    ) -> Result<bool> {
         if ep.source != "bee.conversation" || episode::is_tombstoned(conn, ep)? {
             // Let upsert_episode account for tombstones without fetching their speech.
             return Ok(true);
@@ -637,20 +757,38 @@ impl Source for BeeStreamSource {
         if let Some((hash, meta, has_lines)) = existing {
             // A full sync must neither backfill old summaries nor bypass
             // the retry limit. Only refresh an existing transcript on edit.
-            if !has_lines || hash == crate::ids::content_hash(&ep.body) {
+            if hash == crate::ids::content_hash(&ep.body) {
                 return Ok(false);
             }
-            ep.meta = meta.as_deref().map(serde_json::from_str).transpose()?;
+            if !has_lines {
+                return Ok(true);
+            }
+            let meta: Option<Value> = meta.as_deref().map(serde_json::from_str).transpose()?;
+            if meta.as_ref().is_some_and(|m| m["transcript"] == "absent") {
+                return Ok(true);
+            }
+            ep.meta = meta;
         }
         let item: Value = serde_json::from_str(ep.raw.as_deref().unwrap_or("{}"))?;
-        match fetch_speech(&ep.source_id, item["state"].as_str().unwrap_or_default()) {
+        let speech = fetch_speech(&ep.source_id, &item, report.bee_tool_fault);
+        match speech {
             Ok(lines) => {
                 ep.utterances = Some(lines);
                 if let Some(Value::Object(meta)) = &mut ep.meta {
                     meta.remove("transcript");
+                    meta.remove("transcript_tries");
+                    meta.remove("transcript_tried_at");
                 }
             }
-            Err(mark) => {
+            Err(error) => {
+                let mark = match error {
+                    SpeechError::Pending => "pending",
+                    SpeechError::Tool(fault) => {
+                        report.bee_tool_fault = Some(fault);
+                        "missing"
+                    }
+                    SpeechError::Malformed | SpeechError::Empty => "missing",
+                };
                 let meta = ep.meta.get_or_insert_with(|| serde_json::json!({}));
                 let fields = meta.as_object_mut().ok_or_else(|| {
                     Error::Parse("expected an object for Bee episode metadata".into())

@@ -18,8 +18,8 @@ JSON, no flag needed.
 |---|---|
 | `init` | Initialize the database (runs migrations; safe to re-run). |
 | `source add <kind>` | Register an integration — `ics --url … --me you@…`, `mbox --path … --retention capture_delete`, `slack --token …`, and the self-registering kinds. Config lands in `~/.mecha-graph/config.toml`. |
-| `source list` | Every source: kind, enabled, auth state, last ok, item count. |
-| `source sync [name]` | Ingest everything enabled (or one source). Cursored and idempotent — re-runs are no-ops. |
+| `source list [--json]` | Show source status and counts. With `--json`, list name, kind, enabled state and mode without connectivity checks. |
+| `source sync [name] [--full] [--retry-absent]` | Ingest enabled sources or one named source. `--full` ignores cursors. For Bee streams, `--retry-absent` resets retired transcripts to missing and clears their retry history. |
 | `source remove <name>` | Unregister; already-ingested episodes are kept (`redact` purges). |
 | `ingest` | One-off ingestion of a single source, for scripting around `sync`. |
 | `link` | Re-run the deterministic linkers and rollups over existing episodes — alias scan, temporal join, NPMI — after new aliases land, entities pick up their mentions. The candidate-staging tiers (kNN, structural, rules) and `--propose` were removed on 2026-12-14 (4–14% human accept); what they staged stays in the queue. |
