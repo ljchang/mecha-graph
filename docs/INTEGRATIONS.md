@@ -84,11 +84,19 @@ runs `reflect-process` to promote structured notes.
 - An adopted note keeps its extraction state: the same note written
   slightly differently by another app is not read by the extractor again.
   A later edit is.
-- One file never stops the rest. A file that is not UTF-8 is skipped and
-  counted. Of two files carrying one `id`, the first by path is the note
+- One file never stops the rest. A file that cannot be opened or read,
+  that a pull removed mid-scan, that is not UTF-8, or whose name is not
+  UTF-8 is skipped and counted as unreadable; a file sync could not read
+  is not also reported as gone. A day file not named `YYYY-MM-DD.md`, and
+  a folder inside `daily/`, are counted as misplaced. Only the folder
+  itself failing to open, or holding neither `daily/` nor `notes/`, fails
+  the sync. Of two files carrying one `id`, the first by path is the note
   and the other is counted. A leading `---` block that is not a YAML
   mapping is the note's own text, so the whole file is the body and the
   note is known by its path.
+- Deleting a folder note tombstones its key and its path, so the note
+  stays deleted if the file later loses or gains an `id`. Undo lifts both.
+  `tombstone rm` lifts one at a time.
 - Edits update the same episode. Sync reports adopted, inserted, updated
   and unchanged episodes. It also counts previously imported files that
   are missing from the folder and keeps their episodes.

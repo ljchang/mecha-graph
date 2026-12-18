@@ -273,12 +273,9 @@ fn probe_requires_a_real_folder_and_does_not_open_a_database() {
     );
     fs::write(&config, &text).unwrap();
     for expected in [dir.to_str().unwrap(), "neither daily/ nor notes/"] {
-        let result = s.run(&["test", "studio"]);
-        assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(expected),
-            "{result:?}"
-        );
+        // Like every other kind: a failed test is a printed FAIL line.
+        let log = s.source(&["test", "studio"]);
+        assert!(log.contains("FAIL") && log.contains(expected), "{log}");
         fs::create_dir_all(&dir).unwrap();
     }
     fs::create_dir(dir.join("daily")).unwrap();
@@ -396,7 +393,7 @@ fn one_file_the_reader_cannot_take_does_not_stop_the_rest() {
     s.add();
     let log = s.sync();
     assert!(
-        log.contains("1 not UTF-8") && log.contains("1 repeating another note's id"),
+        log.contains("1 unreadable") && log.contains("1 repeating another note's id"),
         "{log}"
     );
     let conn = s.db();
@@ -472,4 +469,54 @@ fn an_adopted_note_is_not_sent_back_through_extraction() {
     s.write("notes/Kiln.md", "# Kiln\nSecond firing\n");
     s.sync();
     assert_eq!(count(&conn, "SELECT count(*) FROM extract_state"), 0);
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_or_named_is_counted_and_the_rest_are_read() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let s = Studio::new();
+    s.write("notes/Glaze.md", "# Glaze\nBlue");
+    s.write("notes/Locked.md", "# Locked");
+    s.write("daily/2026-11-4.md", "# Short date");
+    s.write("daily/extra/2026-11-05.md", "# Nested day");
+    let locked = s.root.join("notes/Locked.md");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(
+        s.root
+            .join("notes")
+            .join(std::ffi::OsStr::from_bytes(b"Cl\xffay.md")),
+        "# Clay",
+    )
+    .unwrap();
+    // Root reads through any mode, so the count is one lower there.
+    let locked_counts = fs::read(&locked).is_err();
+    s.add();
+    assert!(!s.source(&["test", "reflect-open"]).contains("FAIL"));
+    let log = s.sync();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let unreadable = if locked_counts { 2 } else { 1 };
+    assert!(
+        log.contains(&format!("{unreadable} unreadable"))
+            && log.contains("2 misplaced in daily/")
+            && log.contains("0 notes no longer in the folder"),
+        "{log}"
+    );
+    assert_eq!(get(&s.db(), "path:notes/Glaze.md").body, "# Glaze\nBlue");
+}
+
+#[test]
+fn a_deleted_note_stays_deleted_whichever_key_its_file_wears_next() {
+    let s = Studio::new();
+    s.write("notes/Kiln.md", &format!("---\nid: {ULID}\n---\n# Kiln"));
+    s.add();
+    s.sync();
+    let conn = s.db();
+    let uid = get(&conn, ULID).uid;
+    mecha_graph_core::redact::redact_uid(&conn, &uid).unwrap();
+    // The front matter breaks, so the file is now known only by its path.
+    s.write("notes/Kiln.md", "---\nid: [unclosed\n---\n# Kiln");
+    let log = s.sync();
+    assert!(log.contains("+0 inserted"), "{log}");
+    assert_eq!(count(&conn, "SELECT count(*) FROM episode"), 0);
 }

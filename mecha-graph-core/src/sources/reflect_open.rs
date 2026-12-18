@@ -27,13 +27,14 @@ pub struct Summary {
     hidden_dirs: usize,
     unreadable: usize,
     duplicate_ids: usize,
+    misnamed_daily: usize,
 }
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} adopted, {} notes no longer in the folder, skipped {} conflicts, {} oversize, {} symlinks, {} dot-directories, {} not UTF-8, {} repeating another note's id",
+        write!(f, "{} adopted, {} notes no longer in the folder, skipped {} conflicts, {} oversize, {} symlinks, {} dot-directories, {} unreadable, {} repeating another note's id, {} misplaced in daily/",
             self.adopted, self.missing, self.conflicts, self.oversize, self.symlinks, self.hidden_dirs,
-            self.unreadable, self.duplicate_ids)
+            self.unreadable, self.duplicate_ids, self.misnamed_daily)
     }
 }
 
@@ -96,19 +97,31 @@ impl Scan {
         for entry in Dir::read_from(dir).map_err(io::Error::from)? {
             let entry = entry.map_err(io::Error::from)?;
             let Ok(name) = entry.file_name().to_str() else {
+                // It can never be keyed, so the count is its only trace.
+                if !root && entry.file_name().to_bytes().ends_with(b".md") {
+                    self.summary.unreadable += 1;
+                }
                 continue;
             };
             if name == "." || name == ".." {
                 continue;
             }
-            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+            // The listing is a snapshot. A pull may have removed this entry
+            // since; that is one entry's trouble, never the folder's.
+            let Ok(stat) = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+                self.summary.unreadable += usize::from(!root && name.ends_with(".md"));
+                continue;
+            };
             let ty = FileType::from_raw_mode(stat.st_mode);
             if ty.is_symlink() {
                 self.summary.symlinks += 1;
             } else if ty.is_dir() {
                 if name.starts_with('.') {
                     self.summary.hidden_dirs += 1;
-                } else if !daily && (!root || matches!(name, "daily" | "notes")) {
+                } else if daily {
+                    // Days live directly in daily/; a folder there is not read.
+                    self.summary.misnamed_daily += 1;
+                } else if !root || matches!(name, "daily" | "notes") {
                     let child =
                         openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
                     self.walk(base, &child.into(), &relative.join(name), read)?;
@@ -117,7 +130,14 @@ impl Scan {
             } else if ty.is_file() && name.contains(" (conflict ") {
                 self.summary.conflicts += 1;
             } else if !root && ty.is_file() && name.ends_with(".md") {
-                self.visit(base, dir, &relative.join(name), read)?;
+                // A file that cannot be opened or read (its mode, a pull
+                // that just removed it) is counted and the rest go on. It
+                // still counts as present, so it is not also reported gone.
+                let relative = relative.join(name);
+                if self.visit(base, dir, &relative, read).is_err() {
+                    self.summary.unreadable += 1;
+                    self.paths.insert(relative.to_string_lossy().into_owned());
+                }
             }
         }
         Ok(found)
@@ -130,6 +150,7 @@ impl Scan {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             if stem.len() != 10 || NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_err() {
+                self.summary.misnamed_daily += 1;
                 return Ok(());
             }
             Some(stem)

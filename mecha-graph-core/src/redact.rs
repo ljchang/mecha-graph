@@ -348,6 +348,15 @@ fn purge_one(
         "INSERT OR IGNORE INTO episode_tombstone (source, source_id) VALUES (?1, ?2)",
         params![t.source, t.source_id],
     )?;
+    // A folder note's key can change with its front matter (an id, or its
+    // path when there is none), so the path is tombstoned too: the note
+    // stays deleted whichever key the file wears next.
+    conn.execute(
+        "INSERT OR IGNORE INTO episode_tombstone (source, source_id)
+         SELECT source, 'path:' || source_ref FROM episode
+         WHERE id = ?1 AND source = 'reflect.note' AND source_ref IS NOT NULL",
+        params![id],
+    )?;
 
     // What it touched, read before anything is deleted.
     for n in column::<String>(

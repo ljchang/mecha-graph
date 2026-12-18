@@ -1463,9 +1463,6 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 continue;
             }
             let t = integrations::test_source(n, cfg);
-            if !t.ok && name.is_some() && cfg.kind == "reflect-open" {
-                return Err(mecha_graph_core::Error::Other(format!("{n}: {}", t.detail)));
-            }
             println!("{n:<12} {}: {}", if t.ok { "ok" } else { "FAIL" }, t.detail);
         }
         return Ok(());
