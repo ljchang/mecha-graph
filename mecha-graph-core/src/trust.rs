@@ -325,37 +325,45 @@ impl Tier {
 /// Check the episode's sensitivity directly even for a visible fact.
 /// A long episode that holds neither the stored excerpt, the statement
 /// nor the object gives no quote: its opening lines are not the support.
-/// A short one is shown whole.
+/// A short body is shown whole. When speech exists, only a matching
+/// utterance qualifies, even for a short conversation.
 fn quotes(conn: &Connection, ids: &[i64], include_private: bool) -> Result<HashMap<i64, String>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut stmt = conn.prepare_cached(&format!(
-        "{}, excerpts AS (
-          SELECT f.id, e.id AS ep, e.id IS f.episode_id AS founding, e.body,
-                 COALESCE(NULLIF(instr(lower(e.body), lower(NULLIF(trim(claim.statement),''))),0),
-                          NULLIF(instr(lower(e.body), lower(NULLIF(trim(COALESCE(obj.name,claim.object_value)),''))),0)) AS pos,
+        "{}, passages AS (
+          SELECT f.id, e.id AS ep, e.id IS f.episode_id AS founding,
+                 COALESCE(u.text, e.body) AS body, u.seq, u.speaker,
+                 NULLIF(trim(claim.statement),'') AS statement,
+                 NULLIF(trim(COALESCE(obj.name,claim.object_value)),'') AS object,
                  CASE WHEN json_valid(p.payload) THEN
                     COALESCE(json_extract(p.payload,'$.evidence'),json_extract(p.payload,'$.quote'))
                  END AS excerpt
           FROM facts f JOIN citations c ON c.fact_id=f.id
           JOIN episode e ON e.id=c.episode_id
+          LEFT JOIN episode_utterance u ON u.episode_id=e.id
           JOIN fact claim ON claim.id=f.id
           LEFT JOIN nodes obj ON obj.id=claim.object_id
           LEFT JOIN fact_candidate p ON p.fact_uid=f.uid AND p.episode_id=e.id
              AND p.status IN ('accepted','shadow') AND COALESCE(p.proposed_by,'candidate')=c.method
           WHERE claim.polarity='positive' AND c.kind IN ('asserted','corroborated') AND ({})
-            AND (?2 OR e.sensitivity IN ('public','personal')) AND trim(e.body)<>''
+            AND (?2 OR e.sensitivity IN ('public','personal')) AND trim(COALESCE(u.text,e.body))<>''
+        ), excerpts AS (
+          SELECT *, COALESCE(NULLIF(instr(lower(body), lower(statement)),0),
+                             NULLIF(instr(lower(body), lower(object)),0)) AS pos
+          FROM passages
         ), choices AS (
-          SELECT id, ep, founding,
+          SELECT id, ep, founding, seq,
+                 CASE WHEN seq IS NULL THEN '' ELSE COALESCE(NULLIF(trim(speaker),''),'Unknown') || ': ' END AS prefix,
                  CASE WHEN pos IS NOT NULL THEN trim(substr(body,MAX(1,pos-80),240))
-                      WHEN length(trim(body))<=240 THEN trim(body) END AS snippet,
+                      WHEN seq IS NULL AND length(trim(body))<=240 THEN trim(body) END AS snippet,
                  CASE WHEN typeof(excerpt)='text' AND trim(excerpt)<>'' AND instr(body,excerpt)>0
                       THEN substr(trim(excerpt),1,240) END AS exact
           FROM excerpts
         )
-        SELECT id, COALESCE(exact,snippet) FROM choices WHERE COALESCE(exact,snippet) IS NOT NULL
-        ORDER BY id, exact IS NULL, founding DESC, ep, exact",
+        SELECT id, prefix || COALESCE(exact,snippet) FROM choices WHERE COALESCE(exact,snippet) IS NOT NULL
+        ORDER BY id, exact IS NULL, founding DESC, ep, seq, exact",
         citations(SELECTED),
         sighting_sql("c.method")
     ))?;

@@ -64,6 +64,25 @@ need zero config.
   exists (the historical `~/bee-sync` markdown mirror was removed 2026-08-02
   after 1:1 archive verification; mirror mode remains available by omitting
   `mode`).
+- **Conversation transcripts**. In stream mode `BeeStreamSource` fetches
+  `bee conversations transcript <id> --json` for new `COMPLETED` conversations.
+  `MECHA_GRAPH_BEE_BIN` selects the executable and defaults to `bee`.
+  Speech stays in `episode_utterance` in the encrypted store. The episode
+  body stays the short summary and summary, and `episode_raw` keeps the
+  conversation item for native enrichment. Extraction uses speech when
+  available. Quotes from such episodes require a matching utterance and
+  include its speaker. Dailies and the markdown mirror are unchanged.
+- **Retries**. Before completion, `meta.transcript` is `pending`. A failed,
+  malformed or empty transcript is `missing`. After each stream ingest,
+  `bee::retry_transcripts` checks up to 20 marked conversations, oldest
+  first, using `bee conversations get <id> --json` even behind the cursor.
+  A successful fetch clears the mark and the episode’s `extract_state`
+  so the next extraction reads speech. Unmarked historical summaries
+  stay as they are, including on `source sync --full`.
+- **Monitoring**. `source sync` reports direct stores, outstanding pending
+  and missing counts after retries, and successful retry stores.
+  `scripts/nightly.sh` includes any remaining missing count in `ALERTS`.
+  `extract` reports transcript episodes, windows sent and windows dropped.
 - **Privacy**: episodes land as sensitivity `private` — excluded from default
   retrieval; opt in per query (`--private` / `include_private: true`).
 - **Read only, and conversations only.** Conversations and dailies are
@@ -319,8 +338,8 @@ Three retention modes per source (`--retention` on `mecha-graph source add`, or
 **Re-processing after deletion is guaranteed**: enrichment, embedding, and
 Tier-7 extraction all read from the DB (`episode_raw` fallback where needed),
 so prompt/schema improvements re-run against the archive — `mecha-graph raw <uid>`
-shows exactly what's preserved. `mecha-graph redact` deletes the archive row along
-with everything else.
+shows the archived source item. Streamed Bee utterances are stored separately.
+`mecha-graph redact` deletes both the archive row and the utterances.
 
 ### At-rest architecture (final, 2026-08-02)
 

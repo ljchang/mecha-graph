@@ -171,6 +171,7 @@ impl Source for HermesSource {
                         .collect::<Vec<_>>()
                 })),
                 raw: None, // raw lives in state.db; sessions retention is always 'keep'
+                utterances: None,
             });
         }
         Ok(out)
@@ -399,6 +400,7 @@ impl Source for ClaudeSource {
                         "touched_files": s.touched_paths.len(),
                     })),
                     raw: None, // raw lives in the jsonl; sessions retention is always 'keep'
+                    utterances: None,
                 });
             }
         }

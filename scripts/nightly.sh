@@ -136,7 +136,10 @@ fi
 # All configured integrations (~/.mecha-graph/config.toml): bee (streamed), sessions,
 # calendar, slack, imessage, mbox — whatever is enabled.
 # Manage with `mecha-graph source list|add|test`.
+SYNC_LOG_FROM=$(( $(wc -l <"$LOG") + 1 ))
 run "$PKG" source sync
+# Only this sync's final backlog counts. A full retry clears the alert.
+BEE_MISSING="$(tail -n +"$SYNC_LOG_FROM" "$LOG" | sed -n 's/^Bee transcripts: [0-9]* stored, [0-9]* pending, \([0-9]*\) missing,.*/\1/p' | tail -n 1)"
 
 # ── Linkers (cheap, CPU-only) ────────────────────────────────────────────────
 # Deterministic tiers (alias, temporal, NPMI): the mention substrate decay
@@ -392,6 +395,9 @@ case "$NIGHTLY_ENV_STATUS" in
 esac
 if [ -n "${EMBED_CUT:-}" ]; then
     STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
+fi
+if [ "${BEE_MISSING:-0}" -gt 0 ]; then
+    STALE="${STALE:+$STALE; }$BEE_MISSING Bee transcript(s) missing"
 fi
 case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;

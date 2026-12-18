@@ -2352,6 +2352,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             };
             crate::episode::upsert_episode(&conn, &ep).unwrap().0
         };
@@ -2409,6 +2410,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let (ep_id, _) = crate::episode::upsert_episode(&conn, &ep).unwrap();
         for node in ["event-spsp", wren.id.as_str()] {
@@ -2530,6 +2532,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let (ep_id, _) = crate::episode::upsert_episode(&conn, &ep).unwrap();
         let uid: String = conn

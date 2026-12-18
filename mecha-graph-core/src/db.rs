@@ -155,6 +155,7 @@ const COPY_TABLES: &[&str] = &[
     "node_identifier",
     "episode",
     "episode_raw",
+    "episode_utterance",
     "mention",
     "fact",
     "fact_candidate",
@@ -674,6 +675,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         }
     }
 
@@ -718,6 +720,36 @@ mod tests {
             stale.is_empty(),
             "COPY_TABLES lists tables that no longer exist: {stale:?}"
         );
+    }
+
+    #[test]
+    fn transcript_survives_encryption_fork_and_plaintext_export() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let path = src.path().join("graph.db");
+        let fork = dest.path().join("fork.db");
+        let plain = dest.path().join("plain.db");
+        {
+            let conn = open(&path).unwrap();
+            let (id, _) = upsert_episode(&conn, &sample_episode("sample")).unwrap();
+            conn.execute(
+                "INSERT INTO episode_utterance(episode_id,seq,text) VALUES (?1,0,'Spoken words')",
+                [id],
+            )
+            .unwrap();
+        }
+        encrypt_in_place(&path).unwrap();
+        fork_db(&path, &fork).unwrap();
+        export_plaintext(&fork, &plain).unwrap();
+        let conn = Connection::open(plain).unwrap();
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM episode_utterance JOIN episode ON id=episode_id WHERE seq=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, "Spoken words");
     }
 
     #[test]

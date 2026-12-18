@@ -501,6 +501,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap()

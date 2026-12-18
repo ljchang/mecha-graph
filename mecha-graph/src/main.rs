@@ -1897,7 +1897,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 sensitivity: "personal".into(),
                 scope_id: None,
                 meta: None,
-            raw: None,
+                raw: None,
+                utterances: None,
             };
             let (id, _) = episode::upsert_episode(&conn, &ep)?;
             let n = episode::link_by_alias_scan(&conn, id, &text)?;
@@ -4760,6 +4761,7 @@ reject: it was never true (retracted; the class learns)"
                 report.episodes, report.mentions, report.fact_candidates,
                 report.commitment_candidates, report.errors
             );
+            println!("{}", report.transcript_summary());
             // The generation gate must be loud on every run it acts.
             if !report.gated.is_empty() {
                 println!(
@@ -4943,11 +4945,21 @@ reject: it was never true (retracted; the class learns)"
                     };
                     for (n, cfg) in targets {
                         match integrations::sync_source(&conn, &n, &cfg, full) {
-                            Ok(r) => println!(
-                                "{n}: +{} inserted, {} updated, {} unchanged{}, {} links",
-                                r.inserted, r.updated, r.unchanged, r.tombstone_note(),
-                                r.mentions + r.alias_mentions
-                            ),
+                            Ok(r) => {
+                                println!(
+                                    "{n}: +{} inserted, {} updated, {} unchanged{}, {} links",
+                                    r.inserted, r.updated, r.unchanged, r.tombstone_note(),
+                                    r.mentions + r.alias_mentions
+                                );
+                                // scripts/nightly.sh reads the outstanding missing count.
+                                if cfg.kind == "bee" && cfg.get_str("mode") == Some("stream") {
+                                    println!(
+                                        "Bee transcripts: {} stored, {} pending, {} missing, {} retried and stored",
+                                        r.transcripts_stored, r.transcripts_pending,
+                                        r.transcripts_missing, r.transcripts_retried_stored
+                                    );
+                                }
+                            }
                             Err(e) => println!("{n}: FAILED — {e}"),
                         }
                     }

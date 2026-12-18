@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New streamed Bee conversations store private speech per utterance
+  (schema 32). Extraction reads the transcript in overlapping windows.
+  Quotes identify the speaker and require matching speech. The episode
+  body and raw conversation archive stay unchanged. `source sync` retries
+  up to 20 marked conversations and nightly alerts flag missing transcripts.
+  Historical conversations are left alone.
 - `mecha-graph expire` previews unsupported shadow facts after 90 days for
   Unverified or 365 days for Repeated. New support or retrieval restarts
   the clock. Accepted (`reviewed`) facts and facts with Confirmed evidence

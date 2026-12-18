@@ -230,6 +230,7 @@ fn event_to_episode(ev: &VEvent) -> Episode {
         scope_id: None,
         meta: Some(serde_json::json!({ "summary": ev.summary })),
         raw: None, // regenerable from the ICS URL — nothing to capture
+        utterances: None,
     }
 }
 
