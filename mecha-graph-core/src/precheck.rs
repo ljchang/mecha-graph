@@ -2977,6 +2977,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             };
             upsert_episode(&conn, &e).unwrap().0
         };
@@ -4096,6 +4097,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap();

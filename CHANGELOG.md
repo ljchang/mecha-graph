@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read and write them. `tasks` and `kg_task_list` filter by status and
   flag. The board's `W` key moves a task to `working`. The log records
   flag and note changes without copying note text.
+- New streamed Bee conversations store private speech per utterance
+  (schema 32). Extraction reads the transcript in overlapping windows.
+  It deduplicates overlapping results and stages up to 24 facts and 12
+  commitments per episode. Quotes identify the speaker and require matching
+  speech. Summary edits can update the body without backfilling old speech.
+  `source sync` rotates up to 20 retries per Bee stream and retires missing
+  transcripts after five tries or pending ones after 30. Use `--retry-absent`
+  to reopen them. A tool that cannot start, or that refuses every
+  conversation asked of it including one already stored, pauses retries
+  without using a try; a refused conversation is otherwise passed over and
+  charged a try. `verify` reads a transcript episode's utterances as well
+  as its summary. Nightly alerts flag failed
+  sources, tool failures, missing transcripts and absent stream reports.
 - `mecha-graph expire` previews unsupported shadow facts after 90 days for
   Unverified or 365 days for Repeated. New support or retrieval restarts
   the clock. Accepted (`reviewed`) facts and facts with Confirmed evidence

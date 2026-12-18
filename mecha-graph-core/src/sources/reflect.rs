@@ -74,6 +74,7 @@ fn ep(source: &str, source_id: &str, occurred_at: &str, body: String) -> Episode
         scope_id: None,
         meta: None,
         raw: None,
+        utterances: None,
     }
 }
 

@@ -869,6 +869,7 @@ fn kg_upsert(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value>
                 Some(meta)
             },
             raw: None,
+            utterances: None,
         };
         let (id, outcome) = episode::upsert_episode(conn, &ep)?;
         if outcome == episode::IngestOutcome::Tombstoned {
@@ -2037,6 +2038,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap();

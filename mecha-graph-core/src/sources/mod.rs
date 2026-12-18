@@ -39,6 +39,16 @@ pub trait Source {
     fn id(&self) -> &'static str;
     /// Episodes newer than `since` (source-defined cursor semantics).
     fn fetch(&self, since: Option<&str>) -> Result<Vec<Episode>>;
+    /// Load large attachments one episode at a time, before opening a write
+    /// transaction. Return false to leave a previously ingested item alone.
+    fn prepare_episode(
+        &self,
+        _conn: &Connection,
+        _ep: &mut Episode,
+        _report: &mut IngestReport,
+    ) -> Result<bool> {
+        Ok(true)
+    }
     /// Identity this source already knows — calendar: attendees; email:
     /// From/To; sessions: cwd. Runs before any fuzzy or LLM tier.
     fn deterministic_links(&self, ep: &Episode) -> Vec<ProposedLink>;
@@ -87,6 +97,12 @@ pub struct IngestReport {
     pub alias_mentions: usize,
     pub captured: usize,
     pub deleted_files: usize,
+    pub transcripts_stored: usize,
+    pub transcripts_pending: usize,
+    pub transcripts_missing: usize,
+    pub transcripts_retried_stored: usize,
+    pub transcripts_absent: usize,
+    pub bee_tool_fault: Option<bee::BeeToolFault>,
 }
 
 impl IngestReport {
@@ -129,8 +145,23 @@ pub fn ingest_with(
         }
     };
 
-    for ep in &episodes {
-        let (episode_id, outcome) = episode::upsert_episode(conn, ep)?;
+    for mut ep in episodes {
+        if !source.prepare_episode(conn, &mut ep, &mut report)? {
+            report.unchanged += 1;
+            continue;
+        }
+        let (episode_id, outcome) = if let Some(lines) = &ep.utterances {
+            crate::redact::in_savepoint(conn, "ingest_transcript", || {
+                let (id, outcome) = episode::upsert_episode(conn, &ep)?;
+                if matches!(outcome, IngestOutcome::Inserted | IngestOutcome::Updated) {
+                    episode::replace_utterances(conn, id, lines)?;
+                    report.transcripts_stored += 1;
+                }
+                Ok((id, outcome))
+            })?
+        } else {
+            episode::upsert_episode(conn, &ep)?
+        };
         if outcome == IngestOutcome::Tombstoned {
             // User deleted this episode; do not resurrect it (and leave the
             // source file alone — there is no archive row to justify deletion).
@@ -179,7 +210,7 @@ pub fn ingest_with(
         )?;
 
         // Tier 1: deterministic links the source asserts.
-        for link in source.deterministic_links(ep) {
+        for link in source.deterministic_links(&ep) {
             match link {
                 ProposedLink::Person {
                     email,

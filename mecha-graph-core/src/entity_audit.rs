@@ -1036,6 +1036,7 @@ mod tests {
                     scope_id: None,
                     meta: None,
                     raw: None,
+                    utterances: None,
                 };
                 let (e, _) = crate::episode::upsert_episode(&conn, &ep).unwrap();
                 crate::episode::add_mention(&conn, e, node, "alias", 1.0).unwrap();
@@ -1367,6 +1368,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             };
             crate::episode::upsert_episode(&conn, &ep).unwrap().0
         };

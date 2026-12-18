@@ -446,6 +446,7 @@ pub fn ingest_github(
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let (episode_id, outcome) = crate::episode::upsert_episode(conn, &ep)?;
         match outcome {

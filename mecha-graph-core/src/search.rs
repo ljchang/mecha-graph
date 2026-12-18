@@ -440,6 +440,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         }
     }
 
@@ -1095,6 +1096,51 @@ mod serving_tests {
         let rows = pack(&conn);
         let quote = rows[0]["quote"].as_str().unwrap();
         assert!(body.contains(quote) && quote.contains("glaze") && quote.chars().count() <= 240);
+    }
+
+    #[test]
+    fn transcript_quotes_match_private_speech_only_and_reject_empty_needles() {
+        use crate::trust::{evidence_for, Quotes};
+        let conn = fixture();
+        conn.execute_batch("UPDATE episode SET source='bee.conversation',body='Summary mentions glaze.' WHERE id=4;
+            INSERT INTO episode_utterance (episode_id,seq,speaker,text)
+            VALUES (4,0,'Unknown','Opening words.'),(4,1,'Owner','I use blue GLAZE.');").unwrap();
+        let uid = add(&conn, "glaze", Some(4), "llm");
+        let id = fact::get_fact_by_uid(&conn, &uid).unwrap().unwrap().id;
+        let quote = |policy| {
+            let batch = evidence_for(&conn, &[id], policy);
+            assert!(!batch.evidence_off);
+            batch.by_id[&id].quote.clone()
+        };
+        assert_eq!(quote(Quotes::PublicAndPersonal), None);
+        assert_eq!(quote(Quotes::Omit), None);
+        assert_eq!(
+            quote(Quotes::IncludePrivate).as_deref(),
+            Some("Owner: I use blue GLAZE.")
+        );
+        conn.execute(
+            "INSERT INTO fact_candidate (payload,episode_id,status,proposed_by,fact_uid)
+            VALUES (json_object('evidence','Summary mentions'),4,'accepted','llm',?1)",
+            [uid],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM episode_utterance WHERE seq=1", [])
+            .unwrap();
+        assert_eq!(quote(Quotes::IncludePrivate), None);
+        for (statement, object) in [("glaze", ""), ("  ", "glaze"), ("", "   ")] {
+            conn.execute(
+                "UPDATE fact SET statement=?1, object_value=?2 WHERE id=?3",
+                rusqlite::params![statement, object, id],
+            )
+            .unwrap();
+            assert_eq!(quote(Quotes::IncludePrivate), None);
+        }
+        conn.execute("UPDATE fact SET object_value='words' WHERE id=?1", [id])
+            .unwrap();
+        assert_eq!(
+            quote(Quotes::IncludePrivate).as_deref(),
+            Some("Unknown: Opening words.")
+        );
     }
 
     #[test]

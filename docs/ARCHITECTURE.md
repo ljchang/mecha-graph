@@ -43,6 +43,22 @@ channel-day, one GitHub repo-day, one agent session, one Reflect note.
   *inside the encrypted DB*, verified, and only then is the plaintext file
   deleted (`capture_delete`). Stream sources never touch disk at all.
 
+For new streamed Bee conversations, the summary and the spoken evidence
+have different jobs. Search, embeddings, episode display and summaries
+still use Bee’s short summary and summary in `episode.body`.
+`bee::enrich_from_stream` still reads the original conversation item from
+`episode_raw`. Migration `V032_EPISODE_UTTERANCE` stores the transcript
+separately in the encrypted database, ordered by episode and sequence.
+This lets extraction read the words people used and lets a reader check
+a claim against those words. Reading Bee’s paraphrase a second time can
+turn an error in the summary into both a fact and its apparent support.
+
+`db::COPY_TABLES` carries the speech through encryption, forks and plaintext
+exports. Treat decrypted copies as containing private conversations.
+Edit and delete snapshots include the utterances for undo. Both
+`redact::redact_uid` and `redact::redact_source` purge them along with
+the raw record and undo copies.
+
 ### 2. Nodes — things (the entity layer)
 
 People, projects, orgs, topics, places, goals/areas/tasks, events,
@@ -156,6 +172,28 @@ be staged for review:
 | Embedding kNN | mean-centered node centroids, similar contexts (removed 2026-12-14; what it staged stays in the queue) | **staged** as candidates |
 | Structural (Adamic-Adar) | shared graph neighborhoods (removed 2026-12-14 with the Horn rules; what they staged stays in the queue) | **staged** as candidates |
 | LLM extraction | gemma reads episodes, proposes facts | **staged** as candidates |
+
+For episodes with utterances, `extract::extract_settled` sends one
+request per window from `extract::transcript_windows`. Lines include the
+speaker and elapsed time from the first utterance. Each window holds up
+to 6,000 characters including newlines and repeats the previous two
+utterances for context. If those would crowd out new speech, fewer are
+repeated. An oversized line is clipped only for the model. The first 40
+windows are eligible and the report counts the rest as dropped. The
+transcript prompt warns against guessing who spoke or treating background
+media as evidence.
+
+Extraction ranks candidates by confidence across the episode. For multiple
+windows it keeps the strongest version of each fact, matching normalized
+subject, predicate and object (or statement when there is no object).
+Commitments match on the normalized deliverable. Each window adds room for
+eight facts and four commitments, up to provisional episode limits of 24
+facts and 12 commitments. A single answer still allows eight facts and
+four commitments. The extraction counts reflect candidates actually staged.
+All windows must succeed before `extract::extract_episode` writes anything.
+One failed window invokes the same canary and retry rules as a failed
+single request. Episodes without utterances use the existing body path,
+including while a transcript is pending. `PROMPT_VERSION` stays at 2.
 
 The staging queue (`fact_candidate`) is the membrane between "a model
 said so" and "the graph believes it": **extraction proposes, promotion
@@ -451,6 +489,15 @@ Prefer a linked candidate's excerpt if it occurs verbatim
 in an eligible cited episode. Otherwise show up to 240 characters from
 the citation, near the statement or object if found. The excerpt shows
 what was cited. It does not establish that the statement is true.
+Where utterances exist, `trust::quotes` checks the exact excerpt,
+statement and object against individual utterance text. It prefixes the
+matching speech with its speaker. An empty needle cannot match, and a
+citation with no matching utterance contributes no quote, even if the
+summary is short or contains the claim. `trust::measure_facts` still
+counts the episode as one source of support.
+`verify::check` reads the same utterances beside the body when it looks
+for the sought term, so a fact taken from speech is not reported as
+residue because the summary words it differently.
 Search requires an explicit opt-in for private excerpts. Historical
 reads show support on file today.
 

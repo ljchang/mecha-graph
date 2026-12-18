@@ -200,7 +200,17 @@ fn check(conn: &Connection, f: &Fact) -> Result<ClaimCheck> {
         let Some(body) = body else { continue }; // redacted
         alive += 1;
         if let Some(term) = &sought {
-            if lexically_supports(&body, term) {
+            // A transcript episode's body is the device's summary; what was
+            // said is in its utterances, and that is what extraction read.
+            let spoken: Vec<String> = conn
+                .prepare_cached(
+                    "SELECT text FROM episode_utterance WHERE episode_id = ?1 ORDER BY seq",
+                )?
+                .query_map(params![ep_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if lexically_supports(&body, term)
+                || spoken.iter().any(|line| lexically_supports(line, term))
+            {
                 supported_by.push(*ep_id);
             }
         }
@@ -501,6 +511,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap()
@@ -548,6 +559,43 @@ mod tests {
         assert_eq!(c.supported_by, vec![e]);
         assert_eq!(c.sought.as_deref(), Some("Westfield"));
         assert_eq!(c.observations, vec![("asserted".to_string(), 1)]);
+    }
+
+    #[test]
+    fn test_a_transcript_episode_is_read_by_what_was_said() {
+        let conn = open_memory().unwrap();
+        nodes(&conn);
+        // The body is a summary that does not carry the term; an utterance does.
+        let e = ep(&conn, "t1", "A talk about work", &crate::ids::now());
+        let uid = assert_fact(
+            &conn,
+            "person-a",
+            "member_of",
+            Some("org-u"),
+            None,
+            "Ada works at Westfield",
+            Some(e),
+            None,
+            0.9,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(verify_fact(&conn, &uid).unwrap().verdict, Verdict::Residue);
+        let line = |text: &str| crate::episode::Utterance {
+            speaker: None,
+            spoken_at: None,
+            offset_s: None,
+            text: text.into(),
+        };
+        crate::episode::replace_utterances(
+            &conn,
+            e,
+            &[line("Morning."), line("I started at Westfield.")],
+        )
+        .unwrap();
+        let c = verify_fact(&conn, &uid).unwrap();
+        assert_eq!(c.verdict, Verdict::Supported);
+        assert_eq!(c.supported_by, vec![e]);
     }
 
     #[test]
