@@ -28,6 +28,11 @@ An episode is the raw record that *something happened*, before any
 interpretation: one Bee conversation, one calendar event, one Slack
 channel-day, one GitHub repo-day, one agent session, one Reflect note.
 
+The read-only [Reflect Open folder](INTEGRATIONS.md#reflect-open) and
+the one-off zip importer share `reflect.daily` and `reflect.note` episodes,
+backlinks and alias matching. The folder importer can adopt an unclaimed
+zip episode by unique title, preserving its row, UID and occurrence time.
+
 - Keyed by `(source, source_id)` — re-ingest is **idempotent**; a
   `content_hash` detects edits (e.g. a re-exported Reflect note updates in
   place, never duplicates).
@@ -552,9 +557,10 @@ The envelope omits each of the following fields when it has nothing to report.
 - **Future episodes are not interactions**: a scheduled meeting is not
   "last met". Rollups exclude `occurred_at > now`.
 - **At rest**: the DB is SQLCipher-encrypted (`~/.mecha-graph/db.key`, 0600);
-  plaintext source files are deleted after verified capture; analytical
+  `capture_delete` removes transfer files after verified capture. Reflect
+  Open always leaves the live files in place. Analytical
   snapshots come from `mecha-graph decrypt` and are transaction-pinned.
-- **Nightly** (03:30 cron): source sync →
+- **Nightly** (03:30 cron): source sync → `reflect-process` →
   linker cascade → decay → read-only expiry preview → GPU-gated embed +
   LLM extract → precheck → scope summaries → `MEMORY.md` boot context → health alerts. Everything is
   cursored and idempotent; a missed night just catches up.

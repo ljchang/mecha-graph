@@ -8,6 +8,7 @@ pub mod ics;
 pub mod imessage;
 pub mod mbox;
 pub mod reflect;
+pub mod reflect_open;
 pub mod sessions;
 pub mod slack;
 
@@ -97,6 +98,7 @@ pub struct IngestReport {
     pub alias_mentions: usize,
     pub captured: usize,
     pub deleted_files: usize,
+    pub reflect_open: Option<reflect_open::Summary>,
     pub transcripts_stored: usize,
     pub transcripts_pending: usize,
     pub transcripts_missing: usize,

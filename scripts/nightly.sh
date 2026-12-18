@@ -172,6 +172,9 @@ print(any(s["enabled"] and s["kind"] == "bee" and s.get("mode") == "stream"
     fi
 fi
 
+# Promote structured Reflect notes after the source sync.
+run "$PKG" reflect-process
+
 # ── Linkers (cheap, CPU-only) ────────────────────────────────────────────────
 # Deterministic tiers (alias, temporal, NPMI): the mention substrate decay
 # and the rollups read.

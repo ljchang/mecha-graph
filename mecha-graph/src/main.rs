@@ -1281,7 +1281,7 @@ enum SourceAction {
     List,
     /// Add (or reconfigure) a source
     Add {
-        /// Kind: bee | ics | sessions | slack | imessage | mbox
+        /// Kind: bee | ics | sessions | slack | imessage | mbox | github | reflect-open
         kind: String,
         /// Name (defaults to the kind)
         #[arg(long)]
@@ -1292,6 +1292,9 @@ enum SourceAction {
         /// ics/imessage/mbox: local file path
         #[arg(long)]
         path: Option<PathBuf>,
+        /// reflect-open: read-only Markdown folder containing daily/ or notes/
+        #[arg(long)]
+        dir: Option<PathBuf>,
         /// imessage: path to a synced copy of chat.db
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1441,6 +1444,32 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
     let cli_json = cli.json;
     let cli_text = cli.text;
     let db_path = cli.db.unwrap_or_else(db::default_db_path);
+
+    // A probe needs neither a writable graph nor a config bootstrap on disk.
+    if let Command::Source {
+        action: SourceAction::Test { name },
+    } = &cli.command
+    {
+        use mecha_graph_core::integrations;
+        let mut config = integrations::load_config()?;
+        integrations::ensure_defaults(&mut config);
+        if let Some(n) = name {
+            if !config.sources.contains_key(n) {
+                return Err(mecha_graph_core::Error::Other(format!("no source '{n}'")));
+            }
+        }
+        for (n, cfg) in &config.sources {
+            if name.as_ref().is_some_and(|target| target != n) {
+                continue;
+            }
+            let t = integrations::test_source(n, cfg);
+            if !t.ok && name.is_some() && cfg.kind == "reflect-open" {
+                return Err(mecha_graph_core::Error::Other(format!("{n}: {}", t.detail)));
+            }
+            println!("{n:<12} {}: {}", if t.ok { "ok" } else { "FAIL" }, t.detail);
+        }
+        return Ok(());
+    }
 
     // Encrypt/Decrypt manage the file itself — don't hold it open.
     match &cli.command {
@@ -4848,6 +4877,7 @@ reject: it was never true (retracted; the class learns)"
                             "slack" => &["slack"],
                             "github" => &["github"],
                             "imessage" => &["sms"],
+                            "reflect-open" => &["reflect.daily", "reflect.note"],
                             "mbox" => &["email.mbox"],
                             _ => &[],
                         };
@@ -4879,7 +4909,7 @@ reject: it was never true (retracted; the class learns)"
                 }
 
                 SourceAction::Add {
-                    kind, name, url, path, db, token, self_email, self_handles,
+                    kind, name, url, path, dir, db, token, self_email, self_handles,
                     retention, mode, no_test,
                 } => {
                     if let Some(r) = &retention {
@@ -4904,7 +4934,14 @@ reject: it was never true (retracted; the class learns)"
                     };
                     set("url", url);
                     set("path", path.map(|p| p.to_string_lossy().to_string()));
-                    set("db", db.map(|p| p.to_string_lossy().to_string()));
+                    if kind == "reflect-open" {
+                        // Nightly may run from a different working directory.
+                        // Preserve symlinks for the reader to reject.
+                        let dir = dir.map(std::path::absolute).transpose()?;
+                        set("dir", dir.map(|p| p.to_string_lossy().into_owned()));
+                    } else {
+                        set("db", db.map(|p| p.to_string_lossy().to_string()));
+                    }
                     set("token", token);
                     set("self_email", self_email);
                     set("self_handles", self_handles);
@@ -4928,20 +4965,7 @@ reject: it was never true (retracted; the class learns)"
                     println!("next: mecha-graph source sync {name}");
                 }
 
-                SourceAction::Test { name } => {
-                    let targets: Vec<(&String, &SourceConfig)> = match &name {
-                        Some(n) => config
-                            .sources
-                            .get(n)
-                            .map(|c| vec![(n, c)])
-                            .ok_or_else(|| mecha_graph_core::Error::Other(format!("no source '{n}'")))?,
-                        None => config.sources.iter().collect(),
-                    };
-                    for (n, cfg) in targets {
-                        let t = integrations::test_source(n, cfg);
-                        println!("{:<12} {}", n, if t.ok { format!("ok: {}", t.detail) } else { format!("FAIL: {}", t.detail) });
-                    }
-                }
+                SourceAction::Test { .. } => unreachable!("handled before opening the database"),
 
                 SourceAction::Sync { name, full, retry_absent } => {
                     let targets: Vec<(String, SourceConfig)> = match &name {
@@ -4970,6 +4994,9 @@ reject: it was never true (retracted; the class learns)"
                                     r.inserted, r.updated, r.unchanged, r.tombstone_note(),
                                     r.mentions + r.alias_mentions
                                 );
+                                if let Some(summary) = r.reflect_open {
+                                    println!("{n}: {summary}");
+                                }
                                 // scripts/nightly.sh reads these lines.
                                 if is_stream(&cfg) {
                                     if let Some(fault) = r.bee_tool_fault {

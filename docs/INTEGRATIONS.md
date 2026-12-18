@@ -14,6 +14,7 @@ mecha-graph source add ics --url '<secret-ical>' --me you@example.edu
 mecha-graph source add slack --token xoxp-…            # validated via auth.test before saving
 mecha-graph source add imessage --db ~/.mecha-graph/chat.db --self-handles '+16035550123'
 mecha-graph source add mbox --path ~/Takeout/mail.mbox --me you@example.edu
+mecha-graph source add reflect-open --dir /path/to/notes-folder
 mecha-graph source test [name]                         # auth/connectivity, no writes
 mecha-graph source sync [name] [--full] [--retry-absent]
 mecha-graph source enable|disable|remove <name>
@@ -34,6 +35,7 @@ need zero config.
 | Slack | source | user token `xoxp-…` (or bot `xoxb-…`) | ✅ built — `mecha-graph source add slack --token …` |
 | SMS / iMessage | source | synced copy of chat.db (Mac: Full Disk Access) | ✅ built — `mecha-graph source add imessage --db …` |
 | Email (mbox) | source | none — mbox export (Gmail Takeout etc.) | ✅ built — `mecha-graph source add mbox --path …` |
+| Reflect Open | source | local Markdown folder, read-only | `mecha-graph source add reflect-open --dir …` |
 | llama-server (embed + extract) | infra | none (localhost) | ✅ shared with mecha; :8080 chat, :8081 embed |
 | Hermes (agent) | consumer | none (local stdio MCP) | ✅ wired |
 | Claude Code (agent) | consumer | none (local stdio MCP) | ✅ wired |
@@ -41,6 +43,55 @@ need zero config.
 | Email (live OAuth) | source | OAuth — lives in FlowMail/macOS | ⏳ FlowMail-side, by design |
 
 ## Sources
+
+### Reflect Open
+
+Point `dir` at the folder containing `daily/`, `notes/`, or both. Use an
+absolute path so nightly can find the folder from any working directory.
+
+```bash
+mecha-graph source add reflect-open --dir /path/to/notes-folder
+mecha-graph source test reflect-open
+mecha-graph source sync reflect-open
+```
+
+A **separate timer** runs `git pull`. Mecha-graph only reads the local
+folder. It never writes, moves or deletes anything there, even with
+`retention = "capture_delete"`. Nightly syncs enabled sources and then
+runs `reflect-process` to promote structured notes.
+
+- `source test` counts eligible files. Sync reads regular
+  `daily/YYYY-MM-DD.md` files and regular `*.md` files anywhere under
+  `notes/`. It skips symlinks, dot-directories (including `.reflect/` and
+  `.git/`), names containing ` (conflict ` and files over 2 MiB. The report
+  counts skipped directories without opening them.
+- Each episode archives the original Markdown. Its searchable body omits
+  YAML front matter. Fields other than `id`, including `pinned`, go in
+  metadata. Wiki links and aliases use the same rules as zip imports.
+- A `reflect.daily` episode uses the filename date at midnight. Existing
+  zip keys of the form `daily:YYYY-MM-DD` are reused. A `reflect.note` uses
+  the front-matter `id` or, if absent, a key such as `path:notes/Kiln.md`.
+  A valid ULID supplies the creation time in UTC. Other new notes use
+  their first sync time.
+- Exact keys take priority. For a new key, sync first looks for the
+  episode last read from the same path whose key no file now carries: the
+  same file under a new key is the same note. Failing that, it compares
+  the first `# ` heading or the filename stem, ignoring case and
+  surrounding whitespace. One unclaimed matching episode and one new file
+  with that title allow adoption. The episode keeps its identity and original time as its key
+  changes. No match or an ambiguous match creates a new episode.
+  Tombstoned keys stay deleted.
+- An adopted note keeps its extraction state: the same note written
+  slightly differently by another app is not read by the extractor again.
+  A later edit is.
+- One file never stops the rest. A file that is not UTF-8 is skipped and
+  counted. Of two files carrying one `id`, the first by path is the note
+  and the other is counted. A leading `---` block that is not a YAML
+  mapping is the note's own text, so the whole file is the body and the
+  note is known by its path.
+- Edits update the same episode. Sync reports adopted, inserted, updated
+  and unchanged episodes. It also counts previously imported files that
+  are missing from the folder and keeps their episodes.
 
 ### Bee (ambient conversations)
 - **Auth**: `bee login` (one-time browser flow). Check with `bee status`;
@@ -341,7 +392,8 @@ geometry, KV arithmetic, the measured `-np` table, and the request contract.
 **Decision (2026-08-02, revised): stream where possible; capture-then-delete
 where files are unavoidable. Plaintext residue trends to zero.**
 
-Three retention modes per source (`--retention` on `mecha-graph source add`, or
+Reflect Open always archives the raw text and leaves the live folder untouched.
+Other file sources support three retention modes (`--retention` on `mecha-graph source add`, or
 `retention = "…"` in config.toml):
 
 | Mode | What happens | When |

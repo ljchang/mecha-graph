@@ -18,6 +18,9 @@ JSON, no flag needed.
 |---|---|
 | `init` | Initialize the database (runs migrations; safe to re-run). |
 | `source add <kind>` | Register an integration — `ics --url … --me you@…`, `mbox --path … --retention capture_delete`, `slack --token …`, and the self-registering kinds. Config lands in `~/.mecha-graph/config.toml`. |
+| `source add reflect-open --dir <path>` | Register a [read-only Reflect Open folder](INTEGRATIONS.md#reflect-open). A separate timer keeps the checkout current. |
+| `source test [name]` | Check connectivity. For `reflect-open`, check the folder layout and count daily and note files without importing them. |
+| `source sync reflect-open` | Scan the entire folder, adopt unique title matches and update edited notes. Missing files are reported and their episodes kept. |
 | `source list [--json]` | Show source status and counts. With `--json`, list name, kind, enabled state and mode without connectivity checks. |
 | `source sync [name] [--full] [--retry-absent]` | Ingest enabled sources or one named source. `--full` ignores cursors. For Bee streams, `--retry-absent` resets retired transcripts to missing and clears their retry history. |
 | `source remove <name>` | Unregister; already-ingested episodes are kept (`redact` purges). |
@@ -92,7 +95,7 @@ contradictions and near-duplicates, and unresolvable subjects.
 | `fix-person-names` | Promote a human alias to the display name where a person node is named by an email address — the address keeps resolving; only what renders changes. |
 | `dedupe-facts` | Collapse duplicate facts. |
 | `owner <name\|email>` | Declare who "I" is, so self-references resolve. |
-| `reflect-process` | Promote structured notes (`Type: #person/#company/#book…`) to entities with identifiers and facts. |
+| `reflect-process` | Promote structured notes (`Type: #person/#company/#book…`) to entities with identifiers and facts. Nightly runs this after source sync. |
 
 ## Tasks
 

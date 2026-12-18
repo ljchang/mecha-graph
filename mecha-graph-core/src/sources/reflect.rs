@@ -56,7 +56,7 @@ fn note_key(name: &str) -> Option<(String, String)> {
     Some((stem.to_string(), stem.to_string()))
 }
 
-fn ep(source: &str, source_id: &str, occurred_at: &str, body: String) -> Episode {
+pub(super) fn ep(source: &str, source_id: &str, occurred_at: &str, body: String) -> Episode {
     Episode {
         id: 0,
         uid: String::new(),
@@ -92,6 +92,25 @@ fn backlinks(body: &str) -> Vec<String> {
         rest = &rest[end + 2..];
     }
     out
+}
+
+pub(super) fn link_mentions(
+    conn: &Connection,
+    eid: i64,
+    body: &str,
+    report: &mut IngestReport,
+) -> Result<()> {
+    // Backlinks: unambiguous targets only.
+    for target in backlinks(body) {
+        let matches = crate::graph::resolve_entity_all(conn, &target)?;
+        if matches.len() == 1 {
+            episode::add_mention(conn, eid, &matches[0].id, "backlink", 0.9)?;
+            report.mentions += 1;
+        }
+    }
+    // Plain-text alias scan (same tier note capture uses).
+    report.alias_mentions += episode::link_by_alias_scan(conn, eid, body)?;
+    Ok(())
 }
 
 pub fn ingest_zip(conn: &Connection, zip_path: &Path) -> Result<IngestReport> {
@@ -164,16 +183,7 @@ pub fn ingest_zip(conn: &Connection, zip_path: &Path) -> Result<IngestReport> {
         episode::store_raw(conn, eid, &episode.body)?;
         report.captured += 1;
 
-        // Backlinks: unambiguous targets only.
-        for target in backlinks(&episode.body) {
-            let matches = crate::graph::resolve_entity_all(conn, &target)?;
-            if matches.len() == 1 {
-                episode::add_mention(conn, eid, &matches[0].id, "backlink", 0.9)?;
-                report.mentions += 1;
-            }
-        }
-        // Plain-text alias scan (same tier note capture uses).
-        report.alias_mentions += episode::link_by_alias_scan(conn, eid, &episode.body)?;
+        link_mentions(conn, eid, &episode.body, &mut report)?;
     }
 
     // capture_delete: every new/updated episode has its raw verified before
