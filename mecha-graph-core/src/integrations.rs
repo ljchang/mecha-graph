@@ -278,7 +278,7 @@ pub fn test_source(_name: &str, cfg: &SourceConfig) -> TestResult {
         "bee" => {
             let streaming = cfg.get_str("mode") == Some("stream");
             let root = crate::sources::bee::BeeSource::default_root();
-            let cli = std::process::Command::new("bee").arg("status").output();
+            let cli = sources::bee::command().arg("status").output();
             match cli {
                 Ok(out) if out.status.success() => {
                     let text = String::from_utf8_lossy(&out.stdout);
@@ -406,14 +406,15 @@ pub fn sync_source(
                     r => r,
                 };
                 let src = sources::bee::BeeStreamSource;
-                let report =
+                let mut report =
                     sources::ingest_with(conn, &src, cursor_for("bee")?.as_deref(), retention)?;
+                sources::bee::retry_transcripts(conn, &mut report)?;
                 sources::bee::enrich_from_stream(conn)?;
                 return Ok(report);
             }
             // Mirror mode: refresh first (incremental); ignore failure — a
             // stale mirror still ingests.
-            let _ = std::process::Command::new("bee").arg("sync").status();
+            let _ = sources::bee::command().arg("sync").status();
             let src = sources::bee::BeeSource::new(sources::bee::BeeSource::default_root());
             // capture_delete needs a full pass (not cursor-limited) so files
             // ingested before the policy flip get archived+deleted too.

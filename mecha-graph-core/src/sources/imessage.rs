@@ -189,6 +189,7 @@ impl Source for IMessageSource {
                     "handles": handles.keys().cloned().collect::<Vec<_>>()
                 })),
                 raw: Some(raw_lines.join("\n")),
+                utterances: None,
             });
         }
         Ok(out)

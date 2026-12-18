@@ -1642,6 +1642,7 @@ mod cache_tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let id = crate::episode::upsert_episode(&conn, &ep).unwrap().0;
         crate::episode::annotate_episode(&conn, id, "tag", "pottery").unwrap();
@@ -2668,6 +2669,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             };
             ids.push(crate::episode::upsert_episode(&conn, &ep).unwrap().0);
         }
@@ -2842,6 +2844,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             };
             ids.push(crate::episode::upsert_episode(&conn, &ep).unwrap().0);
         }

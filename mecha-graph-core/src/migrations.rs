@@ -167,6 +167,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_event",
         sql: V031_TASK_EVENT,
     },
+    Migration {
+        version: 32,
+        name: "episode_utterance",
+        sql: V032_EPISODE_UTTERANCE,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1336,6 +1341,18 @@ CREATE TABLE IF NOT EXISTS task_event (
     surface     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_task_event_task ON task_event(task_id, id);
+"#;
+
+const V032_EPISODE_UTTERANCE: &str = r#"
+CREATE TABLE IF NOT EXISTS episode_utterance (
+    episode_id INTEGER NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
+    seq        INTEGER NOT NULL,
+    speaker    TEXT,
+    spoken_at  TEXT,
+    offset_s   REAL,
+    text       TEXT NOT NULL,
+    PRIMARY KEY (episode_id, seq)
+);
 "#;
 
 #[cfg(test)]

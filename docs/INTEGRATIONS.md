@@ -15,7 +15,7 @@ mecha-graph source add slack --token xoxp-…            # validated via auth.te
 mecha-graph source add imessage --db ~/.mecha-graph/chat.db --self-handles '+16035550123'
 mecha-graph source add mbox --path ~/Takeout/mail.mbox --me you@example.edu
 mecha-graph source test [name]                         # auth/connectivity, no writes
-mecha-graph source sync [name] [--full]                # ingest all enabled (cursored, idempotent)
+mecha-graph source sync [name] [--full] [--retry-absent]
 mecha-graph source enable|disable|remove <name>
 ```
 
@@ -64,6 +64,50 @@ need zero config.
   exists (the historical `~/bee-sync` markdown mirror was removed 2026-08-02
   after 1:1 archive verification; mirror mode remains available by omitting
   `mode`).
+- **Conversation transcripts**. In stream mode `BeeStreamSource` fetches
+  `bee conversations transcript <id> --json` for new `COMPLETED` conversations.
+  `MECHA_GRAPH_BEE_BIN` selects the executable and defaults to `bee`.
+  Speech stays in `episode_utterance` in the encrypted store. The episode
+  body stays the short summary and summary, and `episode_raw` keeps the
+  conversation item for native enrichment. Extraction uses speech when
+  available. Quotes from such episodes require a matching utterance and
+  include its speaker. Dailies and the markdown mirror are unchanged.
+- **Retries**. A conversation still processing has `meta.transcript` set to
+  `pending`. Empty speech and malformed or mismatched replies give `missing`.
+  Each stream sync checks up to 20 such conversations, even behind the
+  cursor, using `bee conversations get <id> --json`. Untried conversations
+  go first, then the least recently tried, with ties by occurrence and ID.
+  An unsuccessful retry increments `meta.transcript_tries` and records
+  `meta.transcript_tried_at` in UTC. The mark becomes `absent` at five
+  tries for `missing` or 30 for `pending`. Only `source sync --retry-absent`
+  reopens retired conversations as `missing` and clears both counters.
+  Success clears the mark, both counters and the episode’s `extract_state`
+  so the next extraction reads speech. A full sync can refresh a changed
+  summary without fetching speech for unmarked historical conversations.
+- **Tool failures**. A Bee executable that cannot start stops transcript
+  retries for that sync without using a try. A non-zero exit is ambiguous:
+  the tool exits the same way for a conversation that no longer exists as
+  for a lost login. Such a conversation moves to the back of the queue and
+  the pass goes on, stopping after three refusals in a row. If the tool
+  answered for any conversation in the pass, each refusal counts as a try
+  for its conversation. If it answered for none, the pass asks about the
+  newest conversation whose speech is already stored: served, the refusals
+  count as tries; refused as well, or with no such conversation to ask
+  about, no try is used and the sync reports a tool failure. Ingest reads
+  the same signal more strictly: a conversation just listed exists, so a
+  non-zero exit while fetching its speech is taken as a tool failure at
+  once, and the rest of that sync's new conversations are marked `missing`
+  untried for the retry pass. A refusal keeps the mark the conversation
+  already has and counts against that mark's own limit; a conversation that
+  changes mark starts the new limit from one. The diagnostic gives
+  only the spawn error kind or exit status.
+- **Monitoring**. `source sync` reports direct and retry stores, outstanding
+  pending and missing counts, and retired marks as `given up`. Nightly alerts
+  name failed sources and flag tool failures, missing transcripts, and a
+  missing report when a Bee stream is enabled. Retired transcripts are
+  logged as a count and not alerted. `source list --json`
+  returns name, kind, enabled state and mode without probing credentials.
+  `extract` reports transcript episodes, windows sent and windows dropped.
 - **Privacy**: episodes land as sensitivity `private` — excluded from default
   retrieval; opt in per query (`--private` / `include_private: true`).
 - **Read only, and conversations only.** Conversations and dailies are
@@ -319,8 +363,8 @@ Three retention modes per source (`--retention` on `mecha-graph source add`, or
 **Re-processing after deletion is guaranteed**: enrichment, embedding, and
 Tier-7 extraction all read from the DB (`episode_raw` fallback where needed),
 so prompt/schema improvements re-run against the archive — `mecha-graph raw <uid>`
-shows exactly what's preserved. `mecha-graph redact` deletes the archive row along
-with everything else.
+shows the archived source item. Streamed Bee utterances are stored separately.
+`mecha-graph redact` deletes both the archive row and the utterances.
 
 ### At-rest architecture (final, 2026-08-02)
 

@@ -2438,6 +2438,7 @@ fn handle_capture(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_grap
                     scope_id: None,
                     meta: None,
                     raw: None,
+                    utterances: None,
                 };
                 let (id, _) = episode::upsert_episode(&app.conn, &ep)?;
                 let linked = episode::link_by_alias_scan(&app.conn, id, &text)?;

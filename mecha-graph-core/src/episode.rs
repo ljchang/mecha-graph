@@ -71,6 +71,17 @@ pub struct Episode {
     /// the ingest driver routes it to `episode_raw` (encrypted DB archive).
     #[serde(skip)]
     pub raw: Option<String>,
+    /// Ingest only. Never include private speech in episode reads or exports of the body.
+    #[serde(skip)]
+    pub utterances: Option<Vec<Utterance>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Utterance {
+    pub speaker: Option<String>,
+    pub spoken_at: Option<String>,
+    pub offset_s: Option<f64>,
+    pub text: String,
 }
 
 fn default_sensitivity() -> String {
@@ -106,6 +117,7 @@ pub fn row_to_episode(row: &rusqlite::Row) -> std::result::Result<Episode, rusql
         scope_id: row.get("scope_id")?,
         meta: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
         raw: None,
+        utterances: None,
     })
 }
 
@@ -137,18 +149,39 @@ pub fn has_raw(conn: &Connection, episode_id: i64) -> Result<bool> {
     )?)
 }
 
+/// Caller groups this with the episode write or retry in one savepoint.
+pub(crate) fn replace_utterances(
+    conn: &Connection,
+    id: i64,
+    utterances: &[Utterance],
+) -> Result<()> {
+    conn.execute("DELETE FROM episode_utterance WHERE episode_id = ?1", [id])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO episode_utterance (episode_id, seq, speaker, spoken_at, offset_s, text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (seq, u) in utterances.iter().enumerate() {
+        insert.execute(params![id, seq, u.speaker, u.spoken_at, u.offset_s, u.text])?;
+    }
+    conn.execute("DELETE FROM extract_state WHERE episode_id = ?1", [id])?;
+    Ok(())
+}
+
+pub(crate) fn is_tombstoned(conn: &Connection, ep: &Episode) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM episode_tombstone WHERE source = ?1 AND source_id = ?2)",
+        params![ep.source, ep.source_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// Insert or update an episode idempotently. Returns (rowid, outcome).
 /// Unchanged content (same hash) is skipped entirely — no FTS churn, no
 /// re-embedding, no re-enrichment. A tombstoned (source, source_id) —
 /// i.e. a deleted episode the source is re-presenting — returns
 /// (0, Tombstoned) and touches nothing.
 pub fn upsert_episode(conn: &Connection, ep: &Episode) -> Result<(i64, IngestOutcome)> {
-    let tombstoned: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM episode_tombstone WHERE source = ?1 AND source_id = ?2",
-        params![ep.source, ep.source_id],
-        |r| r.get(0),
-    )?;
-    if tombstoned {
+    if is_tombstoned(conn, ep)? {
         return Ok((0, IngestOutcome::Tombstoned));
     }
 
@@ -165,10 +198,16 @@ pub fn upsert_episode(conn: &Connection, ep: &Episode) -> Result<(i64, IngestOut
     match existing {
         Some((id, old_hash)) if old_hash == hash => Ok((id, IngestOutcome::Unchanged)),
         Some((id, _)) => {
+            // A streamed summary edit without a speech fetch leaves metadata
+            // with the retry writer, even if it changed since preparation.
+            let summary_only = ep.source == "bee.conversation"
+                && ep.source_ref.is_none()
+                && ep.utterances.is_none()
+                && ep.meta.is_none();
             conn.execute(
                 "UPDATE episode SET body = ?2, occurred_at = ?3, occurred_end = ?4,
                         content_hash = ?5, lat = ?6, lon = ?7, location = ?8,
-                        sensitivity = ?9, meta = ?10, source_ref = ?11
+                        sensitivity = ?9, meta = CASE WHEN ?12 THEN meta ELSE ?10 END, source_ref = ?11
                  WHERE id = ?1",
                 params![
                     id,
@@ -182,6 +221,7 @@ pub fn upsert_episode(conn: &Connection, ep: &Episode) -> Result<(i64, IngestOut
                     ep.sensitivity,
                     ep.meta.as_ref().map(|m| m.to_string()),
                     ep.source_ref,
+                    summary_only,
                 ],
             )?;
             // Content changed: cached embedding and enrichment are stale.
@@ -828,6 +868,7 @@ fn restore_rows(
 
 const EPISODE_COLS: &str = "id, uid, source, source_id, source_ref, body, occurred_at, \
     occurred_end, ingested_at, content_hash, lat, lon, location, sensitivity, scope_id, meta";
+const UTTERANCE_COLS: &str = "episode_id, seq, speaker, spoken_at, offset_s, text";
 const FACT_COLS: &str = "id, uid, subject_id, predicate, object_id, object_value, statement, \
     episode_id, valid_from, valid_to, ingested_at, invalidated_at, confidence, weight, \
     observation_count, extractor, tags";
@@ -850,6 +891,7 @@ fn snapshot_episode_json(conn: &Connection, id: i64) -> Result<serde_json::Value
     Ok(serde_json::json!({
         "episode": dump_rows(conn, &format!("SELECT {EPISODE_COLS} FROM episode WHERE id = ?1"), id)?,
         "raw": dump_rows(conn, "SELECT episode_id, content FROM episode_raw WHERE episode_id = ?1", id)?,
+        "utterances": dump_rows(conn, &format!("SELECT {UTTERANCE_COLS} FROM episode_utterance WHERE episode_id = ?1 ORDER BY seq"), id)?,
         "mentions": dump_rows(conn, &format!("SELECT {MENTION_COLS} FROM mention WHERE episode_id = ?1"), id)?,
         "annotations": dump_rows(conn, &format!("SELECT {ANN_COLS} FROM episode_annotation WHERE episode_id = ?1"), id)?,
         "facts": dump_rows(conn, &format!("SELECT {FACT_COLS} FROM fact WHERE episode_id = ?1"), id)?,
@@ -889,7 +931,7 @@ pub fn redact_episode_undoable(conn: &Connection, uid: &str) -> Result<bool> {
     })
 }
 
-/// Snapshot body+raw before an in-place edit, for undo.
+/// Snapshot the body, raw record and utterances before an in-place edit.
 pub fn snapshot_edit(conn: &Connection, id: i64) -> Result<()> {
     let uid: String =
         conn.query_row("SELECT uid FROM episode WHERE id = ?1", params![id], |r| {
@@ -898,6 +940,7 @@ pub fn snapshot_edit(conn: &Connection, id: i64) -> Result<()> {
     let snapshot = serde_json::json!({
         "episode": dump_rows(conn, &format!("SELECT {EPISODE_COLS} FROM episode WHERE id = ?1"), id)?,
         "raw": dump_rows(conn, "SELECT episode_id, content FROM episode_raw WHERE episode_id = ?1", id)?,
+        "utterances": dump_rows(conn, &format!("SELECT {UTTERANCE_COLS} FROM episode_utterance WHERE episode_id = ?1 ORDER BY seq"), id)?,
     });
     conn.execute(
         "INSERT INTO undo_log (action, ref_uid, snapshot) VALUES ('edit', ?1, ?2)",
@@ -978,6 +1021,12 @@ fn undo_apply(
                 )));
             }
             restore_rows(conn, "episode_raw", "episode_id, content", &snap["raw"])?;
+            restore_rows(
+                conn,
+                "episode_utterance",
+                UTTERANCE_COLS,
+                &snap["utterances"],
+            )?;
             restore_rows(conn, "mention", MENTION_COLS, &snap["mentions"])?;
             // Annotations are the owner's own words and nothing points at
             // their ids, so each is restored under a fresh one: a freed rowid
@@ -1132,6 +1181,11 @@ fn undo_apply(
                     "DELETE FROM episode_enrichment WHERE episode_id = ?1",
                     params![id],
                 )?;
+                // Older snapshots predate transcript capture.
+                if let Some(rows) = snap.get("utterances") {
+                    conn.execute("DELETE FROM episode_utterance WHERE episode_id = ?1", [id])?;
+                    restore_rows(conn, "episode_utterance", UTTERANCE_COLS, rows)?;
+                }
                 if let Some(raw_row) = snap["raw"]
                     .as_array()
                     .and_then(|r| r.first())
@@ -1235,6 +1289,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         upsert_episode(conn, &ep).unwrap().0
     }
@@ -1424,6 +1479,40 @@ mod tests {
     }
 
     #[test]
+    fn transcript_follows_edit_and_delete_undo_and_explicit_source_purge() {
+        let conn = open_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let id = ep_from(&conn, "bee.conversation", "spoken", "Summary");
+        let uid = get_episode(&conn, id).unwrap().unwrap().uid;
+        conn.execute(
+            "INSERT INTO episode_utterance (episode_id,seq,speaker,offset_s,text)
+            VALUES (?1,0,'Owner',0.25,'Private speech')",
+            [id],
+        )
+        .unwrap();
+        let restored = || {
+            conn.query_row(
+                "SELECT count(*) FROM episode_utterance WHERE speaker='Owner'
+            AND offset_s=0.25 AND text='Private speech'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        snapshot_edit(&conn, id).unwrap();
+        conn.execute("UPDATE episode_utterance SET text='New speech'", [])
+            .unwrap();
+        undo_last(&conn).unwrap();
+        assert_eq!(restored(), 1);
+        redact_episode_undoable(&conn, &uid).unwrap();
+        assert_eq!(restored(), 0);
+        undo_last(&conn).unwrap();
+        assert_eq!(restored(), 1);
+        crate::redact::redact_source(&conn, "bee.conversation", "spoken", false).unwrap();
+        assert_eq!(restored(), 0);
+    }
+
+    #[test]
     fn test_undo_restores_delete_and_edit() {
         let conn = open_memory().unwrap();
         upsert_node(&conn, &Node::new("nadia", "person", "Nadia")).unwrap();
@@ -1560,6 +1649,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         }
     }
 

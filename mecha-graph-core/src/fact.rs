@@ -3228,6 +3228,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let (personal_ep, _) = upsert_episode(&conn, &mk("a", "personal")).unwrap();
         let (private_ep, _) = upsert_episode(&conn, &mk("b", "private")).unwrap();
@@ -3482,6 +3483,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
         let (ep1, _) = upsert_episode(&conn, &mk("note", "a")).unwrap();
         let (ep2, _) = upsert_episode(&conn, &mk("note", "b")).unwrap();
@@ -3590,6 +3592,7 @@ mod tests {
                     scope_id: None,
                     meta: None,
                     raw: None,
+                    utterances: None,
                 },
             )
             .unwrap();
@@ -3621,6 +3624,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap();
@@ -3657,6 +3661,7 @@ mod tests {
                     scope_id: None,
                     meta: None,
                     raw: None,
+                    utterances: None,
                 },
             )
             .unwrap()

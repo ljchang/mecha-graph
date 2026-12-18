@@ -11,7 +11,7 @@
 //! migration adds has somewhere obvious to be listed:
 //!
 //! - the episode row, its FTS rows (trigger), its vector, and the tables
-//!   keyed on it: `mention`, `episode_enrichment`, `episode_raw`,
+//!   keyed on it: `mention`, `episode_enrichment`, `episode_raw`, `episode_utterance`,
 //!   `episode_annotation`, `extract_state`, `unlinked_mention`. Deleted
 //!   explicitly rather than trusted to `ON DELETE CASCADE`, because a
 //!   connection opened with `foreign_keys` off would otherwise leave them.
@@ -514,6 +514,7 @@ fn purge_one(
         "mention",
         "episode_enrichment",
         "episode_raw",
+        "episode_utterance",
         "episode_annotation",
         "extract_state",
         "unlinked_mention",
@@ -927,6 +928,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         }
     }
 
@@ -983,6 +985,11 @@ mod tests {
         let uid = uid_of(conn, id);
         add_mention(conn, id, "ada", "manual", 1.0).unwrap();
         store_raw(conn, id, &format!("raw {NEEDLE} transcript")).unwrap();
+        conn.execute(
+            "INSERT INTO episode_utterance (episode_id,seq,text) VALUES (?1,0,?2)",
+            params![id, format!("spoken {NEEDLE}")],
+        )
+        .unwrap();
         annotate_episode(conn, id, "note", &format!("{NEEDLE} note")).unwrap();
         conn.execute(
             "INSERT INTO episode_enrichment (episode_id, payload) VALUES (?1, ?2)",
@@ -1200,6 +1207,7 @@ mod tests {
         for table in [
             "episode.body",
             "episode_raw.content",
+            "episode_utterance.text",
             "episode_annotation.body",
             "episode_enrichment.payload",
             "fact.statement",

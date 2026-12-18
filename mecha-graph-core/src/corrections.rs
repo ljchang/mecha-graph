@@ -357,6 +357,7 @@ mod tests {
                 scope_id: None,
                 meta: Some(serde_json::json!({ "corrections": corrections })),
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap()

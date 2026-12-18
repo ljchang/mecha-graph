@@ -22,8 +22,16 @@ use serde::Deserialize;
 // what make that safe.
 pub const PROMPT_VERSION: i64 = 2;
 
-/// Ceiling on staged facts per episode, enforced in the grammar (`maxItems`)
-/// and again on the parsed list. The prompt has always said "few good facts
+const INPUT_CHAR_LIMIT: usize = 6000;
+const MAX_TRANSCRIPT_WINDOWS: usize = 40;
+const OVERLAP: usize = 2;
+
+const TRANSCRIPT_RULES: &str = "The input is a transcript of spoken conversation captured by a wearable.
+Most speaker labels are Unknown. Never attribute a statement to a named person unless the transcript itself names who said it.
+Speech from media playing in the background (TV, podcasts, videos) is not evidence of anything.";
+
+/// Per-answer grammar limit and budget per window before the episode cap.
+/// The prompt has always said "few good facts
 /// beat many weak ones", but prose is a suggestion to a small model: with no
 /// cap, generation ran 15–25× the owner's review throughput and the queue
 /// reached 9,395 pending — 4× every verdict ever given. When the model
@@ -33,6 +41,10 @@ pub const MAX_FACTS_PER_EPISODE: usize = 8;
 /// Same ceiling for commitments — each accepted one materializes a task the
 /// owner sees daily, so over-extraction is costlier here, not cheaper.
 pub const MAX_COMMITMENTS_PER_EPISODE: usize = 4;
+
+// Provisional episode ceilings for transcripts with multiple windows.
+const MAX_TRANSCRIPT_FACTS: usize = 24;
+const MAX_TRANSCRIPT_COMMITMENTS: usize = 12;
 
 /// The entity types the prompt admits. Duplicated into the schema below so
 /// the sampler enforces what the prose asks for — keep the two in step.
@@ -234,6 +246,9 @@ list only. Durable facts only — skip anything anchored to a single moment.";
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ExtractReport {
     pub episodes: usize,
+    pub transcript_episodes: usize,
+    pub windows_sent: usize,
+    pub windows_dropped: usize,
     pub mentions: usize,
     pub fact_candidates: usize,
     pub commitment_candidates: usize,
@@ -241,6 +256,15 @@ pub struct ExtractReport {
     /// Predicates this run refused to extract, with why — the ladder's
     /// generation gate (review-on-use §3). Reported, never silent.
     pub gated: Vec<String>,
+}
+
+impl ExtractReport {
+    pub fn transcript_summary(&self) -> String {
+        format!(
+            "transcripts: {} episodes, {} windows sent, {} windows dropped",
+            self.transcript_episodes, self.windows_sent, self.windows_dropped
+        )
+    }
 }
 
 /// The episodes the next extraction pass would take, newest first.
@@ -269,7 +293,7 @@ fn pending_episodes(
     limit: usize,
     sources: Option<&[&str]>,
     exclude_sources: Option<&[&str]>,
-) -> Result<Vec<(i64, String, String, String)>> {
+) -> Result<Vec<Pending>> {
     let quote_list = |s: &[&str]| {
         s.iter()
             .map(|x| format!("'{}'", x.replace('\'', "''")))
@@ -285,7 +309,7 @@ fn pending_episodes(
         _ => String::new(),
     };
     let sql = format!(
-        "SELECT e.id, e.uid, e.body, e.occurred_at FROM episode e
+        "{PENDING_SELECT}
          WHERE e.id NOT IN (SELECT episode_id FROM extract_state WHERE prompt_version >= ?1)
            AND e.occurred_at <= datetime('now')
            {source_clause}
@@ -294,9 +318,7 @@ fn pending_episodes(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map(params![PROMPT_VERSION, limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
+        .query_map(params![PROMPT_VERSION, limit as i64], Pending::from_row)?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows)
 }
@@ -385,19 +407,15 @@ pub fn extract_pending_gated(
              {} fact and {} commitment candidate(s) staged before the stop",
             report.episodes, report.errors, report.fact_candidates, report.commitment_candidates
         );
+        eprintln!("{}", report.transcript_summary());
     };
-    for (episode_id, _uid, body, occurred_at) in rows {
+    for episode in rows {
         let _lease = match gate() {
             Ok(lease) => lease,
             Err(e) => {
                 stopping(&report);
                 return Err(e);
             }
-        };
-        let episode = Pending {
-            id: episode_id,
-            body: &body,
-            occurred_at: &occurred_at,
         };
         if let Err(e) = extract_settled(
             conn,
@@ -427,19 +445,17 @@ pub fn reextract_episode(
     episode: &str,
 ) -> Result<ExtractReport> {
     use rusqlite::OptionalExtension;
-    let row: Option<(i64, String, String)> = conn
+    let episode = conn
         .query_row(
-            "SELECT id, body, occurred_at FROM episode WHERE uid = ?1 OR CAST(id AS TEXT) = ?1",
+            &format!("{PENDING_SELECT} WHERE e.uid = ?1 OR CAST(e.id AS TEXT) = ?1"),
             params![episode],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            Pending::from_row,
         )
-        .optional()?;
-    let Some((episode_id, body, occurred_at)) = row else {
-        return Err(Error::Other(format!("no episode matching '{episode}'")));
-    };
+        .optional()?
+        .ok_or_else(|| Error::Other(format!("no episode matching '{episode}'")))?;
     conn.execute(
         "DELETE FROM extract_state WHERE episode_id = ?1",
-        params![episode_id],
+        params![episode.id],
     )?;
     let (vocab, gated) = extraction_predicates(conn)?;
     let system = system_prompt(conn, &vocab)?;
@@ -449,11 +465,6 @@ pub fn reextract_episode(
         ..Default::default()
     };
     let mut committed = commitment_block_set(conn)?;
-    let episode = Pending {
-        id: episode_id,
-        body: &body,
-        occurred_at: &occurred_at,
-    };
     // Settled as a batch's episode is: a targeted re-run while the server is
     // down must not mark the episode it was run to recover.
     extract_settled(
@@ -468,11 +479,119 @@ pub fn reextract_episode(
     Ok(report)
 }
 
-/// One episode a run is about to extract.
-struct Pending<'a> {
+const PENDING_SELECT: &str = "SELECT e.id, e.body, e.occurred_at,
+    EXISTS(SELECT 1 FROM episode_utterance u WHERE u.episode_id=e.id), e.uid, e.content_hash
+    FROM episode e";
+
+struct Pending {
     id: i64,
-    body: &'a str,
-    occurred_at: &'a str,
+    body: String,
+    occurred_at: String,
+    has_utterances: bool,
+    uid: String,
+    content_hash: String,
+}
+
+impl Pending {
+    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            body: row.get(1)?,
+            occurred_at: row.get(2)?,
+            has_utterances: row.get(3)?,
+            uid: row.get(4)?,
+            content_hash: row.get(5)?,
+        })
+    }
+
+    // A long batch can outlive a redaction or a successful transcript retry.
+    // Never file candidates against a reused rowid or settle the old summary
+    // over the retry's freshly cleared extract_state.
+    fn write_if_current(
+        &self,
+        conn: &Connection,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        crate::redact::in_savepoint(conn, "extract_episode", || {
+            let current: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM episode WHERE id=?1 AND uid=?2 AND content_hash=?3
+                   AND EXISTS(SELECT 1 FROM episode_utterance WHERE episode_id=?1)=?4)",
+                params![self.id, self.uid, self.content_hash, self.has_utterances],
+                |r| r.get(0),
+            )?;
+            if current {
+                write()?;
+            } else {
+                eprintln!(
+                    "extract: episode {} changed or was deleted, discarding response",
+                    self.id
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+fn transcript_line(offset: f64, speaker: Option<&str>, text: &str) -> String {
+    let s = offset as u64;
+    let time = if s < 3600 {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    };
+    let speaker = speaker
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
+    format!("[{time}] {speaker}: {}", text.trim())
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(INPUT_CHAR_LIMIT)
+        .collect()
+}
+
+/// Greedily fit whole lines, including the separating newlines. A single
+/// oversized utterance is clipped for the model only. Reduce overlap when
+/// necessary to fit at least one new utterance in every window.
+fn transcript_windows(conn: &Connection, id: i64) -> Result<(Vec<String>, usize)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT offset_s, speaker, text FROM episode_utterance WHERE episode_id=?1 ORDER BY seq",
+    )?;
+    let lines = stmt
+        .query_map([id], |r| {
+            Ok(transcript_line(
+                r.get::<_, Option<f64>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.as_deref(),
+                &r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sizes: Vec<_> = lines.iter().map(|s| s.chars().count()).collect();
+    let mut windows = Vec::new();
+    let mut dropped = 0;
+    let mut start = 0;
+    let mut end = 0;
+    while end < lines.len() {
+        // Reserve room for the first new line before adding any overlap.
+        let mut used = sizes[end];
+        let earliest = start.max(end.saturating_sub(OVERLAP));
+        start = end;
+        while start > earliest && used + 1 + sizes[start - 1] <= INPUT_CHAR_LIMIT {
+            start -= 1;
+            used += 1 + sizes[start];
+        }
+        end += 1;
+        while end < lines.len() && used + 1 + sizes[end] <= INPUT_CHAR_LIMIT {
+            used += 1 + sizes[end];
+            end += 1;
+        }
+        if windows.len() < MAX_TRANSCRIPT_WINDOWS {
+            windows.push(lines[start..end].join("\n"));
+        } else {
+            dropped += 1;
+        }
+    }
+    Ok((windows, dropped))
 }
 
 /// Extract one episode, and settle who a failure belongs to by asking the
@@ -505,40 +624,99 @@ fn extract_settled(
     report: &mut ExtractReport,
 ) -> Result<()> {
     report.episodes += 1;
-    let mut failed = extract_episode(conn, chat, system, schema, episode, committed, report, true)?;
-    if let Some(e @ (Error::Timeout(_) | Error::Transport(_))) = &failed {
-        server_answers(chat, system, schema, episode.id, e)?;
-        eprintln!(
-            "extract: episode {}: the server answers the same request with an empty input, \
-             so the episode gets one more try",
-            episode.id
+    let episode_id = episode.id;
+    let transcript_system;
+    let (system, inputs) = if episode.has_utterances {
+        report.transcript_episodes += 1;
+        let (windows, dropped) = transcript_windows(conn, episode_id)?;
+        report.windows_dropped += dropped;
+        transcript_system = format!("{system}\n\n{TRANSCRIPT_RULES}");
+        (transcript_system.as_str(), windows)
+    } else {
+        (
+            system,
+            vec![episode.body.chars().take(INPUT_CHAR_LIMIT).collect()],
+        )
+    };
+
+    // Entities the deterministic alias scan already linked: anchoring
+    // the model to canonical names is what keeps subjects resolvable —
+    // the queue's unresolvable-subject majority came from spellings the
+    // graph didn't know.
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT n.name FROM mention m JOIN nodes n ON n.id = m.node_id
+         WHERE m.episode_id = ?1 ORDER BY n.name LIMIT 12",
+    )?;
+    let known: Vec<String> = stmt
+        .query_map(params![episode_id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let hints = if known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Known entities in this episode (use these exact names): {}\n",
+            known.join(", ")
+        )
+    };
+    let mut answers = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let user = format!(
+            "Episode date: {}\n{hints}\n{input}\n\n{CLOSING_IMPERATIVE}",
+            episode.occurred_at
         );
-        // No backoff: the canary just showed the server answering.
-        failed = extract_episode(
-            conn, chat, system, schema, episode, committed, report, false,
-        )?;
-    }
-    // The model the episode's last attempt went to, read before the canary
-    // below: the canary follows the router, and a charge recorded after it
-    // could name a model that never saw this episode (found on review).
-    let tried = chat.model();
-    if let Some(e) = failed {
-        // A fault the answer names as the server's setup stops the run —
-        // every later long episode would fail the same way — but this one
-        // episode is charged, with why: left unmarked it would stop the run
-        // at the same place every night and nothing older would ever be
-        // reached (found on review of #22). One per night at most, listed by
-        // `extract --charged`, re-run with `--episode` once the server is fixed.
-        if matches!(e, Error::Server(_)) {
-            report.errors += 1;
-            mark_attempted(conn, episode.id, &tried, &e)?;
-            return Err(e);
+        let mut call = |backoff| -> Result<Extraction> {
+            if episode.has_utterances {
+                report.windows_sent += 1;
+            }
+            let answer = if backoff {
+                chat.complete_schema(system, &user, "extraction", schema.clone())
+            } else {
+                chat.complete_schema_once(system, &user, "extraction", schema.clone())
+            };
+            answer
+                .and_then(|v| serde_json::from_value(v).map_err(|e| Error::Parse(e.to_string())))
+                .inspect_err(|e| eprintln!("extract: episode {episode_id}: {e}"))
+        };
+        let mut answer = call(true);
+        if let Err(e @ (Error::Timeout(_) | Error::Transport(_))) = &answer {
+            server_answers(chat, system, schema, episode.id, e)?;
+            eprintln!(
+                "extract: episode {}: the server answers the same request with an empty input, \
+                 so the episode gets one more try",
+                episode.id
+            );
+            // Keep successful windows in memory and retry only the failed request.
+            answer = call(false);
         }
-        server_answers(chat, system, schema, episode.id, &e)?;
-        report.errors += 1;
-        mark_attempted(conn, episode.id, &tried, &e)?;
+        match answer {
+            Ok(parsed) => answers.push(parsed),
+            Err(e) => {
+                // Read before the canary, which may follow the router to a different model.
+                let tried = chat.model();
+                // A fault the answer names as the server's setup stops the run —
+                // every later long episode would fail the same way — but this one
+                // episode is charged, with why: left unmarked it would stop the run
+                // at the same place every night and nothing older would ever be
+                // reached (found on review of #22). One per night at most, listed by
+                // `extract --charged`, re-run with `--episode` once the server is fixed.
+                let stop = matches!(e, Error::Server(_));
+                if !stop {
+                    server_answers(chat, system, schema, episode.id, &e)?;
+                }
+                episode.write_if_current(conn, || {
+                    mark_attempted(conn, episode.id, &tried, &e)?;
+                    report.errors += 1;
+                    Ok(())
+                })?;
+                return if stop { Err(e) } else { Ok(()) };
+            }
+        }
     }
-    Ok(())
+    // No writes, including mention resolution and the commitment guard,
+    // until every window has a usable answer.
+    episode.write_if_current(conn, || {
+        extract_episode(conn, episode, &chat.model(), answers, committed, report)
+    })
 }
 
 /// `Ok` when the server answers the canary — this run's own system prompt
@@ -564,68 +742,21 @@ fn server_answers(
     })
 }
 
-/// One extraction attempt. `Ok(Some(e))` is a request that failed — a failed
-/// answer, or none at all — for [`extract_settled`] to settle; `Err` is a
-/// local error (the database).
-#[allow(clippy::too_many_arguments)]
+/// Stage one confidence-ranked set of candidates for the whole episode.
 fn extract_episode(
     conn: &Connection,
-    chat: &ChatClient,
-    system: &str,
-    schema: &serde_json::Value,
     episode: &Pending,
+    model: &str,
+    answers: Vec<Extraction>,
     committed: &mut std::collections::HashSet<String>,
     report: &mut ExtractReport,
-    backoff: bool,
-) -> Result<Option<Error>> {
-    let &Pending {
-        id: episode_id,
-        body,
-        occurred_at,
-    } = episode;
-    {
-        let body_trunc: String = body.chars().take(6000).collect();
-        // Entities the deterministic alias scan already linked: anchoring
-        // the model to canonical names is what keeps subjects resolvable —
-        // the queue's unresolvable-subject majority came from spellings the
-        // graph didn't know.
-        let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT n.name FROM mention m JOIN nodes n ON n.id = m.node_id
-             WHERE m.episode_id = ?1 ORDER BY n.name LIMIT 12",
-        )?;
-        let known: Vec<String> = stmt
-            .query_map(params![episode_id], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        let hints = if known.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "Known entities in this episode (use these exact names): {}\n",
-                known.join(", ")
-            )
-        };
-        let user =
-            format!("Episode date: {occurred_at}\n{hints}\n{body_trunc}\n\n{CLOSING_IMPERATIVE}");
-
-        let answer = if backoff {
-            chat.complete_schema(system, &user, "extraction", schema.clone())
-        } else {
-            chat.complete_schema_once(system, &user, "extraction", schema.clone())
-        };
-        let parsed: Extraction = match answer
-            .and_then(|v| serde_json::from_value(v).map_err(|e| Error::Parse(e.to_string())))
-        {
-            Ok(p) => p,
-            // A failed answer, or none: the episode's or the request's. Not
-            // marked here — `extract_settled` asks the server which.
-            Err(e) => {
-                eprintln!("extract: episode {episode_id}: {e}");
-                return Ok(Some(e));
-            }
-        };
-
-        let mut created = 0i64;
-
+) -> Result<()> {
+    let episode_id = episode.id;
+    let mut created = 0i64;
+    let windows = answers.len();
+    let fact_limit = (windows * MAX_FACTS_PER_EPISODE).min(MAX_TRANSCRIPT_FACTS);
+    let commitment_limit = (windows * MAX_COMMITMENTS_PER_EPISODE).min(MAX_TRANSCRIPT_COMMITMENTS);
+    for parsed in &answers {
         // Entities: mention when they resolve to an existing node; create only
         // when a deterministic identifier (email) is present. LLMs must not
         // invent nodes (§4.2).
@@ -648,100 +779,112 @@ fn extract_episode(
                 }
             }
         }
+    }
+    // Rank before deduplication so the strongest version from overlapping
+    // windows survives. Keep the original single-answer order and cap rules.
+    let mut facts: Vec<_> = answers.iter().flat_map(|a| &a.facts).collect();
+    if windows > 1 || facts.len() > fact_limit {
+        facts.sort_by(|a, b| {
+            b.confidence
+                .unwrap_or(0.5)
+                .partial_cmp(&a.confidence.unwrap_or(0.5))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    if windows > 1 {
+        use crate::precheck::normalize;
+        let mut seen = std::collections::HashSet::new();
+        facts.retain(|f| {
+            let object = f
+                .object
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(f.object_value.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or(&f.statement);
+            seen.insert((
+                normalize(&f.subject),
+                normalize(&f.predicate),
+                normalize(object),
+            ))
+        });
+    }
+    for f in facts.into_iter().take(fact_limit) {
+        if f.subject.trim().is_empty() || f.statement.trim().is_empty() {
+            continue;
+        }
+        let proposed = ProposedFact {
+            subject: f.subject.clone(),
+            predicate: f.predicate.clone(),
+            object: f.object.clone(),
+            object_value: f.object_value.clone(),
+            statement: f.statement.clone(),
+            valid_from: Some(episode.occurred_at.clone()),
+            confidence: f.confidence,
+            tags: None,
+            ..Default::default()
+        };
+        fact::propose_fact(conn, &proposed, "llm", Some(episode_id))?;
+        report.fact_candidates += 1;
+        created += 1;
+    }
 
-        // Facts → staged candidates (§4.3: the sole non-deterministic write path).
-        // The grammar caps the list, but a schema is a request to a sampler,
-        // not a proof about it — enforce the cap on what actually parsed,
-        // keeping the highest-confidence facts when the model overran.
-        let mut facts: Vec<&ExtractedFact> = parsed.facts.iter().collect();
-        if facts.len() > MAX_FACTS_PER_EPISODE {
-            facts.sort_by(|a, b| {
-                b.confidence
-                    .unwrap_or(0.5)
-                    .partial_cmp(&a.confidence.unwrap_or(0.5))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            facts.truncate(MAX_FACTS_PER_EPISODE);
-        }
-        for f in facts {
-            if f.subject.trim().is_empty() || f.statement.trim().is_empty() {
-                continue;
-            }
-            let proposed = ProposedFact {
-                subject: f.subject.clone(),
-                predicate: f.predicate.clone(),
-                object: f.object.clone(),
-                object_value: f.object_value.clone(),
-                statement: f.statement.clone(),
-                valid_from: Some(occurred_at.to_string()),
-                confidence: f.confidence,
-                tags: None,
-                ..Default::default()
-            };
-            fact::propose_fact(conn, &proposed, "llm", Some(episode_id))?;
-            report.fact_candidates += 1;
-            created += 1;
-        }
-
-        // Commitments → staged with kind marker; acceptance materializes a
-        // Task. Validity is checked BEFORE the cap and the cap is
-        // confidence-ranked, mirroring the facts path above — a `take(N)`
-        // over the raw list let N junk entries consume the cap and drop a
-        // real commitment listed fifth.
-        let mut commitments: Vec<&ExtractedCommitment> = parsed
-            .commitments
-            .iter()
-            .filter(|c| {
-                !c.what.trim().is_empty()
-                    // unknown direction: skip, don't guess (§6)
-                    && matches!(c.direction.as_str(), "owed_by_me" | "owed_to_me")
-            })
-            .collect();
-        if commitments.len() > MAX_COMMITMENTS_PER_EPISODE {
-            commitments.sort_by(|a, b| {
-                b.confidence
-                    .unwrap_or(0.5)
-                    .partial_cmp(&a.confidence.unwrap_or(0.5))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            commitments.truncate(MAX_COMMITMENTS_PER_EPISODE);
-        }
-        for c in commitments {
-            // Commitments used to skip every dedup tier (precheck `continue`s
-            // past them), so a PROMPT_VERSION bump re-proposed every old
-            // commitment and the owner re-judged each one. Any prior
-            // candidate with the same deliverable — pending, accepted, or
-            // HUMAN-rejected — blocks a re-file: asked and answered. See
-            // `commitment_block_set` for why machine rejects don't block.
-            let what_norm = crate::precheck::normalize(&c.what);
-            if !what_norm.is_empty() && !committed.insert(what_norm) {
-                continue;
-            }
-            let payload = serde_json::json!({
-                "kind": "commitment",
-                "who": c.who,
-                "what": c.what,
-                "when": c.when,
-                "direction": c.direction,
-                "confidence": c.confidence.unwrap_or(0.6),
-            });
-            conn.execute(
-                "INSERT INTO fact_candidate (payload, proposed_by, episode_id, confidence)
-                 VALUES (?1, 'llm:commitment', ?2, ?3)",
-                params![payload.to_string(), episode_id, c.confidence.unwrap_or(0.6)],
-            )?;
-            report.commitment_candidates += 1;
-            created += 1;
-        }
-
+    // Commitments → staged with kind marker; acceptance materializes a
+    // Task. Validity is checked BEFORE the cap and the cap is
+    // confidence-ranked, mirroring the facts path above — a `take(N)`
+    // over the raw list let N junk entries consume the cap and drop a
+    // real commitment listed fifth.
+    let mut commitments: Vec<_> = answers
+        .iter()
+        .flat_map(|a| &a.commitments)
+        .filter(|c| {
+            !c.what.trim().is_empty()
+                // unknown direction: skip, don't guess (§6)
+                && matches!(c.direction.as_str(), "owed_by_me" | "owed_to_me")
+        })
+        .collect();
+    if windows > 1 || commitments.len() > commitment_limit {
+        commitments.sort_by(|a, b| {
+            b.confidence
+                .unwrap_or(0.5)
+                .partial_cmp(&a.confidence.unwrap_or(0.5))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    // Preserve the single-answer cap before the historical block check.
+    // For transcripts, duplicates must not consume the remaining budget.
+    if windows == 1 {
+        commitments.truncate(commitment_limit);
+    }
+    let distinct = commitments.into_iter().filter(|c| {
+        // Pending, accepted and human-rejected deliverables block a re-file.
+        // See `commitment_block_set` for why machine rejects do not.
+        let what = crate::precheck::normalize(&c.what);
+        what.is_empty() || committed.insert(what)
+    });
+    for c in distinct.take(commitment_limit) {
+        let payload = serde_json::json!({
+            "kind": "commitment",
+            "who": c.who,
+            "what": c.what,
+            "when": c.when,
+            "direction": c.direction,
+            "confidence": c.confidence.unwrap_or(0.6),
+        });
         conn.execute(
-            "INSERT OR REPLACE INTO extract_state
+            "INSERT INTO fact_candidate (payload, proposed_by, episode_id, confidence)
+             VALUES (?1, 'llm:commitment', ?2, ?3)",
+            params![payload.to_string(), episode_id, c.confidence.unwrap_or(0.6)],
+        )?;
+        report.commitment_candidates += 1;
+        created += 1;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO extract_state
                  (episode_id, model, prompt_version, candidates_created, failure, reason_recorded)
              VALUES (?1, ?2, ?3, ?4, NULL, 1)",
-            params![episode_id, chat.model(), PROMPT_VERSION, created],
-        )?;
-    }
-    Ok(None)
+        params![episode_id, model, PROMPT_VERSION, created],
+    )?;
+    Ok(())
 }
 
 /// Record an episode as tried and charged with its own failure, so one
@@ -1099,6 +1242,7 @@ mod tests {
                 scope_id: None,
                 meta: None,
                 raw: None,
+                utterances: None,
             },
         )
         .unwrap();
@@ -1196,6 +1340,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         }
     }
 
@@ -1222,11 +1367,11 @@ mod tests {
 
         let all = pending_episodes(&conn, 10, None, None).unwrap();
         assert_eq!(all.len(), 2, "the future episode must not be eligible");
-        assert!(all.iter().all(|r| r.3.as_str() < "2999"));
+        assert!(all.iter().all(|r| r.occurred_at.as_str() < "2999"));
 
         let filtered = pending_episodes(&conn, 10, None, Some(&["calendar.event"])).unwrap();
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].3, "2026-01-05 10:00:00");
+        assert_eq!(filtered[0].occurred_at, "2026-01-05 10:00:00");
     }
 
     fn insert_commitment(conn: &Connection, what: &str, status: &str, reason: Option<&str>) {
@@ -1332,6 +1477,265 @@ mod tests {
     const REFUSED: &str = r#"{"error":{"code":400,"message":"model 'llama-server' not found"}}"#;
     const CANARY_OK: &str = r#"{"ok":true}"#;
     const NOTHING: &str = r#"{"entities":[],"facts":[],"commitments":[]}"#;
+
+    fn speech(conn: &Connection, lines: &[&str]) {
+        let mut ep = plain_episode("bee.conversation", "summary", "2026-01-03");
+        ep.sensitivity = "private".into();
+        let (id, _) = crate::episode::upsert_episode(conn, &ep).unwrap();
+        for (seq, text) in lines.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO episode_utterance(episode_id,seq,offset_s,text)
+                          VALUES (?1,?2,?3,?4)",
+                params![id, seq, seq * 65, text],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn transcript_arrival_during_extraction_keeps_the_episode_pending() {
+        let conn = open_memory().unwrap();
+        episodes(&conn, 1);
+        let summary = pending_episodes(&conn, 1, None, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        conn.execute(
+            "INSERT INTO episode_utterance(episode_id,seq,text) VALUES (1,0,'Speech')",
+            [],
+        )
+        .unwrap();
+        summary
+            .write_if_current(&conn, || panic!("stale summary must not settle"))
+            .unwrap();
+        let pending = pending_episodes(&conn, 1, None, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(pending.has_utterances);
+        pending
+            .write_if_current(&conn, || {
+                mark_attempted(
+                    &conn,
+                    pending.id,
+                    "test",
+                    &Error::Other("test failure".into()),
+                )
+            })
+            .unwrap();
+        assert_eq!(marked(&conn), 1);
+    }
+
+    #[test]
+    fn transcript_offsets_boundaries_overlap_and_window_limit() {
+        assert_eq!(
+            transcript_line(3599.99, Some("Owner"), "line\nbreak"),
+            "[59:59] Owner: line break"
+        );
+        assert_eq!(
+            transcript_line(3661.5, None, "end"),
+            "[1:01:01] Unknown: end"
+        );
+        let conn = open_memory().unwrap();
+        let prefix = "[00:00] Unknown: ";
+        let rest = "\n[01:05] Unknown: two\n[02:10] Unknown: three";
+        let first = "ß".repeat(INPUT_CHAR_LIMIT - prefix.len() - rest.len());
+        speech(&conn, &[&first, "two", "three", "four"]);
+        let (windows, dropped) = transcript_windows(&conn, 1).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            windows,
+            [
+                format!("{prefix}{first}{rest}"),
+                format!("{}\n[03:15] Unknown: four", rest.trim())
+            ]
+        );
+        assert_eq!(windows[0].chars().count(), 6000);
+
+        let conn = open_memory().unwrap();
+        let huge = "ß".repeat(INPUT_CHAR_LIMIT + 10);
+        speech(&conn, &[huge.as_str(); 43]);
+        let (windows, dropped) = transcript_windows(&conn, 1).unwrap();
+        assert_eq!((windows.len(), dropped), (40, 3));
+        assert!(windows
+            .iter()
+            .all(|w| w.chars().count() == INPUT_CHAR_LIMIT));
+        assert!(windows[1].starts_with("[01:05]"));
+    }
+
+    #[test]
+    fn transcript_and_body_inputs_use_the_same_schema_with_separate_instructions() {
+        let conn = open_memory().unwrap();
+        speech(&conn, &["Spoken words."]);
+        crate::episode::upsert_episode(
+            &conn,
+            &plain_episode("bee.conversation", "legacy", "2026-01-01"),
+        )
+        .unwrap();
+        let (url, seen) =
+            crate::llm::test_http::stub_recording(vec![answer(NOTHING), answer(NOTHING)]);
+        let report = extract_pending(&conn, &ChatClient::at(&url), 10, None, None).unwrap();
+        assert_eq!(
+            (
+                report.episodes,
+                report.transcript_episodes,
+                report.windows_sent,
+                report.windows_dropped
+            ),
+            (2, 1, 1, 0)
+        );
+        let seen = seen.lock().unwrap();
+        let request = |i: usize| serde_json::from_str::<serde_json::Value>(&seen[i]).unwrap();
+        let (speech, body) = (request(0), request(1));
+        assert_eq!(speech["response_format"], body["response_format"]);
+        let content = |req: &serde_json::Value, i: usize| {
+            req["messages"][i]["content"].as_str().unwrap().to_owned()
+        };
+        assert!(content(&speech, 0).contains(TRANSCRIPT_RULES));
+        assert!(!content(&body, 0).contains("wearable"));
+        assert!(content(&speech, 1).contains("[00:00] Unknown: Spoken words."));
+        assert!(!content(&speech, 1).contains("episode summary"));
+        assert!(content(&body, 1).contains("episode legacy"));
+    }
+
+    #[test]
+    fn transcript_window_failure_discards_earlier_answers_before_settlement() {
+        let conn = open_memory().unwrap();
+        speech(&conn, &[&"a".repeat(4000), &"b".repeat(4000)]);
+        upsert_node(&conn, &Node::new("kiln", "topic", "Kiln")).unwrap();
+        let first = r#"{"entities":[{"name":"Kiln","type":"topic"}],
+            "facts":[{"subject":"Kiln","predicate":"uses","statement":"Kiln uses gas."}],
+            "commitments":[{"who":"Owner","direction":"owed_by_me","what":"order clay"}]}"#;
+        let chat = ChatClient::at(&stub(vec![
+            answer(first),
+            (400, REFUSED.into()),
+            answer(CANARY_OK),
+        ]));
+        let report = extract_pending(&conn, &chat, 10, None, None).unwrap();
+        assert_eq!(
+            (report.errors, report.windows_sent, report.mentions),
+            (1, 2, 0)
+        );
+        assert_eq!(charged_episodes(&conn).unwrap().len(), 1);
+        for table in ["fact_candidate", "mention"] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        let chat = ChatClient::at(&stub(vec![
+            answer(first),
+            (400, REFUSED.into()),
+            (400, REFUSED.into()),
+        ]));
+        assert!(reextract_episode(&conn, &chat, "1").is_err());
+        assert_eq!(marked(&conn), 0);
+        assert!(fact::pending_candidates(&conn, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn transcript_reextraction_stages_an_overlapping_fact_once() {
+        let conn = open_memory().unwrap();
+        speech(&conn, &[&"a".repeat(4000), &"b".repeat(4000)]);
+        let first = r#"{"facts":[{"subject":"Kiln","predicate":"uses","object":"Gas","statement":"Kiln uses gas."}]}"#;
+        let second = r#"{"facts":[{"subject":"kiln","predicate":"uses","object":"gas","statement":"Gas fuels the kiln."}]}"#;
+        let chat = ChatClient::at(&stub(vec![answer(first), answer(second)]));
+        let report = reextract_episode(&conn, &chat, "1").unwrap();
+        assert_eq!(
+            (
+                report.transcript_episodes,
+                report.windows_sent,
+                report.fact_candidates
+            ),
+            (1, 2, 1)
+        );
+    }
+
+    #[test]
+    fn extraction_ranks_distinct_candidates_across_the_episode() {
+        for (windows, expected_facts, expected_commitments) in [(1, 8, 4), (2, 16, 8), (5, 24, 12)]
+        {
+            let conn = open_memory().unwrap();
+            if windows == 1 {
+                episodes(&conn, 1);
+            } else {
+                // Three lines fit, then two repeat in each subsequent window.
+                let line = "a".repeat(1900);
+                speech(&conn, &vec![line.as_str(); windows + 2]);
+            }
+            let episode = pending_episodes(&conn, 1, None, None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            if episode.has_utterances {
+                assert_eq!(
+                    transcript_windows(&conn, episode.id).unwrap().0.len(),
+                    windows
+                );
+            }
+            let mut answers = Vec::new();
+            for w in 0..windows {
+                let mut facts = Vec::new();
+                let mut commitments = Vec::new();
+                for i in 0..10 {
+                    facts.push(serde_json::json!({
+                        "subject": "Kiln", "predicate": "uses",
+                        "statement": format!("Kiln uses glaze {w}-{i}"),
+                        "confidence": 0.1 * w as f64
+                    }));
+                    commitments.push(serde_json::json!({
+                        "who": "Owner", "direction": "owed_by_me",
+                        "what": format!("Order glaze {w}-{i}"), "confidence": 0.1 * w as f64
+                    }));
+                }
+                facts.push(serde_json::json!({
+                    "subject": if w == 0 { "Kiln" } else { " KILN " }, "predicate":"uses",
+                    "statement": if w == 0 { "Kiln uses gas." } else { "kiln uses GAS" },
+                    "confidence": if w == 0 { 0.8 } else { 0.9 }
+                }));
+                answers.push(
+                    serde_json::from_value(serde_json::json!({
+                        "facts":facts, "commitments":commitments
+                    }))
+                    .unwrap(),
+                );
+            }
+            let mut report = ExtractReport::default();
+            extract_episode(
+                &conn,
+                &episode,
+                "test",
+                answers,
+                &mut Default::default(),
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(report.fact_candidates, expected_facts);
+            assert_eq!(report.commitment_candidates, expected_commitments);
+            let rows = fact::pending_candidates(&conn, 100).unwrap();
+            assert_eq!(rows.len(), expected_facts + expected_commitments);
+            assert_eq!(
+                conn.query_row("SELECT candidates_created FROM extract_state", [], |r| {
+                    r.get::<_, usize>(0)
+                })
+                .unwrap(),
+                rows.len()
+            );
+            assert_eq!(
+                rows.iter().filter(|r| r.confidence.unwrap() >= 0.8).count(),
+                1
+            );
+            assert_eq!(
+                rows[0].confidence.unwrap(),
+                if windows == 1 { 0.8 } else { 0.9 }
+            );
+            if windows == 5 {
+                assert!(rows.iter().all(|r| r.confidence.unwrap() >= 0.2));
+            }
+        }
+    }
 
     /// The 2026-09-27 shape — every request refused, the canary with them —
     /// stops the run at the first episode and marks none, whether a batch or

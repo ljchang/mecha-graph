@@ -1325,6 +1325,9 @@ enum SourceAction {
         /// Ignore stored cursors
         #[arg(long)]
         full: bool,
+        /// Reopen retired Bee stream transcripts and clear their retry counters
+        #[arg(long)]
+        retry_absent: bool,
     },
     Enable {
         name: String,
@@ -1897,7 +1900,8 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 sensitivity: "personal".into(),
                 scope_id: None,
                 meta: None,
-            raw: None,
+                raw: None,
+                utterances: None,
             };
             let (id, _) = episode::upsert_episode(&conn, &ep)?;
             let n = episode::link_by_alias_scan(&conn, id, &text)?;
@@ -4760,6 +4764,7 @@ reject: it was never true (retracted; the class learns)"
                 report.episodes, report.mentions, report.fact_candidates,
                 report.commitment_candidates, report.errors
             );
+            println!("{}", report.transcript_summary());
             // The generation gate must be loud on every run it acts.
             if !report.gated.is_empty() {
                 println!(
@@ -4812,6 +4817,17 @@ reject: it was never true (retracted; the class learns)"
             }
 
             match action {
+                SourceAction::List if cli_json => {
+                    // Nightly needs configuration only. Avoid connectivity checks
+                    // and never serialize the rest of the settings (credentials).
+                    let rows: Vec<_> = config.sources.iter().map(|(name, cfg)| {
+                        serde_json::json!({
+                            "name": name, "kind": cfg.kind, "enabled": cfg.enabled,
+                            "mode": cfg.get_str("mode"),
+                        })
+                    }).collect();
+                    println!("{}", serde_json::Value::Array(rows));
+                }
                 SourceAction::List => {
                     println!(
                         "{:<12} {:<10} {:<8} {:<40} {:<20} ITEMS",
@@ -4927,7 +4943,7 @@ reject: it was never true (retracted; the class learns)"
                     }
                 }
 
-                SourceAction::Sync { name, full } => {
+                SourceAction::Sync { name, full, retry_absent } => {
                     let targets: Vec<(String, SourceConfig)> = match &name {
                         Some(n) => config
                             .sources
@@ -4941,13 +4957,31 @@ reject: it was never true (retracted; the class learns)"
                             .map(|(n, c)| (n.clone(), c.clone()))
                             .collect(),
                     };
+                    // Stream sources share the Bee backlog. Reset it once per invocation.
+                    let is_stream = |cfg: &SourceConfig| cfg.kind == "bee" && cfg.get_str("mode") == Some("stream");
+                    if retry_absent && targets.iter().any(|(_, cfg)| is_stream(cfg)) {
+                        sources::bee::reset_absent(&conn)?;
+                    }
                     for (n, cfg) in targets {
                         match integrations::sync_source(&conn, &n, &cfg, full) {
-                            Ok(r) => println!(
-                                "{n}: +{} inserted, {} updated, {} unchanged{}, {} links",
-                                r.inserted, r.updated, r.unchanged, r.tombstone_note(),
-                                r.mentions + r.alias_mentions
-                            ),
+                            Ok(r) => {
+                                println!(
+                                    "{n}: +{} inserted, {} updated, {} unchanged{}, {} links",
+                                    r.inserted, r.updated, r.unchanged, r.tombstone_note(),
+                                    r.mentions + r.alias_mentions
+                                );
+                                // scripts/nightly.sh reads these lines.
+                                if is_stream(&cfg) {
+                                    if let Some(fault) = r.bee_tool_fault {
+                                        println!("Bee tool failed: {fault}");
+                                    }
+                                    println!(
+                                        "Bee transcripts: {} stored, {} pending, {} missing, {} retried and stored, {} given up",
+                                        r.transcripts_stored, r.transcripts_pending,
+                                        r.transcripts_missing, r.transcripts_retried_stored, r.transcripts_absent
+                                    );
+                                }
+                            }
                             Err(e) => println!("{n}: FAILED — {e}"),
                         }
                     }

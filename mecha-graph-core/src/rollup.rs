@@ -219,6 +219,7 @@ mod tests {
             scope_id: None,
             meta: None,
             raw: None,
+            utterances: None,
         };
 
         // Email is most recent, but the last *meeting* was earlier.

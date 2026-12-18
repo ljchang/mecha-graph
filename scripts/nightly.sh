@@ -136,7 +136,41 @@ fi
 # All configured integrations (~/.mecha-graph/config.toml): bee (streamed), sessions,
 # calendar, slack, imessage, mbox — whatever is enabled.
 # Manage with `mecha-graph source list|add|test`.
+SYNC_LOG_FROM=$(( $(wc -l <"$LOG") + 1 ))
 run "$PKG" source sync
+# A source may fail while sync itself exits successfully. Read only this
+# invocation and keep diagnostic text out of the alert header.
+SYNC_ALERTS=()
+BEE_REPORTED=0
+BEE_MISSING=0
+BEE_ABSENT=0
+while IFS= read -r line; do
+    case "$line" in
+        *": FAILED — "*) SYNC_ALERTS+=("source ${line%%: FAILED — *} failed") ;;
+        "Bee transcripts: "*)
+            BEE_REPORTED=1
+            if [[ $line =~ ([0-9]+)\ missing ]]; then
+                BEE_MISSING=$((BEE_MISSING + BASH_REMATCH[1]))
+            fi
+            if [[ $line =~ ([0-9]+)\ given\ up ]]; then
+                BEE_ABSENT=$((BEE_ABSENT + BASH_REMATCH[1]))
+            fi ;;
+    esac
+    case "$line" in
+        "Bee tool failed:"*|*": FAILED — Bee tool failed:"*) SYNC_ALERTS+=("Bee tool failed") ;;
+    esac
+done < <(tail -n +"$SYNC_LOG_FROM" "$LOG")
+if [ "$BEE_REPORTED" = 0 ]; then
+    # Configuration only, without auth checks. An unreadable list cannot
+    # establish that a silent sync was expected.
+    if ! BEE_ENABLED="$("$PKG" source list --json 2>>"$LOG" | python3 -c '
+import json, sys
+print(any(s["enabled"] and s["kind"] == "bee" and s.get("mode") == "stream"
+          for s in json.load(sys.stdin)))
+' 2>>"$LOG")" || [ "$BEE_ENABLED" = True ]; then
+        SYNC_ALERTS+=("Bee transcript backlog unknown: sync did not report")
+    fi
+fi
 
 # ── Linkers (cheap, CPU-only) ────────────────────────────────────────────────
 # Deterministic tiers (alias, temporal, NPMI): the mention substrate decay
@@ -392,6 +426,15 @@ case "$NIGHTLY_ENV_STATUS" in
 esac
 if [ -n "${EMBED_CUT:-}" ]; then
     STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
+fi
+for alert in ${SYNC_ALERTS[@]+"${SYNC_ALERTS[@]}"}; do
+    STALE="${STALE:+$STALE; }$alert"
+done
+# Given-up transcripts are a settled count, logged by sync and not alerted:
+# an alert that stands every night with nothing to do stops being read.
+[ "$BEE_ABSENT" -gt 0 ] && log "Bee transcripts given up (reopen with source sync --retry-absent): $BEE_ABSENT"
+if [ "$BEE_MISSING" -gt 0 ]; then
+    STALE="${STALE:+$STALE; }$BEE_MISSING Bee transcript(s) missing"
 fi
 case "${EXTRACT_CHARGED:-}" in
     "" | "0 of "*) ;;

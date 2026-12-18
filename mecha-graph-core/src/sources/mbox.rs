@@ -290,6 +290,7 @@ impl Source for MboxSource {
                         .collect::<Vec<_>>(),
                     "messages": msgs.len(),
                 })),
+                utterances: None,
                 raw: Some(
                     msgs.iter()
                         .map(|m| m.raw_source.as_str())
