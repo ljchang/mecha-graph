@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again, updates edits in place, keeps episodes for missing files, and
   skips and counts a file it cannot read. The folder stays read-only under every retention
   setting. Nightly runs `reflect-process` after sync.
+- Tasks gain the open `working` status, optional owner notes and a `now`
+  flag (schema 33). `task-create`, `task-update` and the MCP task tools
+  read and write them. `tasks` and `kg_task_list` filter by status and
+  flag. The board's `W` key moves a task to `working`. The log records
+  flag and note changes without copying note text.
 - New streamed Bee conversations store private speech per utterance
   (schema 32). Extraction reads the transcript in overlapping windows.
   It deduplicates overlapping results and stages up to 24 facts and 12
@@ -130,6 +135,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP task tools treat null `notes` and `now` as omitted. An empty string
+  clears notes. An empty `statuses` list applies no status filter.
+- `task-create` and `task-update` honour `[board] close_through`. When set,
+  they refuse closes and reopens and point to `mecha tasks set`.
 - `query --as-of` warns on stderr even when piped and reports unresolved
   input in JSON. Both CLI and `kg_search` historical results name each
   item's entity and flag truncation above 25 facts per entity.

@@ -108,10 +108,12 @@ never-was-true are different retractions.
 
 ### 6 · Tasks
 
-The GTD board.
+The GTD board shows the owner's `now` flag. Space cycles through
+`working`, `next`, `inbox`, `scheduled` and `waiting`.
 
 ```
 a      add            e      edit schedule
+W      working
 n/i/w/s/d/x           set status (next/inbox/waiting/scheduled/done/dropped)
 Space  cycle status   z      show closed        Enter   page
 ```
