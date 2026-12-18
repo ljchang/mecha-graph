@@ -67,8 +67,10 @@ folder. It never writes, moves or deletes anything there, even with
 `retention = "capture_delete"`. Nightly syncs enabled sources and then
 runs `reflect-process` to promote structured notes.
 
-- `source test` counts eligible files and names what it could not take
-  (unreadable, misplaced, oversize, symlinks, conflict copies). The
+- `source test` reads the folder's layout, not its files: it counts the
+  Markdown files in place and names what the layout already rules out
+  (unreadable entries, misplaced, oversize, symlinks, conflict copies). A
+  file only its contents rule out (not UTF-8, empty) shows up at sync. The
   nightly raises an alert when a sync reports any file or folder
   unreadable, and the sync log names the first five with the reason. Sync reads regular
   `daily/YYYY-MM-DD.md` files and regular `*.md` files anywhere under

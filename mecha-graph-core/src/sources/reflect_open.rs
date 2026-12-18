@@ -117,7 +117,14 @@ fn is_conflict_copy(name: &str) -> bool {
     let Some((before, after)) = name.split_once(" (conflict ") else {
         return false;
     };
-    after.starts_with(|c: char| c.is_ascii_digit())
+    // The token up to the closing bracket is a date, a time and a hash in
+    // some order: hex digits, spaces and dashes, with a digit somewhere.
+    let token = after.split(')').next().unwrap_or_default();
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ' ' | '-' | '.' | ':' | '_'))
+        && token.contains(|c: char| c.is_ascii_digit())
         && (name.ends_with(").md") || (before.ends_with(".md") && name.ends_with(')')))
 }
 
@@ -497,8 +504,12 @@ struct Existing {
 }
 
 impl Existing {
-    fn load(conn: &Connection, files: &[Note]) -> Result<Self> {
+    fn load(conn: &Connection, files: &[Note], seen: &HashSet<String>) -> Result<Self> {
         let mut existing = Self::default();
+        // A file the scan saw and could not take (unreadable, not UTF-8,
+        // oversize, empty for a moment during a pull) still owns its
+        // episode: no other note may adopt it.
+        let read: HashSet<&String> = files.iter().map(|n| &n.path).collect();
         let keys: HashSet<&String> = files
             .iter()
             .filter(|n| n.date.is_none())
@@ -520,6 +531,12 @@ impl Existing {
             let key: String = row.get(0)?;
             if !keys.contains(&key) && !existing.deleted.contains(&key) {
                 let path = row.get::<_, Option<String>>(3)?;
+                if path
+                    .as_ref()
+                    .is_some_and(|p| seen.contains(p) && !read.contains(p))
+                {
+                    continue;
+                }
                 if let Some(path) = &path {
                     existing.by_path.insert(path.clone(), key.clone());
                 }
@@ -568,7 +585,7 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
         }
         fresh
     });
-    let existing = Existing::load(conn, &scan.files)?;
+    let existing = Existing::load(conn, &scan.files, &scan.paths)?;
     let now = ids::now();
     let mut taken = HashSet::new();
     let mut report = IngestReport::default();

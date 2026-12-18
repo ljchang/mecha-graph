@@ -578,10 +578,12 @@ fn a_headingless_note_is_promoted_and_linked_by_the_title_in_its_file_name() {
         "notes/Clay (conflict 2026-11-04 16-43-35 95d20e67).md",
         "# Clay",
     );
+    // A hash alone, opening with a letter.
+    s.write("notes/Clay (conflict a1b2c3d4).md", "# Clay");
     s.add();
     let log = s.sync();
     assert!(
-        log.contains("+2 inserted") && log.contains("1 conflicts"),
+        log.contains("+2 inserted") && log.contains("2 conflicts"),
         "{log}"
     );
     let conn = s.db();
@@ -664,4 +666,28 @@ fn a_linked_daily_or_notes_directory_fails_the_sync() {
         out.contains("FAIL") && out.contains("daily/ is a symlink"),
         "{out}"
     );
+}
+
+#[test]
+fn a_note_the_reader_could_not_take_keeps_its_episode_from_a_namesake() {
+    // Seen but not read (here not UTF-8; the same for an unreadable, oversize
+    // or momentarily empty file): its episode is still its own, so a
+    // same-titled note elsewhere must not take over the row and its uid.
+    let s = Studio::new();
+    s.write("notes/Kiln.md", "# Kiln\nFirst firing");
+    s.add();
+    s.sync();
+    let conn = s.db();
+    let first = get(&conn, "path:notes/Kiln.md").id;
+    fs::write(s.root.join("notes/Kiln.md"), b"# Kiln\n\xff\xfe").unwrap();
+    s.write("notes/Archive/Kiln.md", "# Kiln\nSomething else entirely");
+    let log = s.sync();
+    assert!(
+        log.contains("0 adopted") && log.contains("+1 inserted") && log.contains("1 unreadable"),
+        "{log}"
+    );
+    let kept = get(&conn, "path:notes/Kiln.md");
+    assert_eq!(kept.id, first);
+    assert_eq!(kept.body, "# Kiln\nFirst firing");
+    assert_ne!(get(&conn, "path:notes/Archive/Kiln.md").id, first);
 }
