@@ -524,7 +524,9 @@ for the time before the table.
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
   as given and NULL when the caller said nothing. The MCP tools take them
   as optional arguments and fall back to `mcp` for the surface; the TUI
-  writes `graph-tui`; extraction writes `extract`. A caller on the MCP
+  writes `graph-tui` on its direct route; extraction writes `extract`. A
+  close or reopen the TUI hands to mecha arrives through `kg_task_update`,
+  and reads `mcp` with no actor until mecha passes the words on. A caller on the MCP
   surface can say anything, so `actor` is never evidence that the owner
   acted. Each word is one short plain label, so the log cannot carry
   text.

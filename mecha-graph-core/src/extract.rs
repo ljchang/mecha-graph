@@ -792,6 +792,26 @@ pub fn charged_episodes(conn: &Connection) -> Result<Vec<(String, String, String
     Ok(rows)
 }
 
+/// Whether a pending candidate is a commitment, which [`accept_commitment`]
+/// takes, or a plain fact. A caller asks this first, so a commitment whose
+/// accept fails is reported as that failure and never retried as a fact,
+/// where it fails again for a reason that names the wrong path. `false` for
+/// an id that is not pending or a payload that does not parse: the fact
+/// path's own refusal is the one to show then.
+pub fn is_commitment(conn: &Connection, candidate_id: i64) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM fact_candidate WHERE id = ?1 AND status = 'proposed'",
+            params![candidate_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload
+        .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+        .is_some_and(|p| p.get("kind").and_then(|k| k.as_str()) == Some("commitment")))
+}
+
 /// Accept a commitment candidate: materialize Task node + task_detail +
 /// waiting_on/originated_in facts (§6's payoff graph shape).
 ///
@@ -1141,8 +1161,16 @@ mod tests {
             1
         );
 
+        // The caller's question, so the failure above is shown as itself.
+        assert!(is_commitment(&conn, 1).unwrap());
+        assert!(!is_commitment(&conn, 99).unwrap(), "no such candidate");
+
         conn.execute_batch("DROP TRIGGER no_log").unwrap();
         let task_id = accept_commitment(&conn, 1).unwrap();
+        assert!(
+            !is_commitment(&conn, 1).unwrap(),
+            "accepted, so not pending"
+        );
         let events = crate::gtd::task_events(&conn, Some(&task_id)).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, crate::gtd::EVENT_CREATED);

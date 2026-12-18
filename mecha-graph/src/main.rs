@@ -2422,12 +2422,18 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             )?;
             for id in ids {
                 // Commitment candidates materialize a Task; plain ones a fact.
-                match mecha_graph_core::extract::accept_commitment(&conn, id) {
-                    Ok(task_id) => println!("#{id} accepted → task {task_id}"),
-                    Err(_) => match fact::accept_candidate_opts(&conn, id, create_subjects, true) {
+                // Asked first, so a commitment that fails says why, and is
+                // not retried as a fact it never was.
+                if mecha_graph_core::extract::is_commitment(&conn, id)? {
+                    match mecha_graph_core::extract::accept_commitment(&conn, id) {
+                        Ok(task_id) => println!("#{id} accepted → task {task_id}"),
+                        Err(e) => println!("#{id} FAILED: {e}"),
+                    }
+                } else {
+                    match fact::accept_candidate_opts(&conn, id, create_subjects, true) {
                         Ok(uid) => println!("#{id} accepted → fact {uid}"),
                         Err(e) => println!("#{id} FAILED: {e}"),
-                    },
+                    }
                 }
             }
         }

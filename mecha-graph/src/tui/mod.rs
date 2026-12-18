@@ -1513,15 +1513,19 @@ fn accept_selected(app: &mut App, create_missing: bool) -> mecha_graph_core::Res
     let (mut ok, mut failed) = (0usize, 0usize);
     let mut last_err = String::new();
     for id in &ids {
-        match mecha_graph_core::extract::accept_commitment(&app.conn, *id) {
-            Ok(_) => ok += 1,
-            Err(_) => match fact::accept_candidate_opts(&app.conn, *id, create_missing, true) {
-                Ok(_) => ok += 1,
-                Err(e) => {
-                    failed += 1;
-                    last_err = format!("#{id}: {e}");
-                }
-            },
+        // Asked first, so a commitment that fails says why, and is not
+        // retried as a fact it never was.
+        let accepted = if mecha_graph_core::extract::is_commitment(&app.conn, *id)? {
+            mecha_graph_core::extract::accept_commitment(&app.conn, *id).map(|_| ())
+        } else {
+            fact::accept_candidate_opts(&app.conn, *id, create_missing, true).map(|_| ())
+        };
+        match accepted {
+            Ok(()) => ok += 1,
+            Err(e) => {
+                failed += 1;
+                last_err = format!("#{id}: {e}");
+            }
         }
     }
     app.status = match (ids.len(), failed) {
