@@ -36,6 +36,67 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct TaskFields {
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_STATUSES.iter().copied()))]
+    status: Option<String>,
+    /// Owner's notes. Pass an empty string to clear.
+    #[arg(long)]
+    notes: Option<String>,
+    /// Set the now flag. Use --now=false to clear it.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    now: Option<bool>,
+}
+
+impl TaskFields {
+    fn fields(&self) -> gtd::TaskFields<'_> {
+        gtd::TaskFields {
+            status: self.status.as_deref(),
+            notes: self.notes.as_deref(),
+            now: self.now,
+        }
+    }
+}
+
+fn require_direct_status(
+    db: &std::path::Path,
+    from: Option<&str>,
+    to: &str,
+) -> mecha_graph_core::Result<()> {
+    // A new task starts open for routing purposes, even when created closed.
+    let why = match closure::configured_route(db, from.unwrap_or("inbox"), to) {
+        closure::Route::Direct => return Ok(()),
+        closure::Route::Through(_) => "[board] close_through is set".to_string(),
+        closure::Route::Refuse(why) => why,
+    };
+    let first = if from.is_none() {
+        "create the task open first, then "
+    } else {
+        ""
+    };
+    Err(mecha_graph_core::Error::Other(format!(
+        "nothing was changed: {why} — {first}use mecha tasks set <task> --status {to} on the default board"
+    )))
+}
+
+fn print_task(
+    conn: &mecha_graph_core::rusqlite::Connection,
+    id: &str,
+    json: bool,
+) -> mecha_graph_core::Result<()> {
+    let t = gtd::get_task(conn, id)?
+        .ok_or_else(|| mecha_graph_core::Error::Other(format!("{id} is not a task")))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&t)?);
+    } else {
+        println!("{}  {}  {}  now={}", t.node_id, t.status, t.name, t.now);
+        if let Some(notes) = t.notes {
+            println!("{notes}");
+        }
+    }
+    Ok(())
+}
+
 /// A seed nobody chose, from the clock.
 ///
 /// Only ever used when `--seed` was omitted, and the value is printed the
@@ -898,8 +959,26 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
+    /// Capture a task (defaults to inbox)
+    TaskCreate {
+        name: String,
+        #[command(flatten)]
+        fields: TaskFields,
+    },
+    /// Edit a task by node id
+    TaskUpdate {
+        task: String,
+        #[command(flatten)]
+        fields: TaskFields,
+    },
     /// List tasks (GTD board); interactive status cycling lives in `mecha-graph tui`
     Tasks {
+        /// Narrow to these statuses (repeat or comma-separate). Closed tasks still need --all.
+        #[arg(long = "status", value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_STATUSES.iter().copied()))]
+        statuses: Vec<String>,
+        /// Only flagged tasks, or --now=false for unflagged tasks.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        now: Option<bool>,
         /// Include done/dropped
         #[arg(long)]
         all: bool,
@@ -933,8 +1012,7 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
-    /// Print a task's log: when it was created and each time its status
-    /// moved, oldest first. With no task, every task's lines
+    /// Print creation, status, notes and now changes, oldest first. With no task, every task's lines
     TaskLog {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: Option<String>,
@@ -2815,12 +2893,12 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&events)?);
             } else if events.is_empty() {
                 // Empty is not "never moved": a task from before the log
-                // has no line until its next move.
+                // has no line until a tracked field changes.
                 match task.as_deref() {
                     Some(id) => println!(
-                        "{id} has no lines: it was created before the log and has not moved since"
+                        "{id} predates the log and has no recorded changes"
                     ),
-                    None => println!("the log is empty: no task has been created or moved yet"),
+                    None => println!("the log has no recorded task changes"),
                 }
             } else {
                 for e in &events {
@@ -3108,10 +3186,30 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             }
         }
-        Command::Tasks { all, entity } => {
+        Command::TaskCreate { name, fields } => {
+            if let Some(to) = fields.status.as_deref() {
+                require_direct_status(&db_path, None, to)?;
+            }
+            let id = gtd::create_task_with_fields(&conn, &name, None, None, None, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            print_task(&conn, &id, want_json(cli_json, cli_text))?;
+        }
+        Command::TaskUpdate { task, fields } => {
+            // Keep the read and write together so a concurrent close cannot
+            // turn a direct move into an unrecorded reopen.
+            let tx = conn.unchecked_transaction()?;
+            if let Some(to) = fields.status.as_deref() {
+                let from = gtd::get_task(&tx, &task)?
+                    .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
+                require_direct_status(&db_path, Some(&from.status), to)?;
+            }
+            gtd::update_task_fields(&tx, &task, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            tx.commit()?;
+            print_task(&conn, &task, want_json(cli_json, cli_text))?;
+        }
+        Command::Tasks { all, entity, statuses, now } => {
             // Resolve first: an unknown name must not print an empty board,
             // which reads as "this person has no tasks".
-            let tasks = match entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let entity_id = match entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(name) => {
                     // `resolve_about` so `--entity @owner` works here too.
                     let node = gtd::resolve_about(&conn, name)?.ok_or_else(|| {
@@ -3124,18 +3222,23 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     if !want_json(cli_json, cli_text) {
                         println!("{} ({})", node.name, node.id);
                     }
-                    gtd::tasks_for_entity(&conn, &node.id, all)?
+                    Some(node.id)
                 }
-                None => gtd::list_tasks(&conn, all)?,
+                None => None,
             };
+            let statuses = (!statuses.is_empty()).then_some(statuses.as_slice());
+            let tasks = gtd::task_board(&conn, all, entity_id.as_deref(), statuses, now)?;
             if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&tasks)?);
             } else if tasks.is_empty() {
-                println!("no tasks — accept a commitment in review, or add via kg_upsert");
+                println!("no matching tasks");
             } else {
                 let st = style();
                 for t in tasks {
                     let mut extra = Vec::new();
+                    if t.now {
+                        extra.push("now".into());
+                    }
                     if let Some(d) = &t.due_at {
                         extra.push(format!("due {}", &d[..10.min(d.len())]));
                     }
@@ -3184,6 +3287,9 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                             format!("  {}", extra.join(" · "))
                         })
                     );
+                    if let Some(notes) = t.notes {
+                        println!("          {notes}");
+                    }
                 }
             }
         }
