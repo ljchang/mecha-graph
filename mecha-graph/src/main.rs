@@ -704,7 +704,7 @@ enum Command {
         /// Maximum closes, oldest clock first
         #[arg(long, default_value_t = expiry::DEFAULT_LIMIT)]
         limit: usize,
-        /// Reopen one run's expiries unless a live claim has replaced them
+        /// Reopen one run's expiries unless a live replacement or dispute blocks them
         #[arg(long, value_name = "RUN-ID", conflicts_with_all = ["apply", "limit"])]
         undo: Option<String>,
     },

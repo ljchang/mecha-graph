@@ -51,6 +51,34 @@ impl Fixture {
         uid
     }
 
+    fn edge(&self, predicate: &str, object: &str) -> String {
+        fact::assert_fact(
+            &self.conn,
+            "kilnfixture",
+            predicate,
+            Some(object),
+            None,
+            "hidden edge",
+            Some(1),
+            None,
+            0.8,
+            "llm",
+        )
+        .unwrap()
+    }
+
+    fn expired_edge(&self, predicate: &str) -> (String, String) {
+        let uid = self.edge(predicate, "clayfixture");
+        self.conn
+            .execute("UPDATE fact SET tier='shadow' WHERE uid=?1", [&uid])
+            .unwrap();
+        self.age(100);
+        let (report, run) = expiry::sweep(&self.conn, true, expiry::DEFAULT_LIMIT).unwrap();
+        assert_eq!(report.closed, 1);
+        assert!(!self.live(&uid));
+        (uid, run.unwrap())
+    }
+
     fn age(&self, days: i64) {
         self.conn
             .execute_batch(&format!(
@@ -464,6 +492,77 @@ fn valid_time_close_keeps_history_and_reassertion_gets_a_clean_trail() {
 }
 
 #[test]
+fn undo_refuses_a_different_live_object_on_a_single_valued_predicate() {
+    let f = Fixture::new();
+    let (old, run) = f.expired_edge("works_at");
+    let new = f.edge("works_at", "glazefixture");
+    let r = f.json(&["expire", "--undo", &run, "--json"]);
+    assert_eq!(r, json!({"reopened":0, "conflicts":1, "unchanged":0}));
+    assert!(!f.live(&old) && f.live(&new));
+    let live: i64 = f
+        .conn
+        .query_row("SELECT count(*) FROM fact_current", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live, 1);
+    assert!(fact::live_contradictions(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn undo_allows_a_different_live_object_on_a_many_valued_predicate() {
+    let f = Fixture::new();
+    let (old, run) = f.expired_edge("works_on");
+    let new = f.edge("works_on", "glazefixture");
+    let r = f.json(&["expire", "--undo", &run, "--json"]);
+    assert_eq!(r, json!({"reopened":1, "conflicts":0, "unchanged":0}));
+    assert!(f.live(&old) && f.live(&new));
+}
+
+#[test]
+fn undo_refuses_a_live_denial_even_for_a_different_object() {
+    let f = Fixture::new();
+    let (old, run) = f.expired_edge("works_on");
+    // detect_denial keys on subject and predicate alone.
+    let denial = fact::assert_negative_fact(
+        &f.conn,
+        "kilnfixture",
+        "works_on",
+        Some("glazefixture"),
+        None,
+        "hidden denial",
+        Some(2),
+        0.8,
+        "llm",
+    )
+    .unwrap();
+    let r = f.json(&["expire", "--undo", &run, "--json"]);
+    assert_eq!(r, json!({"reopened":0, "conflicts":1, "unchanged":0}));
+    assert!(!f.live(&old) && f.live(&denial));
+    fact::close_valid_time(&f.conn, &denial, None).unwrap();
+    assert_eq!(f.json(&["expire", "--undo", &run, "--json"])["reopened"], 1);
+}
+
+#[test]
+fn undo_respects_disputes_recorded_while_closed() {
+    let f = Fixture::new();
+    let (old, run) = f.expired_edge("works_on");
+    f.conn
+        .execute(
+            "INSERT INTO fact_candidate(payload) VALUES (?1)",
+            [json!({"precheck_contradicts":"hidden edge"}).to_string()],
+        )
+        .unwrap();
+    let undo = || f.json(&["expire", "--undo", &run, "--json"]);
+    assert_eq!(undo()["conflicts"], 1);
+    f.conn
+        .execute_batch("UPDATE fact_candidate SET status='rejected'")
+        .unwrap();
+    let id = fact::get_fact_by_uid(&f.conn, &old).unwrap().unwrap().id;
+    fact::record_observation(&f.conn, id, None, "disputed", "gossip:tier1", None).unwrap();
+    assert_eq!(undo()["conflicts"], 1);
+    assert!(!f.live(&old));
+}
+
+#[test]
 fn undo_is_run_scoped_refuses_replacements_and_cannot_reverse_a_later_close() {
     let f = Fixture::new();
     let a = f.shadow_claim("a", "llm", 1);
@@ -474,7 +573,12 @@ fn undo_is_run_scoped_refuses_replacements_and_cannot_reverse_a_later_close() {
     assert!(out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     let run = stderr.trim().split_once("--undo ").unwrap().1;
-    assert!(!String::from_utf8(out.stdout).unwrap().contains(run));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["run_id"], run);
+    for private in ["hiddenstatement", "kilnfixture", &a, &b, &c] {
+        assert!(!stdout.contains(private));
+    }
     let replacement = f.claim("a", "llm", 2);
     fact::invalidate_never_true(&f.conn, &c).unwrap();
     let undo = || f.json(&["expire", "--undo", run, "--json"]);
@@ -584,5 +688,38 @@ fn unreadable_sighting_time_cannot_be_mistaken_for_no_recent_support() {
         .unwrap();
     let out = f.run(&["expire", "--apply"]);
     assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "unreadable expiry clock (sighting_age) for fact {unknown}"
+        )),
+        "{stderr}"
+    );
     assert!(f.live(&old) && f.live(&unknown));
+}
+
+#[test]
+fn missing_measurement_names_the_fact_on_stderr_only() {
+    let f = Fixture::new();
+    let uid = f.shadow_claim("glaze", "llm", 1);
+    f.age(100);
+    // A duplicate scan row has no measurement left after the first consumes it.
+    f.conn
+        .execute_batch(
+            "DROP VIEW fact_current;
+             CREATE VIEW fact_current AS SELECT * FROM fact UNION ALL SELECT * FROM fact;",
+        )
+        .unwrap();
+    let out = f.run(&["expire", "--apply", "--json"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "evidence_off: missing fact measurement for fact {uid}"
+        )),
+        "{stderr}"
+    );
+    assert!(f.live(&uid));
 }

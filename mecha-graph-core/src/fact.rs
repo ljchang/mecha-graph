@@ -1292,12 +1292,13 @@ pub fn live_contradictions(conn: &Connection) -> Result<Vec<(String, String, i64
     let mut stmt = conn.prepare(
         "SELECT subject_id, predicate, COUNT(*) c FROM fact_current
          WHERE object_id IS NOT NULL
-           AND predicate IN ('works_at', 'located_in', 'assigned_to', 'pursued_via', 'has_role')
+           AND predicate IN (SELECT value FROM json_each(?1))
          GROUP BY subject_id, predicate
          HAVING COUNT(DISTINCT object_id) > 1",
     )?;
+    let predicates = serde_json::to_string(crate::precheck::SINGLE_VALUED)?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([predicates], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows)
 }

@@ -394,8 +394,9 @@ events commit together. As with decay, the existing FTS and vector rows
 stay in place and live reads filter them out. A later assertion starts
 a separate fact with its own evidence trail.
 
-Undo clears `valid_to` only for a closure still owned by that run and
-only if the claim has no live replacement. It logs `expiry_undone` for
+Undo clears `valid_to` only for a closure still owned by that run.
+It counts a live replacement or any dispute the sweep would protect as
+a conflict and leaves that fact closed. It logs `expiry_undone` for
 each reopened fact and `expiry_undo_run` for the totals. Ledger order
 distinguishes runs even in the same second. Undo leaves the clock alone.
 `evidence` counts facts still closed by expiry by their tier at closure.

@@ -142,8 +142,7 @@ fn is_restatement(
         && cand_words <= fact_words
 }
 
-/// Predicates where two different live objects are a contradiction (§11.5) —
-/// keep in sync with `fact::live_contradictions`.
+/// Predicates where two different live objects are a contradiction (§11.5).
 pub(crate) const SINGLE_VALUED: &[&str] = &[
     "works_at",
     "located_in",

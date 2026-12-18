@@ -114,7 +114,7 @@ default database. See docs/ARCHITECTURE.md, "Boundaries".
 | Command | What it does |
 |---|---|
 | `expire [--limit N] [--apply]` | Preview unsupported shadow facts in an existing graph. Apply closes the oldest clocks first, up to 500 by default. Nightly runs the preview only. |
-| `expire --undo <run-id>` | Reopen facts still closed by that run. A live replacement blocks reopening and counts as a conflict. |
+| `expire --undo <run-id>` | Reopen facts still closed by that run. A live replacement or an open dispute blocks reopening and counts as a conflict. |
 | `decay` | Re-derive every co-occurrence belief; close the ones whose statistic collapsed (valid time only — decay is not error), refresh drifted numbers, alarm on input-set collapse. Nightly. |
 | `verify` | The deterministic verifier tier: dereference a claim's provenance and report what the rows actually say. A lexical miss is residue for a model to judge — never a refutation by itself. |
 | `probe-targets` | Rank entities by demand × slot-gaps × staleness (SQL only). Feeds the gossip harness. |
@@ -139,12 +139,13 @@ mecha-graph expire --undo "$RUN_ID"
 
 The preview opens the graph read-only. Use the same `--db` for all
 three commands if you selected a database. If apply closes any facts, it
-prints the undo command on stderr. Use its run id for `RUN_ID`. If nothing
-closes, apply records no run and prints no undo command. Both `--text` and
-`--json` keep stdout free of fact text, names and ids. Undo writes
-immediately. It skips later closures and
-invalidations and reports live conflicts separately. Reopened facts keep
-their old clocks and can qualify for expiry again.
+prints the undo command on stderr and includes the same random `run_id`
+in the JSON report. Use that id for `RUN_ID`. Previews and applies that
+close nothing omit `run_id` and print no undo command. Both `--text` and
+`--json` keep stdout free of fact text, names and fact UIDs. Undo writes
+immediately. It skips later closures and invalidations and reports
+conflicts separately. Reopened facts keep their old clocks and can
+qualify for expiry again.
 
 Accepted (`reviewed`) facts never expire by time, regardless of evidence
 tier. Only shadow facts can lapse. Unknown acceptance values count as
@@ -161,6 +162,7 @@ counts reviewed facts that match none of the earlier protections.
 The report counts all eligible facts before the cap by evidence tier,
 acceptance, the 15 most common predicates and
 elapsed days (90 to under 180, 180 to under 365, and 365 or more).
+`by_tier.confirmed` is always zero because Confirmed facts are protected.
 The `by_acceptance` object keeps its three fields for consistency.
 `reviewed` stays at zero and both `shadow` and `total` equal `eligible`.
 `remaining` counts eligible facts left live. `within_limit` is what an

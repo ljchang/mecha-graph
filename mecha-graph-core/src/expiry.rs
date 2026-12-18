@@ -69,6 +69,8 @@ impl Protected {
 
 #[derive(Default, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub scanned: usize,
     pub eligible: usize,
     pub limit: usize,
@@ -88,7 +90,25 @@ pub struct Report {
 // flag_shown is a history of displays, with no resolution bit. Reconstruct
 // the open pairs from live rows as flags.rs does. Precheck stores only the
 // other statement, so protect every exact match while the proposal is open.
-// A disputed observation has no separate resolution on a still-live row.
+// Only positives can expire. As in detect_denial, a live negative contests
+// the whole subject and predicate, regardless of object.
+const DISPUTED: &str = "
+    (EXISTS (SELECT 1 FROM fact_observation o WHERE o.fact_id=f.id AND o.kind='disputed')
+     OR f.statement IN (
+        SELECT json_extract(payload,'$.precheck_contradicts') FROM fact_candidate
+        WHERE status='proposed' AND json_extract(payload,'$.precheck_contradicts') IS NOT NULL)
+     OR (f.subject_id,f.predicate) IN (
+        SELECT subject_id,predicate FROM fact WHERE polarity='negative'
+          AND valid_to IS NULL AND invalidated_at IS NULL))";
+
+// Compare with a live peer so this also works while f is still closed.
+// ?2 is precheck::SINGLE_VALUED in both the scan and the guarded reopen.
+const CONFLICTING_OBJECT: &str = "
+    EXISTS (SELECT 1 FROM fact_current peer
+            WHERE f.object_id IS NOT NULL AND f.predicate IN (SELECT value FROM json_each(?2))
+              AND peer.subject_id=f.subject_id AND peer.predicate=f.predicate
+              AND peer.object_id<>f.object_id)";
+
 fn scan_sql() -> String {
     format!(
         "SELECT f.id, f.uid, f.predicate, COALESCE(f.extractor,'') AS extractor,
@@ -103,17 +123,7 @@ fn scan_sql() -> String {
           END
           FROM fact_observation o JOIN episode e ON e.id=o.episode_id
           WHERE o.fact_id=f.id AND {observation} AND {sighting}) AS sighting_age,
-         (EXISTS (SELECT 1 FROM fact_observation o WHERE o.fact_id=f.id AND o.kind='disputed')
-          OR f.statement IN (
-             SELECT json_extract(payload,'$.precheck_contradicts') FROM fact_candidate
-             WHERE status='proposed' AND json_extract(payload,'$.precheck_contradicts') IS NOT NULL)
-          OR (f.subject_id,f.predicate) IN (
-             SELECT subject_id,predicate FROM fact WHERE polarity='negative'
-               AND valid_to IS NULL AND invalidated_at IS NULL)
-          OR (f.object_id IS NOT NULL AND (f.subject_id,f.predicate) IN (
-             SELECT subject_id,predicate FROM fact_current
-             WHERE object_id IS NOT NULL AND predicate IN (SELECT value FROM json_each(?2))
-             GROUP BY subject_id,predicate HAVING COUNT(DISTINCT object_id)>1))) AS disputed
+         ({DISPUTED} OR {CONFLICTING_OBJECT}) AS disputed
          FROM fact_current f
          LEFT JOIN retrieval_touch t ON t.kind='fact' AND t.ref_id=f.uid",
         observation = trust::SIGHTING_OBSERVATION,
@@ -158,9 +168,14 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
         // Match Fact::is_shadow, including unknown acceptance values.
         let shadow: bool = row.get("shadow")?;
         let id = row.get("id")?;
+        let uid: String = row.get("uid")?;
         let tier = measures
             .remove(&id)
-            .ok_or_else(|| Error::Other("evidence_off: missing fact measurement".into()))?
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "evidence_off: missing fact measurement for fact {uid}"
+                ))
+            })?
             .support
             .tier;
 
@@ -176,8 +191,9 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
 
         // The youngest age corresponds to the latest clock start.
         let elapsed = |column: &str| -> Result<i64> {
-            row.get::<_, Option<i64>>(column)?
-                .ok_or_else(|| Error::Other(format!("unreadable expiry clock ({column})")))
+            row.get::<_, Option<i64>>(column)?.ok_or_else(|| {
+                Error::Other(format!("unreadable expiry clock ({column}) for fact {uid}"))
+            })
         };
         let support_age = elapsed("ingested_age")?.min(elapsed("sighting_age")?);
         let age = support_age.min(elapsed("retrieval_age")?);
@@ -198,12 +214,7 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
         *report.by_predicate.entry(predicate).or_default() += 1;
         report.by_acceptance.add(shadow);
         report.by_tier.add(tier);
-        due.push(Due {
-            age,
-            id,
-            uid: row.get("uid")?,
-            tier,
-        });
+        due.push(Due { age, id, uid, tier });
     }
 
     let mut predicates: Vec<_> = report.by_predicate.into_iter().collect();
@@ -239,6 +250,7 @@ pub fn sweep(conn: &Connection, apply: bool, limit: usize) -> Result<(Report, Op
         report.closed += 1;
     }
     report.remaining -= report.closed;
+    report.run_id = Some(run.clone());
     ledger::log_event(
         &tx,
         "expiry_run",
@@ -310,15 +322,30 @@ pub fn undo(conn: &Connection, run: &str) -> Result<UndoReport> {
         )
         .optional()?
         .ok_or_else(|| Error::Other("unknown expiry run".into()))?;
-    let uids = tx
-        .prepare(&format!("SELECT uid FROM ({ACTIVE}) WHERE run_id=?1"))?
-        .query_map([run], |r| r.get::<_, String>(0))?
+    // Denials, proposals and observations don't change as we reopen positives.
+    // Check those in bulk, but check live positive peers at each update.
+    let candidates = tx
+        .prepare(&format!(
+            "SELECT f.uid, {DISPUTED} FROM ({ACTIVE}) a
+             JOIN fact f ON f.uid=a.uid WHERE a.run_id=?1"
+        ))?
+        .query_map([run], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut report = UndoReport {
-        unchanged: closed.saturating_sub(uids.len()),
+        unchanged: closed.saturating_sub(candidates.len()),
         ..Default::default()
     };
-    for uid in uids {
+    let predicates = serde_json::to_string(precheck::SINGLE_VALUED)?;
+    let mut reopen = tx.prepare(&format!(
+        "UPDATE fact AS f SET valid_to=NULL WHERE f.uid=?1 AND NOT {CONFLICTING_OBJECT}"
+    ))?;
+    for (uid, disputed) in candidates {
+        if disputed {
+            report.conflicts += 1;
+            continue;
+        }
         let f = fact::get_fact_by_uid(&tx, &uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         // idx_fact_live also forbids two node edges even if they carry
         // different incidental literal values.
@@ -327,7 +354,7 @@ pub fn undo(conn: &Connection, run: &str) -> Result<UndoReport> {
         } else {
             f.object_value.as_deref()
         };
-        if fact::live_claim(
+        let replaced = fact::live_claim(
             &tx,
             &f.subject_id,
             &f.predicate,
@@ -335,12 +362,11 @@ pub fn undo(conn: &Connection, run: &str) -> Result<UndoReport> {
             value,
             &f.polarity,
         )?
-        .is_some()
-        {
+        .is_some();
+        if replaced || reopen.execute([&uid, &predicates])? == 0 {
             report.conflicts += 1;
             continue;
         }
-        tx.execute("UPDATE fact SET valid_to=NULL WHERE uid=?1", [&uid])?;
         ledger::log_event(
             &tx,
             "expiry_undone",
@@ -349,6 +375,7 @@ pub fn undo(conn: &Connection, run: &str) -> Result<UndoReport> {
         )?;
         report.reopened += 1;
     }
+    drop(reopen);
     ledger::log_event(
         &tx,
         "expiry_undo_run",
