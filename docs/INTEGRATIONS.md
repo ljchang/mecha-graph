@@ -57,9 +57,10 @@ mecha-graph source test reflect-open
 mecha-graph source sync reflect-open
 ```
 
-Only one `reflect-open` source can be enabled: notes are keyed by their id
-or their path inside the folder, so a second folder would overwrite the
-first one's notes. With two enabled, sync fails both and reads neither.
+Only one `reflect-open` source can be configured: notes are keyed by their
+id or their path inside the folder, so a second folder would overwrite the
+first one's notes. `source add` refuses a second. If the config file holds
+two, enabled or not, sync fails both and reads neither.
 
 A **separate timer** runs `git pull`. Mecha-graph only reads the local
 folder. It never writes, moves or deletes anything there, even with
@@ -107,8 +108,8 @@ runs `reflect-process` to promote structured notes.
   UTF-8 is skipped and counted as unreadable; a file sync could not read
   is not also reported as gone. A day file not named `YYYY-MM-DD.md`, and
   a folder inside `daily/`, are counted as misplaced. Only the folder
-  itself, `daily/` or `notes/` failing to open, or the folder holding
-  neither, fails the sync. Of two files carrying one `id`, the first by path is the note
+  itself, `daily/` or `notes/` failing to open or being a symlink, or the
+  folder holding neither, fails the sync. Of two files carrying one `id`, the first by path is the note
   and the other is counted. A leading `---` block that is not a YAML
   mapping is the note's own text, so the whole file is the body and the
   note is known by its path.

@@ -5029,6 +5029,18 @@ reject: it was never true (retracted; the class learns)"
                         )));
                     }
                     let name = name.unwrap_or_else(|| kind.clone());
+                    if kind == "reflect-open" {
+                        if let Some(other) = config
+                            .sources
+                            .iter()
+                            .find(|(n, c)| c.kind == "reflect-open" && **n != name)
+                        {
+                            return Err(mecha_graph_core::Error::Other(format!(
+                                "source '{}' already reads a notes folder; only one can, because notes are keyed by id or by path inside the folder — `source rm {}` first",
+                                other.0, other.0
+                            )));
+                        }
+                    }
                     let mut settings = std::collections::BTreeMap::new();
                     let mut set = |k: &str, v: Option<String>| {
                         if let Some(v) = v {
@@ -5091,14 +5103,15 @@ reject: it was never true (retracted; the class learns)"
                     }
                     // Notes are keyed by their id or their path inside the
                     // folder, so two folders would overwrite each other's notes.
+                    // A disabled one counts: a sync by name reads it.
                     let folders = config
                         .sources
                         .values()
-                        .filter(|c| c.enabled && c.kind == "reflect-open")
+                        .filter(|c| c.kind == "reflect-open")
                         .count();
                     for (n, cfg) in targets {
                         if cfg.kind == "reflect-open" && folders > 1 {
-                            println!("{n}: FAILED — {folders} reflect-open sources are enabled; only one notes folder can be read, disable the others");
+                            println!("{n}: FAILED — {folders} reflect-open sources are configured; only one notes folder can be read, remove the others with `source rm`");
                             continue;
                         }
                         match integrations::sync_source(&conn, &n, &cfg, full) {

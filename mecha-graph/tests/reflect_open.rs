@@ -582,27 +582,65 @@ fn a_second_notes_folder_is_refused_and_overwrites_nothing() {
     s.write("notes/Kiln.md", "# Kiln\nFirst studio");
     s.add();
     s.sync();
-    let other = s.temp.path().join("other/notes");
-    fs::create_dir_all(&other).unwrap();
-    fs::write(other.join("Kiln.md"), "# Kiln\nSecond studio").unwrap();
-    s.source(&[
+    let other = s.temp.path().join("other");
+    fs::create_dir_all(other.join("notes")).unwrap();
+    fs::write(other.join("notes/Kiln.md"), "# Kiln\nSecond studio").unwrap();
+    let add = s.run(&[
         "add",
         "reflect-open",
         "--name",
         "second",
         "--dir",
-        other.parent().unwrap().to_str().unwrap(),
+        other.to_str().unwrap(),
     ]);
-    let output = s.run(&["sync"]);
-    let log = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        log.matches("FAILED — 2 reflect-open sources are enabled")
-            .count(),
-        2,
-        "{log}"
-    );
+    assert!(!add.status.success());
+    assert!(String::from_utf8_lossy(&add.stderr).contains("already reads a notes folder"));
+
+    // One written into the config by hand, disabled as the old advice said:
+    // a sync by name would still read it, so neither is read.
+    let config = s.temp.path().join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "\n[sources.second]\nkind = \"reflect-open\"\nenabled = false\ndir = \"{}\"\n",
+        other.display()
+    ));
+    fs::write(&config, text).unwrap();
+    for name in ["second", "reflect-open"] {
+        let output = s.run(&["sync", name]);
+        let log = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            log.contains("FAILED — 2 reflect-open sources are configured"),
+            "{log}"
+        );
+    }
     assert_eq!(
         get(&s.db(), "path:notes/Kiln.md").body,
         "# Kiln\nFirst studio"
+    );
+}
+
+#[test]
+fn a_linked_daily_or_notes_directory_fails_the_sync() {
+    // Counted as one skipped link, a whole half of the folder would stop
+    // importing while the test and the nightly both read clean.
+    let s = Studio::new();
+    s.write("notes/Kiln.md", "# Kiln");
+    let real = s.temp.path().join("elsewhere");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("2026-11-04.md"), "Fired the kiln").unwrap();
+    std::os::unix::fs::symlink(&real, s.root.join("daily")).unwrap();
+    fs::write(
+        s.temp.path().join("config.toml"),
+        format!(
+            "[sources.studio]\nkind='reflect-open'\ndir='{}'\n",
+            s.root.display()
+        ),
+    )
+    .unwrap();
+    let test = s.run(&["test", "studio"]);
+    let out = String::from_utf8(test.stdout).unwrap();
+    assert!(
+        out.contains("FAIL") && out.contains("daily/ is a symlink"),
+        "{out}"
     );
 }

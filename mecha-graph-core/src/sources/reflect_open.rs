@@ -175,7 +175,12 @@ impl Scan {
                 }
             };
             let ty = FileType::from_raw_mode(stat.st_mode);
-            if ty.is_symlink() {
+            if ty.is_symlink() && root && matches!(name, "daily" | "notes") {
+                // Half the folder would stop importing with nothing said.
+                return Err(Error::Other(format!(
+                    "{name}/ is a symlink; the reader does not follow links, so make it a real directory"
+                )));
+            } else if ty.is_symlink() {
                 self.summary.symlinks += 1;
             } else if ty.is_dir() {
                 if name.starts_with('.') {
