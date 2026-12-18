@@ -471,6 +471,27 @@ fn an_adopted_note_is_not_sent_back_through_extraction() {
     assert!(s.sync().contains("1 adopted"));
     assert_eq!(get(&conn, "path:notes/Kiln.md").id, old);
     assert_eq!(count(&conn, "SELECT count(*) FROM extract_state"), 1);
+    // One edited since the export is adopted and read again in the same sync.
+    let edited = seed(&conn, "bowl-notes", "# Bowl\n\nThrown on Monday");
+    conn.execute(
+        "INSERT INTO extract_state(episode_id) VALUES (?1)",
+        [edited],
+    )
+    .unwrap();
+    s.write(
+        "notes/Bowl.md",
+        "# Bowl\nThrown on Monday, trimmed on Tuesday\n",
+    );
+    assert!(s.sync().contains("1 adopted"));
+    assert_eq!(get(&conn, "path:notes/Bowl.md").id, edited);
+    assert_eq!(
+        count(
+            &conn,
+            &format!("SELECT count(*) FROM extract_state WHERE episode_id={edited}")
+        ),
+        0
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM extract_state"), 1);
     // A real edit afterwards is read again.
     s.write("notes/Kiln.md", "# Kiln\nSecond firing\n");
     s.sync();

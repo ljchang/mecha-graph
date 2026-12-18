@@ -150,7 +150,8 @@ impl Scan {
             let entry = entry.map_err(io::Error::from)?;
             let Ok(name) = entry.file_name().to_str() else {
                 // It can never be keyed, so the count is its only trace.
-                if !root && entry.file_name().to_bytes().ends_with(b".md") {
+                // A note, or a folder whose notes would all go unseen.
+                if !root {
                     let lossy = entry.file_name().to_string_lossy().into_owned();
                     self.summary
                         .unread(&relative.join(lossy), "name is not UTF-8");
@@ -574,6 +575,8 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
     let mut daily_changes = 0;
     for note in scan.files {
         let mut adopted = false;
+        // Adopted and saying the same thing, spacing aside.
+        let mut same_words = false;
         let mut ep = if let Some(date) = &note.date {
             // The zip importer prefixes dates. Reuse those rows and honor
             // either spelling of a deleted day.
@@ -615,6 +618,12 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
                     if moved == 1 {
                         time = existing.times.get(old).cloned();
                         adopted = true;
+                        let before: String = conn.query_row(
+                            "SELECT body FROM episode WHERE source='reflect.note' AND source_id=?1",
+                            [&note.key],
+                            |r| r.get(0),
+                        )?;
+                        same_words = before.split_whitespace().eq(note.body().split_whitespace());
                     }
                 }
             }
@@ -652,9 +661,11 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
             }
             // An adopted note was already read by the extractor in its
             // exported form. Re-reading every one because the new app wrote
-            // the same note slightly differently would refill the queue with
-            // what it already holds; a later edit re-reads it as usual.
-            IngestOutcome::Updated if adopted => {}
+            // the same words with different spacing would refill the queue
+            // with what it already holds. One edited since the export says
+            // something new and is read again, here or never: after this
+            // its hash matches.
+            IngestOutcome::Updated if adopted && same_words => {}
             IngestOutcome::Updated => {
                 conn.execute("DELETE FROM extract_state WHERE episode_id=?1", [id])?;
             }

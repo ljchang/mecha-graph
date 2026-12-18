@@ -97,8 +97,10 @@ runs `reflect-process` to promote structured notes.
   with that title allow adoption. The episode keeps its identity and original time as its key
   changes. No match or an ambiguous match creates a new episode.
   Tombstoned keys stay deleted.
-- An adopted note keeps its extraction state: the same note written
-  slightly differently by another app is not read by the extractor again.
+- An adopted note keeps its extraction state when it says the same words,
+  spacing aside: the same note written slightly differently by another app
+  is not read by the extractor again. One whose words changed since the
+  export is read again.
   A later edit is.
 - An empty file, a whitespace-only file and a note that is only front
   matter make no episode and are counted as empty.
