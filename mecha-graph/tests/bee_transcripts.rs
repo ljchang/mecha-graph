@@ -394,6 +394,35 @@ fn tool_fault_stops_retries_and_never_charges_the_conversation() {
     }
 }
 
+#[test]
+fn a_backlog_of_nothing_but_refusals_still_ages() {
+    // Three conversations the tool refuses and nothing else left to retry.
+    // The pass asks about a conversation it already holds: served, so the
+    // refusals are charged and the backlog can retire with no standing alert;
+    // not served, so the tool is at fault and nobody is charged.
+    let fixture = fixture();
+    let dir = fixture.path();
+    backlog(dir);
+    for id in [119, 120, 121] {
+        fs::write(dir.join(format!("gone-{id}")), "").unwrap();
+    }
+    sync(dir, false);
+    let log = sync(dir, false);
+    assert!(!log.contains("Bee tool failed"), "{log}");
+    assert_eq!(
+        [119, 120, 121].map(|id| mark_of(dir, &id.to_string())),
+        [
+            ("pending".into(), 2),
+            ("pending".into(), 2),
+            ("pending".into(), 1)
+        ]
+    );
+    fs::write(dir.join("transcript-fault"), "").unwrap();
+    let log = sync(dir, false);
+    assert!(log.contains("Bee tool failed: exit status: 1"), "{log}");
+    assert_eq!(mark_of(dir, "121"), ("pending".into(), 1));
+}
+
 fn mark_of(dir: &Path, source_id: &str) -> (String, i64) {
     let conn = db::open(&dir.join("graph.db")).unwrap();
     conn.query_row(

@@ -519,16 +519,35 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
         tool_answered = true;
         refusals_in_a_row = 0;
     }
-    if report.bee_tool_fault.is_none() {
-        // This pass runs only after the listing succeeded with the same tool
-        // and login. A refusal is therefore the conversation's own unless a
-        // run of them, with no answer for anyone, says the endpoint is down.
-        if !tool_answered && refused.len() >= REFUSALS_BEFORE_STOP {
-            report.bee_tool_fault = last_refusal;
-        } else {
+    if report.bee_tool_fault.is_none() && !refused.is_empty() {
+        // Nobody answered, so ask about a conversation known to exist: the
+        // newest one whose speech is already stored. If the tool serves it,
+        // the refusals belong to the conversations and each is charged a try.
+        // If it does not, or there is none to ask about, the tool is at fault
+        // and nobody is charged. Unknown is never read as a working tool.
+        if !tool_answered {
+            let control: Option<String> = conn
+                .query_row(
+                    "SELECT source_id FROM episode e
+                     WHERE source = 'bee.conversation' AND source_ref IS NULL
+                       AND EXISTS (SELECT 1 FROM episode_utterance WHERE episode_id = e.id)
+                     ORDER BY occurred_at DESC, id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(known) = control {
+                let probe =
+                    conversation("get", &known).and_then(|item| fetch_speech(&known, &item, None));
+                tool_answered = !matches!(probe, Err(SpeechError::Tool(_)));
+            }
+        }
+        if tool_answered {
             for (id, uid) in &refused {
                 count_try(*id, uid, None)?;
             }
+        } else {
+            report.bee_tool_fault = last_refusal;
         }
     }
     // Include the whole backlog, even when a tool fault cut the loop short.

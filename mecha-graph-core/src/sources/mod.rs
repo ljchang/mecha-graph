@@ -203,14 +203,6 @@ pub fn ingest_with(
             IngestOutcome::Tombstoned => unreachable!("handled above"),
         }
 
-        if ep.source == "bee.conversation" {
-            match ep.meta.as_ref().and_then(|m| m["transcript"].as_str()) {
-                Some("pending") => report.transcripts_pending += 1,
-                Some("missing") => report.transcripts_missing += 1,
-                _ => {}
-            }
-        }
-
         let ep_uid: String = conn.query_row(
             "SELECT uid FROM episode WHERE id = ?1",
             params![episode_id],

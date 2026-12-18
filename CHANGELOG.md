@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   speech. Summary edits can update the body without backfilling old speech.
   `source sync` rotates up to 20 retries per Bee stream and retires missing
   transcripts after five tries or pending ones after 30. Use `--retry-absent`
-  to reopen them. A tool that cannot start, or that refuses three
-  conversations in a row and answers for none, pauses retries without using
-  a try; a refused conversation is otherwise passed over and charged a try. Nightly alerts flag failed
+  to reopen them. A tool that cannot start, or that refuses every
+  conversation asked of it including one already stored, pauses retries
+  without using a try; a refused conversation is otherwise passed over and
+  charged a try. `verify` reads a transcript episode's utterances as well
+  as its summary. Nightly alerts flag failed
   sources, tool failures, missing transcripts and absent stream reports.
 - `mecha-graph expire` previews unsupported shadow facts after 90 days for
   Unverified or 365 days for Repeated. New support or retrieval restarts

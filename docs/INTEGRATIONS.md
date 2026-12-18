@@ -88,10 +88,12 @@ need zero config.
   retries for that sync without using a try. A non-zero exit is ambiguous:
   the tool exits the same way for a conversation that no longer exists as
   for a lost login. Such a conversation moves to the back of the queue and
-  the pass goes on. The pass runs only after the listing succeeded, so a
-  refusal counts as a `missing` try for that conversation. The exception is
-  three refusals in a row with no answer for any conversation: the pass
-  stops, no try is used, and the sync reports a tool failure. Ingest reads
+  the pass goes on, stopping after three refusals in a row. If the tool
+  answered for any conversation in the pass, each refusal counts as a try
+  for its conversation. If it answered for none, the pass asks about the
+  newest conversation whose speech is already stored: served, the refusals
+  count as tries; refused as well, or with no such conversation to ask
+  about, no try is used and the sync reports a tool failure. Ingest reads
   the same signal more strictly: a conversation just listed exists, so a
   non-zero exit while fetching its speech is taken as a tool failure at
   once, and the rest of that sync's new conversations are marked `missing`

@@ -495,6 +495,9 @@ matching speech with its speaker. An empty needle cannot match, and a
 citation with no matching utterance contributes no quote, even if the
 summary is short or contains the claim. `trust::measure_facts` still
 counts the episode as one source of support.
+`verify::check` reads the same utterances beside the body when it looks
+for the sought term, so a fact taken from speech is not reported as
+residue because the summary words it differently.
 Search requires an explicit opt-in for private excerpts. Historical
 reads show support on file today.
 
