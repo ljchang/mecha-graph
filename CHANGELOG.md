@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every task now keeps a log: one line when it is created and one each
+  time its status moves, written in the same step as the change.
+  `mecha-graph task-log [task]` prints it. `kg_task_create` and
+  `kg_task_update` accept `actor` and `surface` words from the calling
+  program, stored as that caller's claim; the tools' schemas do not
+  list them. Schema 31.
 - Fact search, entity lists and boot memory now rank by evidence.
   Shadow facts get an additional 0.8 multiplier so strong matches can
   still earn review. Accepted facts rank higher at equal relevance and

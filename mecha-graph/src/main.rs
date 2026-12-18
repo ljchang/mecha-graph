@@ -920,6 +920,12 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
+    /// Print a task's log: when it was created and each time its status
+    /// moved, oldest first. With no task, every task's lines
+    TaskLog {
+        /// The task's node id, e.g. 'task-1a2b3c4d'
+        task: Option<String>,
+    },
     /// Place a task in the owner's manual order (lower sorts first); with no
     /// position, print where it is; `--clear` takes it back out. The owner's
     /// lane only: a board drag calls this, and it is deliberately not on
@@ -2416,12 +2422,18 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             )?;
             for id in ids {
                 // Commitment candidates materialize a Task; plain ones a fact.
-                match mecha_graph_core::extract::accept_commitment(&conn, id) {
-                    Ok(task_id) => println!("#{id} accepted → task {task_id}"),
-                    Err(_) => match fact::accept_candidate_opts(&conn, id, create_subjects, true) {
+                // Asked first, so a commitment that fails says why, and is
+                // not retried as a fact it never was.
+                if mecha_graph_core::extract::is_commitment(&conn, id)? {
+                    match mecha_graph_core::extract::accept_commitment(&conn, id) {
+                        Ok(task_id) => println!("#{id} accepted → task {task_id}"),
+                        Err(e) => println!("#{id} FAILED: {e}"),
+                    }
+                } else {
+                    match fact::accept_candidate_opts(&conn, id, create_subjects, true) {
                         Ok(uid) => println!("#{id} accepted → fact {uid}"),
                         Err(e) => println!("#{id} FAILED: {e}"),
-                    },
+                    }
                 }
             }
         }
@@ -2762,6 +2774,43 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("survey only; --apply --include-plausible detaches every row above");
             } else {
                 println!("survey only; --apply detaches the slips (--include-plausible the rest)");
+            }
+        }
+        Command::TaskLog { task } => {
+            let events = gtd::task_events(&conn, task.as_deref())?;
+            // No lines and no such task is a wrong id, and says so. A task
+            // that was retyped or deleted still answers with its lines.
+            if let Some(id) = task.as_deref().filter(|_| events.is_empty()) {
+                if !gtd::is_task(&conn, id)? {
+                    return Err(mecha_graph_core::Error::Other(format!(
+                        "{id} is not a task and has no log lines"
+                    )));
+                }
+            }
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else if events.is_empty() {
+                // Empty is not "never moved": a task from before the log
+                // has no line until its next move.
+                match task.as_deref() {
+                    Some(id) => println!(
+                        "{id} has no lines: it was created before the log and has not moved since"
+                    ),
+                    None => println!("the log is empty: no task has been created or moved yet"),
+                }
+            } else {
+                for e in &events {
+                    println!(
+                        "{}  {}  {:<8} {} -> {}  by {} via {}",
+                        e.at,
+                        e.task_id,
+                        e.kind,
+                        e.from.as_deref().unwrap_or("-"),
+                        e.to,
+                        e.actor.as_deref().unwrap_or("-"),
+                        e.surface.as_deref().unwrap_or("-"),
+                    );
+                }
             }
         }
         Command::TaskPosition { task, position, clear } => {

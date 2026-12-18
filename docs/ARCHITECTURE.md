@@ -505,6 +505,40 @@ landed here. What the opt-in changes, and what it does not:
   did not export it, and silently reverting to the direct write is the
   failure the opt-in exists to prevent.
 
+**Every task keeps a log of its moves** (`task_event`, schema 31). The
+board row says where a task is now; the log says how it got there: one
+line when the task is created and one each time its status changes
+(`gtd::TaskEvent`). It exists so the time a task spends in each status
+can be read, which nothing recorded before and which cannot be rebuilt
+for the time before the table.
+
+- **The line is written by the writer, in the same savepoint as the
+  change.** `gtd::set_task_status_by` is the one writer of a task's
+  status and `gtd::create_task_by` and extraction's commitment path are
+  the two creators, so no surface can make a move the log does not see,
+  and a move whose line cannot be written does not happen: extraction's
+  whole accept is one savepoint too. A test reads every source file of
+  the three crates and counts the SQL that writes a board row, so a new
+  writer fails it.
+- **A call that leaves the status where it was writes nothing.**
+- **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
+  as given and NULL when the caller said nothing. The MCP tools take them
+  as optional arguments that their schemas do not list (a schema is what
+  a model reads, and these are for the calling program) and fall back to
+  `mcp` for the surface; the TUI
+  writes `graph-tui` on its direct route; extraction writes `extract`. A
+  close or reopen the TUI hands to mecha arrives through `kg_task_update`,
+  and reads `mcp` with no actor until mecha passes the words on. A caller on the MCP
+  surface can say anything, so `actor` is never evidence that the owner
+  acted. Each word is one short plain label, so the log cannot carry
+  text.
+- **The log holds ids, status words and times.** It has no foreign key to
+  the task: a task that is retyped or deleted keeps its lines and gets no
+  closing one, and a task merged into another keeps its lines under its
+  old id, which `node_redirect` maps to the kept node.
+- **Core still knows nothing about any agent.** The words are free labels
+  to it.
+
 **Extraction's holds** (2026-09-28, the owner's choice after a nightly
 extraction undid a model switch). With `[llm] holds_dir =
 "~/.mecha/holds"`, `extract` holds mecha's router one episode at a time,
