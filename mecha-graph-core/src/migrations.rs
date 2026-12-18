@@ -1317,7 +1317,10 @@ ALTER TABLE fact_candidate ADD COLUMN accepted_by_ladder INTEGER NOT NULL DEFAUL
 /// and cannot be rebuilt for the time before this table.
 ///
 /// No foreign key to the task on purpose. A task that is retyped or deleted
-/// keeps its lines, which hold ids and status words only. `actor` and
+/// keeps its lines, which hold ids and status words only. So does a task
+/// merged into another: its lines stay under the id they were written
+/// under, which `node_redirect` maps to the kept node, so a reader that
+/// wants one history for the pair follows the redirect. `actor` and
 /// `surface` are what the caller said (`gtd::Who`), NULL when it said
 /// nothing. A task that existed before this migration has no `created`
 /// line; its first line is its first later move.

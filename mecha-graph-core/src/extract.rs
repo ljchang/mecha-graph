@@ -794,7 +794,27 @@ pub fn charged_episodes(conn: &Connection) -> Result<Vec<(String, String, String
 
 /// Accept a commitment candidate: materialize Task node + task_detail +
 /// waiting_on/originated_in facts (§6's payoff graph shape).
+///
+/// **All of it or none of it.** The node, the board row, its log line, the
+/// facts and the candidate's verdict are one savepoint. Without it a write
+/// that failed part-way left a task on the board whose candidate was still
+/// pending, and a caller that then accepted the candidate as a plain fact
+/// reported success over it.
 pub fn accept_commitment(conn: &Connection, candidate_id: i64) -> Result<String> {
+    conn.execute_batch("SAVEPOINT accept_commitment")?;
+    match accept_commitment_writes(conn, candidate_id) {
+        Ok(task_id) => {
+            conn.execute_batch("RELEASE accept_commitment")?;
+            Ok(task_id)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO accept_commitment; RELEASE accept_commitment");
+            Err(e)
+        }
+    }
+}
+
+fn accept_commitment_writes(conn: &Connection, candidate_id: i64) -> Result<String> {
     use rusqlite::OptionalExtension;
     let row: Option<(String, Option<i64>)> = conn
         .query_row(
@@ -1094,6 +1114,40 @@ mod tests {
         let facts = fact::facts_for_node(&conn, &task_id, 10, crate::trust::Quotes::Omit).unwrap();
         assert!(facts.iter().any(|f| f.predicate == "waiting_on"));
         assert!(facts.iter().any(|f| f.predicate == "originated_in"));
+    }
+
+    /// An accept that fails part-way leaves nothing: no task, no board row
+    /// and a candidate still pending. Here the failing write is the task's
+    /// log line, the last thing added to this path.
+    #[test]
+    fn an_accept_that_cannot_log_the_task_leaves_no_task_behind() {
+        let conn = open_memory().unwrap();
+        insert_commitment(&conn, "send pilot data", "proposed", None);
+        conn.execute_batch(
+            "CREATE TRIGGER no_log BEFORE INSERT ON task_event BEGIN
+                 SELECT RAISE(ABORT, 'the log is closed');
+             END;",
+        )
+        .unwrap();
+        assert!(accept_commitment(&conn, 1).is_err());
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM task_detail"), 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM nodes WHERE node_type = 'task'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM fact_candidate WHERE status = 'proposed'"),
+            1
+        );
+
+        conn.execute_batch("DROP TRIGGER no_log").unwrap();
+        let task_id = accept_commitment(&conn, 1).unwrap();
+        let events = crate::gtd::task_events(&conn, Some(&task_id)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, crate::gtd::EVENT_CREATED);
+        assert_eq!(events[0].to, "waiting");
+        assert_eq!(events[0].surface.as_deref(), Some("extract"));
     }
 
     fn plain_episode(source: &str, sid: &str, at: &str) -> crate::episode::Episode {

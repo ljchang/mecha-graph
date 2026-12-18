@@ -516,8 +516,10 @@ for the time before the table.
   change.** `gtd::set_task_status_by` is the one writer of a task's
   status and `gtd::create_task_by` and extraction's commitment path are
   the two creators, so no surface can make a move the log does not see,
-  and a move whose line cannot be written does not happen. A test counts
-  the SQL that writes a board row, so a new writer fails it.
+  and a move whose line cannot be written does not happen: extraction's
+  whole accept is one savepoint too. A test reads every source file of
+  the three crates and counts the SQL that writes a board row, so a new
+  writer fails it.
 - **A call that leaves the status where it was writes nothing.**
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
   as given and NULL when the caller said nothing. The MCP tools take them
@@ -528,7 +530,8 @@ for the time before the table.
   text.
 - **The log holds ids, status words and times.** It has no foreign key to
   the task: a task that is retyped or deleted keeps its lines and gets no
-  closing one.
+  closing one, and a task merged into another keeps its lines under its
+  old id, which `node_redirect` maps to the kept node.
 - **Core still knows nothing about any agent.** The words are free labels
   to it.
 

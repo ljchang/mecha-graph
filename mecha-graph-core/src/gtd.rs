@@ -5559,39 +5559,74 @@ mod position_tests {
 
     /// Every writer of a board row's status is one this log covers. A new
     /// `INSERT INTO task_detail` or `SET status` on it, outside the writers
-    /// counted here, is a move the log would never see.
+    /// counted here, is a move the log would never see. Every `.rs` file of
+    /// every crate in the workspace is read, up to its test module.
     #[test]
     fn no_writer_of_a_board_status_sits_outside_the_log() {
-        let code = |src: &str| src.split("#[cfg(test)]").next().unwrap().to_string();
-        let sources = [
-            ("gtd.rs", code(include_str!("gtd.rs"))),
-            ("extract.rs", code(include_str!("extract.rs"))),
-            ("graph.rs", code(include_str!("graph.rs"))),
-            ("fact.rs", code(include_str!("fact.rs"))),
-            ("episode.rs", code(include_str!("episode.rs"))),
-            ("linkers.rs", code(include_str!("linkers.rs"))),
-        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut files = Vec::new();
+        for krate in ["mecha-graph-core", "mecha-graph", "mecha-graph-mcp"] {
+            walk(&workspace.join(krate).join("src"), &mut files);
+        }
+        files.sort();
+        assert!(files.len() > 30, "the walk found {} files", files.len());
+        let sources: Vec<(String, String)> = files
+            .iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                // A file's own tests write board rows by hand, on purpose.
+                let code = text
+                    .split("\n#[cfg(test)]\nmod ")
+                    .next()
+                    .unwrap()
+                    .to_string();
+                let name = path
+                    .strip_prefix(workspace)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (name, code)
+            })
+            .collect();
         let count = |needle: &str| -> Vec<(&str, usize)> {
             sources
                 .iter()
-                .map(|(name, src)| (*name, src.matches(needle).count()))
+                .map(|(name, src)| (name.as_str(), src.matches(needle).count()))
                 .filter(|(_, n)| *n > 0)
                 .collect()
         };
         assert_eq!(
-            count("INSERT INTO task_detail"),
-            vec![("gtd.rs", 1), ("extract.rs", 1)],
+            count("INTO task_detail"),
+            vec![
+                ("mecha-graph-core/src/extract.rs", 1),
+                ("mecha-graph-core/src/gtd.rs", 1)
+            ],
             "a new creator of board rows must call record_task_created"
         );
         assert_eq!(
             count("UPDATE task_detail SET status"),
-            vec![("gtd.rs", 1)],
+            vec![("mecha-graph-core/src/gtd.rs", 1)],
             "a new writer of a task's status must go through set_task_status_by"
         );
         assert_eq!(
-            sources[1].1.matches("record_task_created").count(),
-            1,
-            "extract.rs creates a board row and must log it"
+            count("record_task_created("),
+            vec![
+                ("mecha-graph-core/src/extract.rs", 1),
+                ("mecha-graph-core/src/gtd.rs", 2)
+            ],
+            "each creator logs the creation once (gtd.rs also defines it)"
         );
     }
 }

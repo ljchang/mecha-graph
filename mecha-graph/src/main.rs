@@ -2772,12 +2772,26 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         }
         Command::TaskLog { task } => {
             let events = gtd::task_events(&conn, task.as_deref())?;
+            // No lines and no such task is a wrong id, and says so. A task
+            // that was retyped or deleted still answers with its lines.
+            if let Some(id) = task.as_deref().filter(|_| events.is_empty()) {
+                if !gtd::is_task(&conn, id)? {
+                    return Err(mecha_graph_core::Error::Other(format!(
+                        "{id} is not a task and has no log lines"
+                    )));
+                }
+            }
             if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&events)?);
             } else if events.is_empty() {
-                // Empty is not "never changed": a task from before the log
+                // Empty is not "never moved": a task from before the log
                 // has no line until its next move.
-                println!("no lines (the log starts when this build first ran)");
+                match task.as_deref() {
+                    Some(id) => println!(
+                        "{id} has no lines: it was created before the log and has not moved since"
+                    ),
+                    None => println!("the log is empty: no task has been created or moved yet"),
+                }
             } else {
                 for e in &events {
                     println!(
