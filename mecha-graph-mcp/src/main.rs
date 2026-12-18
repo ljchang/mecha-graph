@@ -259,8 +259,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
-                    "actor": { "type": "string", "description": "Set by the calling program, never by a model: who it says made this change, as one plain word (for example 'owner' or 'run'). Recorded on the task's log as a claim, not as proof. Leave it out." },
-                    "surface": { "type": "string", "description": "Set by the calling program, never by a model: the door the change came through, as one plain word. Left out, the log says 'mcp'." },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
                     "project": { "type": "string", "description": "Parent, by name or node id — must resolve to exactly one existing node of a container type (project, goal, area, topic, org…); never a task, person, agent, place, event, event_series, document or artifact" },
                     "context": { "type": "string", "description": "GTD context tag, e.g. '@email', '@lab'" },
@@ -295,8 +293,6 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
                     "status": { "type": "string", "enum": ["next", "inbox", "scheduled", "waiting", "done", "dropped"] },
-                    "actor": { "type": "string", "description": "Set by the calling program, never by a model: who it says made this change, as one plain word (for example 'owner' or 'run'). Recorded on the task's log as a claim, not as proof. Leave it out." },
-                    "surface": { "type": "string", "description": "Set by the calling program, never by a model: the door the change came through, as one plain word. Left out, the log says 'mcp'." },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
                     "defer": { "type": "string", "description": "Hide until this date; \"\" clears" },
                     "context": { "type": "string", "description": "New context tag; \"\" clears" },
@@ -1371,6 +1367,11 @@ const TASK_SURFACE: &str = "mcp";
 /// `actor` and `surface` off a task tool's arguments, checked before the
 /// first write (`gtd::Who`). Both are the caller's claim. `surface` falls
 /// back to [`TASK_SURFACE`], which this server does know.
+///
+/// **Neither is in the tools' input schema, on purpose.** They are for the
+/// program that calls the tool (mecha's `tasks set`), and a schema is what
+/// a model reads: listing them would invite every model to say who it is.
+/// A model that sends one anyway is still only making a claim.
 fn who_args(args: &Value) -> mecha_graph_core::Result<(Option<String>, String)> {
     let word = |key: &str| -> mecha_graph_core::Result<Option<String>> {
         match args.get(key) {
@@ -2177,6 +2178,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(extracted, 0, "a fresh agent episode awaits extraction");
+    }
+
+    /// The words are for the calling program, so the schema a model reads
+    /// does not offer them.
+    #[test]
+    fn the_task_tools_do_not_offer_a_model_the_log_words() {
+        let listed = tool_definitions().to_string();
+        assert!(listed.contains("kg_task_update"), "the list is the tools'");
+        for word in ["\"actor\"", "\"surface\""] {
+            assert!(!listed.contains(word), "{word} is in a tool's schema");
+        }
     }
 
     /// A change through the task tools is logged under this server's door,

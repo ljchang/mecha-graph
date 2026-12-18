@@ -523,7 +523,9 @@ for the time before the table.
 - **A call that leaves the status where it was writes nothing.**
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
   as given and NULL when the caller said nothing. The MCP tools take them
-  as optional arguments and fall back to `mcp` for the surface; the TUI
+  as optional arguments that their schemas do not list (a schema is what
+  a model reads, and these are for the calling program) and fall back to
+  `mcp` for the surface; the TUI
   writes `graph-tui` on its direct route; extraction writes `extract`. A
   close or reopen the TUI hands to mecha arrives through `kg_task_update`,
   and reads `mcp` with no actor until mecha passes the words on. A caller on the MCP
