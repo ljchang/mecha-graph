@@ -3002,13 +3002,14 @@ fn handle_gtd(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph_co
     match key {
         KeyCode::Char('j') | KeyCode::Down => move_sel(&mut app.gtd.list, app.gtd.items.len(), 1),
         KeyCode::Char('k') | KeyCode::Up => move_sel(&mut app.gtd.list, app.gtd.items.len(), -1),
+        KeyCode::Char('W') => set_status(app, "working")?,
         KeyCode::Char('n') => set_status(app, "next")?,
         KeyCode::Char('i') => set_status(app, "inbox")?,
         KeyCode::Char('w') => set_status(app, "waiting")?,
         KeyCode::Char('s') => set_status(app, "scheduled")?,
         KeyCode::Char('d') => set_status(app, "done")?,
         KeyCode::Char('x') => set_status(app, "dropped")?,
-        // Space walks the active statuses (next → inbox → scheduled → waiting).
+        // Space walks the open statuses in board order.
         KeyCode::Char(' ') => {
             let next = app
                 .gtd
@@ -3016,9 +3017,15 @@ fn handle_gtd(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph_co
                 .selected()
                 .and_then(|i| app.gtd.items.get(i))
                 .map(|t| {
-                    let active = &gtd::TASK_STATUSES[..4];
-                    let cur = active.iter().position(|s| *s == t.status).unwrap_or(0);
-                    active[(cur + 1) % active.len()]
+                    let mut active = gtd::TASK_STATUSES
+                        .iter()
+                        .copied()
+                        .take_while(|s| *s != "done");
+                    if active.any(|s| s == t.status) {
+                        active.next().unwrap_or(gtd::TASK_STATUSES[0])
+                    } else {
+                        "inbox"
+                    }
                 });
             if let Some(status) = next {
                 set_status(app, status)?;
@@ -4440,16 +4447,20 @@ fn draw_gtd(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|t| {
             let status_style = match t.status.as_str() {
+                "working" => Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
                 "next" => Style::default().fg(Color::Green),
                 "inbox" => Style::default().fg(Color::Yellow),
                 "waiting" => Style::default().fg(Color::Magenta),
                 "scheduled" => Style::default().fg(Color::Blue),
                 _ => Style::default().fg(Color::DarkGray),
             };
-            let mut spans = vec![
-                Span::styled(format!("{:<9} ", t.status), status_style),
-                Span::raw(t.name.chars().take(56).collect::<String>()),
-            ];
+            let mut spans = vec![Span::styled(format!("{:<9} ", t.status), status_style)];
+            if t.now {
+                spans.push(Span::styled("now ", Style::default().fg(Color::Yellow)));
+            }
+            spans.push(Span::raw(t.name.chars().take(56).collect::<String>()));
             if let Some(due) = &t.due_at {
                 let due_short = &due[..10.min(due.len())];
                 let overdue = t.status != "done" && *due < today;
@@ -4516,7 +4527,7 @@ fn draw_gtd(f: &mut Frame, app: &mut App, area: Rect) {
         .filter(|t| t.completed_at.is_none())
         .count();
     let title = format!(
-        " tasks ({open} open{}) — a add · e schedule · n/i/w/s/d/x status · Space cycle · z closed · Enter page ",
+        " tasks ({open} open{}) — a add · e schedule · W working · n/i/w/s/d/x status · Space cycle · z closed · Enter page ",
         if app.gtd.show_closed {
             format!(", {} closed", app.gtd.items.len() - open)
         } else {
@@ -4553,6 +4564,24 @@ fn draw_stats(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_has_a_key_and_a_place_in_the_open_cycle() {
+        let conn = mecha_graph_core::db::open_memory().unwrap();
+        gtd::create_task(&conn, "Check gauge", None, None, None).unwrap();
+        let mut app = new_app(conn, Default::default());
+        app.reload_gtd().unwrap();
+        app.gtd.list.select(Some(0));
+        for (key, status) in [
+            ('W', "working"),
+            (' ', "next"),
+            ('w', "waiting"),
+            (' ', "working"),
+        ] {
+            handle_gtd(&mut app, KeyCode::Char(key), KeyModifiers::NONE).unwrap();
+            assert_eq!(app.gtd.items[0].status, status);
+        }
+    }
 
     #[test]
     fn aggregate_detail_puts_metadata_on_the_next_line() {

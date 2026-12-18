@@ -242,11 +242,13 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (next, inbox, scheduled, waiting), then by due date. Each task carries its status, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should Ada do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (working, next, inbox, scheduled, waiting), then by due date. Each task carries its status, notes, now flag, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should I do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "include_closed": { "type": "boolean", "description": "Also return done/dropped tasks (default false)" },
+                    "statuses": { "type": "array", "items": { "type": "string", "enum": gtd::TASK_STATUSES }, "description": "Narrow the board to these statuses. Closed tasks still require include_closed." },
+                    "now": { "type": "boolean", "description": "Only tasks with this now flag" },
                     "entity": { "type": "string", "description": "Only tasks associated with this person, project or topic, by name or node id. Unions three associations: `about` (what the task concerns — survives completion), `waiting_on` (who currently holds the ball — cleared when the task closes) and `assigned_to`, plus tasks whose parent project IS this node. An unknown name is an error, not an empty list." }
                 }
             }
@@ -254,11 +256,14 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_create",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
-            "description": "Capture a task. Lands in 'inbox' status — captured, not yet committed to — mirroring manual capture in the TUI. Direct write, no review queue: a task the user asked for is an instruction, not an inference about the world (same rule that lets kind=alias land directly in kg_upsert). Check kg_task_list first so the board does not collect duplicates. `project` names the parent — any container node (project, goal, area, topic, org…) by name or node id (the `project_id` a task row carries): an unknown name is an error, not an implicit node; a name matching several nodes is refused with their ids; and a task, person, agent, place, event, event_series, document or artifact is never a parent.",
+            "description": "Capture a task. Defaults to 'inbox'. Direct write, no review queue: a task the user asked for is an instruction, not an inference about the world (same rule that lets kind=alias land directly in kg_upsert). Check kg_task_list first so the board does not collect duplicates. `project` names the parent — any container node (project, goal, area, topic, org…) by name or node id (the `project_id` a task row carries): an unknown name is an error, not an implicit node; a name matching several nodes is refused with their ids; and a task, person, agent, place, event, event_series, document or artifact is never a parent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
+                    "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
+                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit to leave unchanged, null or an empty string to clear. Starts no work." },
+                    "now": { "type": "boolean", "description": "The owner's now flag" },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
                     "project": { "type": "string", "description": "Parent, by name or node id — must resolve to exactly one existing node of a container type (project, goal, area, topic, org…); never a task, person, agent, place, event, event_series, document or artifact" },
                     "context": { "type": "string", "description": "GTD context tag, e.g. '@email', '@lab'" },
@@ -287,12 +292,14 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_update",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
-            "description": "Move a task through its lifecycle (status: next|inbox|scheduled|waiting|done|dropped) and/or edit its scheduling. 'done'/'dropped' stamp completed_at; reopening clears it. For due/defer/context/waiting_on: omit the field to leave it untouched, pass \"\" to clear it. waiting_on names who currently has the ball and must already exist in the graph. Takes the task's node_id from kg_task_list.",
+            "description": "Change a task's status, notes, now flag or schedule. 'done'/'dropped' stamp completed_at; reopening clears it. For due/defer/context/waiting_on: omit the field to leave it untouched, pass \"\" to clear it. waiting_on names who currently has the ball and must already exist in the graph. Takes the task's node_id from kg_task_list.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
-                    "status": { "type": "string", "enum": ["next", "inbox", "scheduled", "waiting", "done", "dropped"] },
+                    "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
+                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit to leave unchanged, null or an empty string to clear. Starts no work." },
+                    "now": { "type": "boolean", "description": "The owner's now flag" },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
                     "defer": { "type": "string", "description": "Hide until this date; \"\" clears" },
                     "context": { "type": "string", "description": "New context tag; \"\" clears" },
@@ -1293,6 +1300,7 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         .is_some_and(|d| d < today && t.completed_at.is_none());
     json!({
         "id": t.node_id, "name": t.name, "status": t.status,
+        "notes": t.notes, "now": t.now,
         "due_at": t.due_at, "defer_until": t.defer_until,
         "context": t.context_tag, "project": t.project,
         // The parent's node id beside its name — the pointer a consumer
@@ -1314,6 +1322,32 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         // consumer reads (found in review of #30 — they stopped at the struct).
         "created_at": t.created_at, "position": t.position,
         "overdue": overdue
+    })
+}
+
+fn now_arg(args: &Value) -> mecha_graph_core::Result<Option<bool>> {
+    match args.get("now") {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        _ => Err(mecha_graph_core::Error::Other(
+            "`now` must be a boolean".into(),
+        )),
+    }
+}
+
+fn task_fields(args: &Value) -> mecha_graph_core::Result<gtd::TaskFields<'_>> {
+    let status = scalar_arg(args, "status")?;
+    if let Some(s) = status {
+        gtd::validate_status(s)?;
+    }
+    let notes = match args.get("notes") {
+        Some(Value::Null) => Some(""),
+        _ => scalar_arg(args, "notes")?,
+    };
+    Ok(gtd::TaskFields {
+        status,
+        notes,
+        now: now_arg(args)?,
     })
 }
 
@@ -1348,10 +1382,16 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
         }
         None => (None, None),
     };
-    let tasks = match &entity {
-        Some(node) => gtd::tasks_for_entity(conn, &node.id, include_closed)?,
-        None => gtd::list_tasks(conn, include_closed)?,
-    };
+    let statuses = (!args["statuses"].is_null())
+        .then(|| name_array(args, "statuses"))
+        .transpose()?;
+    let tasks = gtd::task_board(
+        conn,
+        include_closed,
+        entity.as_ref().map(|n| n.id.as_str()),
+        statuses.as_deref(),
+        now_arg(args)?,
+    )?;
     let evidence_off = tasks.iter().any(|t| t.evidence_off);
     let items: Vec<Value> = tasks.iter().map(|t| task_json(t, &today)).collect();
     let mut out = json!({ "v": 1, "items": items, "today": today, "truncated": false });
@@ -1470,14 +1510,17 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         actor: actor.as_deref(),
         surface: Some(surface.as_str()),
     };
-    let task_id =
-        gtd::create_task_by(conn, name, due.as_deref(), parent.as_deref(), context, &who)?;
-    // A second write rather than a sixth positional argument, on the
-    // `set_task_session` shape: the property has its own validating setter,
-    // and `create_task` has a TUI caller that has nothing to say about
-    // provenance. A refused pointer fails the *call*, so the caller learns
-    // its pointer was junk rather than getting a task with the provenance
-    // quietly missing — which is the absence this whole field exists to fix.
+    let fields = task_fields(args).map_err(created_suffix)?;
+    let task_id = gtd::create_task_with_fields(
+        conn,
+        name,
+        due.as_deref(),
+        parent.as_deref(),
+        context,
+        fields,
+        &who,
+    )?;
+    // The pointer was checked before creation so a refusal leaves no task.
     if !args["captured_from"].is_null() {
         gtd::set_task_captured_from(conn, &task_id, Some(&args["captured_from"]))?;
     }
@@ -1612,13 +1655,7 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // Every scalar the writes below read, checked for shape here so a list
     // where a string belongs refuses the call rather than skipping the
     // field and answering `updated`.
-    let status_arg = scalar_arg(args, "status").map_err(changed_nothing)?;
-    // And for value, not only shape: the status write is first, so a
-    // refused one wrote nothing, but its refusal came back without the
-    // clause every other pre-flight refusal carries (found on review).
-    if let Some(s) = status_arg {
-        gtd::validate_status(s).map_err(changed_nothing)?;
-    }
+    let fields = task_fields(args).map_err(changed_nothing)?;
     let context_arg = scalar_arg(args, "context").map_err(changed_nothing)?;
     let waiting_on_arg = scalar_arg(args, "waiting_on").map_err(changed_nothing)?;
     let session_arg = scalar_arg(args, "session").map_err(changed_nothing)?;
@@ -1679,12 +1716,12 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // task — an open `waiting` task that nobody owes. Two ordering fixes for
     // the same field cancelled each other; the invariant on the writer is
     // what actually holds, and this order is what lets it see the truth.
-    if let Some(status) = status_arg {
+    if fields.status.is_some() || fields.now.is_some() || fields.notes.is_some() {
         let who = gtd::Who {
             actor: actor.as_deref(),
             surface: Some(surface.as_str()),
         };
-        gtd::set_task_status_by(conn, task, status, &who)?;
+        gtd::update_task_fields(conn, task, fields, &who)?;
     }
 
     // Absent field → untouched; "" → cleared — the same tri-state
@@ -2244,6 +2281,96 @@ mod tests {
         assert_eq!(items.len(), 1, "a refused create made no task");
         assert_eq!(items[0]["status"], "next");
         assert_eq!(items[0]["due_at"], "2026-08-17");
+    }
+
+    #[test]
+    fn task_fields_round_trip_and_filter() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(&conn, &json!({
+            "name": "Check the gauge", "status": "working", "notes": "  read twice\n", "now": true
+        })).unwrap();
+        let task = &made["task"];
+        assert_eq!(task["status"], "working");
+        assert_eq!(task["notes"], "  read twice\n");
+        assert_eq!(task["now"], true);
+        let other = kg_task_create(&conn, &json!({"name":"Check the latch"})).unwrap();
+        assert!(other["task"]["notes"].is_null());
+        assert_eq!(other["task"]["now"], false);
+        let list = |args| kg_task_list(&conn, &args).unwrap()["items"].clone();
+        assert_eq!(list(json!({})).as_array().unwrap().len(), 2);
+        assert_eq!(list(json!({"now": true})), json!([task]));
+        assert_eq!(list(json!({"now": false})), json!([other["task"]]));
+        let old = ["next", "inbox", "scheduled", "waiting", "done", "dropped"];
+        assert_eq!(list(json!({"statuses": old})), json!([other["task"]]));
+        let edit = kg_task_update(
+            &conn,
+            &json!({
+                "task": made["id"], "status": "next", "notes": null, "now": false
+            }),
+        )
+        .unwrap();
+        assert_eq!(edit["task"]["status"], "next");
+        assert!(edit["task"]["notes"].is_null());
+        assert_eq!(edit["task"]["now"], false);
+        assert_eq!(list(json!({"now":true})), json!([]));
+    }
+
+    #[test]
+    fn task_schemas_offer_the_same_statuses_as_the_board() {
+        let tools = tool_definitions();
+        for name in ["kg_task_create", "kg_task_update", "kg_task_list"] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let props = &tool["inputSchema"]["properties"];
+            assert_eq!(props["now"]["type"], "boolean");
+            if name == "kg_task_list" {
+                assert_eq!(
+                    props["statuses"]["items"]["enum"],
+                    json!(gtd::TASK_STATUSES)
+                );
+            } else {
+                assert_eq!(props["status"]["enum"], json!(gtd::TASK_STATUSES));
+                assert_eq!(props["notes"]["type"], json!(["string", "null"]));
+            }
+        }
+    }
+
+    #[test]
+    fn task_field_errors_precede_writes_and_edits_use_the_status_actor() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(&conn, &json!({"name":"Check latch"})).unwrap();
+        for mut args in [
+            json!({"now":"true"}),
+            json!({"notes":42}),
+            json!({"status":"later"}),
+        ] {
+            args["name"] = json!("Check panel");
+            assert!(kg_task_create(&conn, &args).is_err());
+            args["task"] = made["id"].clone();
+            args["due"] = json!("2030-01-01");
+            assert!(kg_task_update(&conn, &args).is_err());
+        }
+        assert!(kg_task_list(&conn, &json!({"now":1})).is_err());
+        assert!(kg_task_list(&conn, &json!({"statuses":["later"]})).is_err());
+        let board = gtd::list_tasks(&conn, true).unwrap();
+        assert_eq!(board.len(), 1);
+        assert!(board[0].due_at.is_none());
+        kg_task_update(
+            &conn,
+            &json!({"task":made["id"], "status":"working",
+            "notes":"Retest", "now":true, "actor":"agent", "surface":"test"}),
+        )
+        .unwrap();
+        let events = gtd::task_events(&conn, None).unwrap();
+        assert_eq!(events.len(), 4);
+        for e in &events[1..] {
+            assert_eq!(e.actor.as_deref(), Some("agent"));
+            assert_eq!(e.surface.as_deref(), Some("test"));
+        }
     }
 
     #[test]

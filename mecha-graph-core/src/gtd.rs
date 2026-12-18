@@ -7,7 +7,15 @@ use serde::Serialize;
 
 /// Task lifecycle (task_detail.status). Order is the display/cycle order:
 /// actionable first, terminal last.
-pub const TASK_STATUSES: &[&str] = &["next", "inbox", "scheduled", "waiting", "done", "dropped"];
+pub const TASK_STATUSES: &[&str] = &[
+    "working",
+    "next",
+    "inbox",
+    "scheduled",
+    "waiting",
+    "done",
+    "dropped",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskItem {
@@ -16,6 +24,8 @@ pub struct TaskItem {
     pub node_id: String,
     pub name: String,
     pub status: String,
+    pub notes: Option<String>,
+    pub now: bool,
     pub task_type: String,
     pub due_at: Option<String>,
     pub defer_until: Option<String>,
@@ -171,7 +181,7 @@ const FIELD_SEP: char = '\u{1e}';
 /// All tasks, actionable statuses first then by due date. `include_closed`
 /// adds done/dropped (newest completions first within their group).
 pub fn list_tasks(conn: &Connection, include_closed: bool) -> Result<Vec<TaskItem>> {
-    list_tasks_filtered(conn, include_closed, None, None)
+    task_board(conn, include_closed, None, None, None)
 }
 
 /// One task, rendered exactly as the board renders it.
@@ -182,9 +192,11 @@ pub fn list_tasks(conn: &Connection, include_closed: bool) -> Result<Vec<TaskIte
 /// the board. Sharing one renderer is right; sharing it by materialising
 /// everything is not.
 pub fn get_task(conn: &Connection, node_id: &str) -> Result<Option<TaskItem>> {
-    Ok(list_tasks_filtered(conn, true, None, Some(node_id))?
-        .into_iter()
-        .next())
+    Ok(
+        list_tasks_filtered(conn, true, None, Some(node_id), None, None)?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// Every task associated with one entity, open and closed, newest completion
@@ -197,7 +209,22 @@ pub fn tasks_for_entity(
     entity_id: &str,
     include_closed: bool,
 ) -> Result<Vec<TaskItem>> {
-    list_tasks_filtered(conn, include_closed, Some(entity_id), None)
+    task_board(conn, include_closed, Some(entity_id), None, None)
+}
+
+/// An explicit status list narrows the board. Older clients can keep
+/// asking for exactly the statuses they know.
+pub fn task_board(
+    conn: &Connection,
+    include_closed: bool,
+    entity_id: Option<&str>,
+    statuses: Option<&[String]>,
+    now: Option<bool>,
+) -> Result<Vec<TaskItem>> {
+    for status in statuses.unwrap_or_default() {
+        validate_status(status)?;
+    }
+    list_tasks_filtered(conn, include_closed, entity_id, None, statuses, now)
 }
 
 /// The one task query, with the entity filter as a parameter rather than a
@@ -212,6 +239,8 @@ fn list_tasks_filtered(
     include_closed: bool,
     entity_id: Option<&str>,
     only_task: Option<&str>,
+    statuses: Option<&[String]>,
+    now: Option<bool>,
 ) -> Result<Vec<TaskItem>> {
     // The predicate list is interpolated rather than bound because SQLite has
     // no array parameter. It is a private `const` of string literals, never
@@ -224,6 +253,13 @@ fn list_tasks_filtered(
     };
     let predicates = quoted(TASK_ENTITY_PREDICATES);
     let historical = quoted(HISTORICAL_TASK_PREDICATES);
+    let order = TASK_STATUSES
+        .iter()
+        .enumerate()
+        .map(|(i, status)| format!("WHEN '{status}' THEN {i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let statuses = statuses.map(serde_json::to_string).transpose()?;
     let sql = format!(
         "SELECT n.id, n.name, td.status, td.task_type, td.due_at, td.defer_until,
                 td.context_tag, td.completed_at,
@@ -275,10 +311,13 @@ fn list_tasks_filtered(
                 -- A number only: json_extract hands a JSON boolean back as
                 -- 1 or 0, which would read as a real, early placement.
                 CASE WHEN json_type(n.properties, '$.position') IN ('integer', 'real')
-                     THEN json_extract(n.properties, '$.position') END
+                     THEN json_extract(n.properties, '$.position') END,
+                td.notes, td.now
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
+           AND (?4 IS NULL OR td.status IN (SELECT value FROM json_each(?4)))
+           AND (?5 IS NULL OR td.now = ?5)
            AND (?2 IS NULL
                 OR td.parent_id = ?2
                 -- `fact`, not `fact_current`, and the difference is the whole
@@ -320,9 +359,7 @@ fn list_tasks_filtered(
                              AND ef.predicate IN ({predicates})
                              AND (ef.valid_to IS NULL
                                   OR ef.predicate IN ({historical}))))
-         ORDER BY CASE td.status WHEN 'next' THEN 0 WHEN 'inbox' THEN 1
-                                 WHEN 'scheduled' THEN 2 WHEN 'waiting' THEN 3
-                                 WHEN 'done' THEN 4 ELSE 5 END,
+         ORDER BY CASE td.status {order} ELSE 99 END,
                   td.due_at IS NULL, td.due_at ASC,
                   td.completed_at DESC, n.created_at ASC"
     );
@@ -330,8 +367,9 @@ fn list_tasks_filtered(
     // Carry ids inside each packed field so same-named links cannot
     // exchange evidence. Resolve the board in a single batch.
     let mut links = Vec::new();
+    let filters = params![include_closed, entity_id, only_task, statuses, now];
     let mut tasks = stmt
-        .query_map(params![include_closed, entity_id, only_task], |r| {
+        .query_map(filters, |r| {
             let mut unpack = |s: &str| {
                 let (id, name) = s.split_once(FIELD_SEP).unwrap_or(("", s));
                 let (tier, name) = name.split_once(FIELD_SEP).unwrap_or(("", name));
@@ -389,6 +427,8 @@ fn list_tasks_filtered(
                 // makes a hand-edited non-number NULL, i.e. unplaced), so a
                 // type error here is a real one and fails the row.
                 position: r.get(17)?,
+                notes: r.get(18)?,
+                now: r.get(19)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -665,7 +705,37 @@ pub fn create_task_by(
     context_tag: Option<&str>,
     who: &Who,
 ) -> Result<String> {
+    create_task_with_fields(
+        conn,
+        name,
+        due,
+        project_name,
+        context_tag,
+        TaskFields::default(),
+        who,
+    )
+}
+
+/// Omitted fields keep their values. An empty note clears the text.
+#[derive(Clone, Copy, Default)]
+pub struct TaskFields<'a> {
+    pub status: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub now: Option<bool>,
+}
+
+pub fn create_task_with_fields(
+    conn: &Connection,
+    name: &str,
+    due: Option<&str>,
+    project_name: Option<&str>,
+    context_tag: Option<&str>,
+    fields: TaskFields<'_>,
+    who: &Who,
+) -> Result<String> {
     who.validate()?;
+    let status = fields.status.unwrap_or("inbox");
+    validate_status(status)?;
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::Other("task needs a name".into()));
@@ -679,31 +749,77 @@ pub fn create_task_by(
     task.source = "manual".into();
     // One savepoint for the node, its board row and the log line: a task
     // the log never saw created would read as one whose history is lost.
-    conn.execute_batch("SAVEPOINT create_task")?;
-    let result = (|| -> Result<()> {
+    crate::redact::in_savepoint(conn, "create_task", || {
         crate::graph::upsert_node(conn, &task)?;
         conn.execute(
-            "INSERT INTO task_detail (node_id, status, task_type, due_at, context_tag, parent_id)
-             VALUES (?1, 'inbox', 'action', ?2, ?3, ?4)",
+            "INSERT INTO task_detail (node_id, status, task_type, due_at, context_tag, parent_id, completed_at)
+             VALUES (?1, ?5, 'action', ?2, ?3, ?4,
+                     CASE WHEN ?5 IN ('done','dropped') THEN datetime('now') END)",
             params![
                 task_id,
                 due,
                 context_tag.filter(|s| !s.trim().is_empty()),
-                parent_id
+                parent_id,
+                status
             ],
         )?;
-        record_task_created(conn, &task_id, "inbox", who)
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("RELEASE create_task")?;
-            Ok(task_id)
+        record_task_created(conn, &task_id, status, who)?;
+        write_notes_and_now(conn, &task_id, fields, who)?;
+        Ok(task_id)
+    })
+}
+
+/// A combined edit must roll back together if any log line fails.
+pub fn update_task_fields(
+    conn: &Connection,
+    node_id: &str,
+    fields: TaskFields<'_>,
+    who: &Who,
+) -> Result<()> {
+    who.validate()?;
+    crate::redact::in_savepoint(conn, "update_task_fields", || {
+        if let Some(status) = fields.status {
+            set_task_status_by(conn, node_id, status, who)?;
+        } else {
+            require_task(conn, node_id)?;
         }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK TO create_task; RELEASE create_task");
-            Err(e)
+        write_notes_and_now(conn, node_id, fields, who)
+    })
+}
+
+// Both callers hold a savepoint. Compare notes in SQL so neither the old
+// nor the new text ever has to pass through the event writer.
+fn write_notes_and_now(
+    conn: &Connection,
+    node_id: &str,
+    fields: TaskFields<'_>,
+    who: &Who,
+) -> Result<()> {
+    if let Some(notes) = fields.notes {
+        let notes = (!notes.is_empty()).then_some(notes);
+        if conn.execute(
+            "UPDATE task_detail SET notes = ?2 WHERE node_id = ?1 AND notes IS NOT ?2",
+            params![node_id, notes],
+        )? > 0
+        {
+            record_task_event(conn, node_id, EVENT_NOTES, None, "changed", who)?;
         }
     }
+    if let Some(now) = fields.now {
+        if conn.execute(
+            "UPDATE task_detail SET now = ?2 WHERE node_id = ?1 AND now != ?2",
+            params![node_id, now],
+        )? > 0
+        {
+            let (from, to) = if now {
+                ("false", "true")
+            } else {
+                ("true", "false")
+            };
+            record_task_event(conn, node_id, EVENT_NOW, Some(from), to, who)?;
+        }
+    }
+    Ok(())
 }
 
 /// Node types that are never a task's parent. Not a whitelist: `project`,
@@ -2619,6 +2735,9 @@ pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &
 pub const EVENT_CREATED: &str = "created";
 /// A task's status moved from one word to another.
 pub const EVENT_STATUS: &str = "status";
+pub const EVENT_NOTES: &str = "notes";
+pub const EVENT_NOW: &str = "now";
+pub const EVENT_UNKNOWN: &str = "unknown";
 
 /// The longest word [`Who`] carries.
 pub const WHO_WORD_MAX: usize = 40;
@@ -2668,9 +2787,9 @@ impl<'a> Who<'a> {
     }
 }
 
-/// One line of a task's log: it was created, or its status moved.
+/// One line of a task's log. Notes leave only a change marker.
 ///
-/// Holds ids, status words and a time, and nothing a task says. A task that
+/// Holds ids, short labels and a time, and nothing a task says. A task that
 /// stops being a task (a retype, a deleted node) keeps its lines and gets no
 /// closing one: a log whose last line is open and whose task has no board
 /// row is that case.
@@ -2678,12 +2797,11 @@ impl<'a> Who<'a> {
 pub struct TaskEvent {
     pub id: i64,
     pub task_id: String,
-    /// [`EVENT_CREATED`] or [`EVENT_STATUS`]; a word a newer build wrote is
-    /// handed back as written.
+    /// An unrecognized event from a newer writer reads as [`EVENT_UNKNOWN`].
     pub kind: String,
-    /// The status left. `None` on a creation.
+    /// Previous status or flag value, when applicable.
     pub from: Option<String>,
-    /// The status entered.
+    /// New status, flag value or the word `changed`.
     pub to: String,
     /// UTC, `YYYY-MM-DD HH:MM:SS`, as the board's other stamps are.
     pub at: String,
@@ -2729,12 +2847,30 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
           ORDER BY id",
     )?;
     let rows = stmt.query_map(params![task_id], |r| {
+        let kind: String = r.get(2)?;
+        let words: &[&str] = match kind.as_str() {
+            EVENT_CREATED | EVENT_STATUS => TASK_STATUSES,
+            EVENT_NOTES => &["changed"],
+            EVENT_NOW => &["false", "true"],
+            _ => &[],
+        };
+        let read_word = |word: String| {
+            if words.contains(&word.as_str()) {
+                word
+            } else {
+                EVENT_UNKNOWN.to_owned()
+            }
+        };
         Ok(TaskEvent {
             id: r.get(0)?,
             task_id: r.get(1)?,
-            kind: r.get(2)?,
-            from: r.get(3)?,
-            to: r.get(4)?,
+            kind: if words.is_empty() {
+                EVENT_UNKNOWN.to_owned()
+            } else {
+                kind
+            },
+            from: r.get::<_, Option<String>>(3)?.map(read_word),
+            to: read_word(r.get(4)?),
             at: r.get(5)?,
             actor: r.get(6)?,
             surface: r.get(7)?,
@@ -5557,6 +5693,138 @@ mod position_tests {
         assert_eq!(log_of(&conn, &id).len(), 2);
     }
 
+    #[test]
+    fn working_is_open_and_logs_both_moves() {
+        let conn = db::open_memory().unwrap();
+        let first = create_task(&conn, "Count tiles", None, None, None).unwrap();
+        let second = create_task(&conn, "Cut tiles", None, None, None).unwrap();
+        set_task_status(&conn, &second, "next").unwrap();
+        set_task_status(&conn, &first, "done").unwrap();
+        set_task_status(&conn, &first, "working").unwrap();
+        let board = list_tasks(&conn, false).unwrap();
+        assert_eq!(board[0].node_id, first);
+        assert!(board[0].completed_at.is_none());
+        assert_eq!(board[1].node_id, second);
+        set_task_status(&conn, &first, "waiting").unwrap();
+        assert_eq!(
+            &log_of(&conn, &first)[2..],
+            &[
+                ("status".into(), Some("done".into()), "working".into()),
+                ("status".into(), Some("working".into()), "waiting".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_and_now_log_only_changes_and_never_store_the_text_in_the_log() {
+        let conn = db::open_memory().unwrap();
+        let id = create_task(&conn, "Check valve", None, None, None).unwrap();
+        let who = Who {
+            actor: Some("operator"),
+            surface: Some("board"),
+        };
+        let edit = |notes, now| {
+            update_task_fields(
+                &conn,
+                &id,
+                TaskFields {
+                    status: None,
+                    notes,
+                    now,
+                },
+                &who,
+            )
+            .unwrap()
+        };
+        edit(Some("first marker"), Some(true));
+        edit(Some("first marker"), Some(true));
+        edit(Some("second marker"), None);
+        edit(None, Some(false));
+        assert_eq!(
+            get_task(&conn, &id).unwrap().unwrap().notes.as_deref(),
+            Some("second marker")
+        );
+        edit(Some(""), None);
+        let mut stmt = conn
+            .prepare("SELECT * FROM task_event ORDER BY id")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut changes = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..row.as_ref().column_count() {
+                if let rusqlite::types::ValueRef::Text(text) = row.get_ref(i).unwrap() {
+                    assert!(!String::from_utf8_lossy(text).contains("marker"));
+                }
+            }
+            let kind: String = row.get("kind").unwrap();
+            if kind != EVENT_CREATED {
+                assert_eq!(row.get::<_, String>("actor").unwrap(), "operator");
+                assert_eq!(row.get::<_, String>("surface").unwrap(), "board");
+                assert!(!row.get::<_, String>("at").unwrap().is_empty());
+                let from: Option<String> = row.get("from_status").unwrap();
+                let to: String = row.get("to_status").unwrap();
+                changes.push(format!("{kind} {} {to}", from.as_deref().unwrap_or("-")));
+            }
+        }
+        assert_eq!(
+            changes,
+            [
+                "notes - changed",
+                "now false true",
+                "notes - changed",
+                "now true false",
+                "notes - changed"
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_flag_log_rolls_back_the_whole_edit_or_creation() {
+        let conn = db::open_memory().unwrap();
+        let id = create_task(&conn, "Check valve", None, None, None).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_flag BEFORE INSERT ON task_event
+            WHEN NEW.kind = 'now' BEGIN SELECT RAISE(ABORT, 'closed'); END;",
+        )
+        .unwrap();
+        let fields = TaskFields {
+            status: Some("working"),
+            notes: Some("Read twice"),
+            now: Some(true),
+        };
+        assert!(update_task_fields(&conn, &id, fields, &Who::default()).is_err());
+        assert!(create_task_with_fields(
+            &conn,
+            "Check tap",
+            None,
+            None,
+            None,
+            fields,
+            &Who::default()
+        )
+        .is_err());
+        let board = list_tasks(&conn, true).unwrap();
+        assert_eq!(board.len(), 1);
+        assert_eq!(board[0].status, "inbox");
+        assert_eq!(board[0].notes, None);
+        assert!(!board[0].now);
+        assert_eq!(task_events(&conn, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn future_task_event_words_load_as_unknown() {
+        let conn = db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO task_event (task_id, kind, to_status) VALUES
+            ('t', 'future', 'later'), ('t', 'status', 'later')",
+        )
+        .unwrap();
+        let events = task_events(&conn, None).unwrap();
+        assert_eq!(events[0].kind, EVENT_UNKNOWN);
+        assert_eq!(events[1].kind, EVENT_STATUS);
+        assert_eq!(events[1].to, EVENT_UNKNOWN);
+    }
+
     /// Every writer of a board row's status is one this log covers. A new
     /// `INSERT INTO task_detail` or `SET status` on it, outside the writers
     /// counted here, is a move the log would never see. Every `.rs` file of
@@ -5620,6 +5888,13 @@ mod position_tests {
             vec![("mecha-graph-core/src/gtd.rs", 1)],
             "a new writer of a task's status must go through set_task_status_by"
         );
+        for field in ["notes", "now"] {
+            assert_eq!(
+                count(&format!("UPDATE task_detail SET {field}")),
+                vec![("mecha-graph-core/src/gtd.rs", 1)],
+                "a new writer of {field} must log the change"
+            );
+        }
         assert_eq!(
             count("record_task_created("),
             vec![

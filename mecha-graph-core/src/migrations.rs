@@ -167,6 +167,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_event",
         sql: V031_TASK_EVENT,
     },
+    Migration {
+        version: 33,
+        name: "task_fields",
+        sql: V033_TASK_FIELDS,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1338,9 +1343,30 @@ CREATE TABLE IF NOT EXISTS task_event (
 CREATE INDEX IF NOT EXISTS idx_task_event_task ON task_event(task_id, id);
 "#;
 
+const V033_TASK_FIELDS: &str = r#"
+ALTER TABLE task_detail ADD COLUMN notes TEXT;
+ALTER TABLE task_detail ADD COLUMN now INTEGER NOT NULL DEFAULT 0 CHECK (now IN (0, 1));
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_fields_preserve_the_v031_board_and_log() {
+        crate::db::register_vec_extension();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        apply_migrations(&conn, &MIGRATIONS[..31]).unwrap();
+        let id = crate::gtd::create_task(&conn, "Count tiles", None, None, None).unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        let task = crate::gtd::get_task(&conn, &id).unwrap().unwrap();
+        assert_eq!(task.status, "inbox");
+        assert_eq!(task.notes, None);
+        assert!(!task.now);
+        assert_eq!(crate::gtd::task_events(&conn, Some(&id)).unwrap().len(), 1);
+    }
 
     #[test]
     fn affiliation_migrates_fresh_and_v028_stores_once() {

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tasks gain the open `working` status, optional owner notes and a `now`
+  flag (schema 33). `task-create`, `task-update` and the MCP task tools
+  read and write them. `tasks` and `kg_task_list` filter by status and
+  flag. The board's `W` key moves a task to `working`. The log records
+  flag and note changes without copying note text.
 - `mecha-graph expire` previews unsupported shadow facts after 90 days for
   Unverified or 365 days for Repeated. New support or retrieval restarts
   the clock. Accepted (`reviewed`) facts and facts with Confirmed evidence

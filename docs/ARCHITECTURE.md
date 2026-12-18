@@ -574,24 +574,33 @@ landed here. What the opt-in changes, and what it does not:
   did not export it, and silently reverting to the direct write is the
   failure the opt-in exists to prevent.
 
-**Every task keeps a log of its moves** (`task_event`, schema 31). The
-board row says where a task is now; the log says how it got there: one
-line when the task is created and one each time its status changes
-(`gtd::TaskEvent`). It exists so the time a task spends in each status
-can be read, which nothing recorded before and which cannot be rebuilt
-for the time before the table.
+**Task state lives on the board row** (`task_detail`). The owner moves a
+task to `working` when work begins. It appears alongside `next` at the
+front of the open board. Schema 33 adds optional free-text `notes` and a
+separate `now` flag, initially false. Notes start no work. Moving a task
+leaves both fields alone.
+
+**Every task keeps a log** (`task_event`, schema 31). Creation records
+the initial status. Each move adds a line so time in each status can be
+read from the log. Since schema 33, setting or clearing `now` records
+the old and new boolean words. A note edit records only `notes` and
+`changed`, including when the owner clears the text. Readers of
+`gtd::TaskEvent` treat unfamiliar words as `unknown`.
 
 - **The line is written by the writer, in the same savepoint as the
   change.** `gtd::set_task_status_by` is the one writer of a task's
-  status and `gtd::create_task_by` and extraction's commitment path are
-  the two creators, so no surface can make a move the log does not see,
-  and a move whose line cannot be written does not happen: extraction's
-  whole accept is one savepoint too. A test reads every source file of
+  status after creation. `gtd::create_task_with_fields` and extraction's
+  commitment path are the two creators. A failed log write rolls back
+  the change, including the whole acceptance during extraction.
+  A test reads every source file of
   the three crates and counts the SQL that writes a board row, so a new
   writer fails it.
-- **A call that leaves the status where it was writes nothing.**
+- **Unchanged fields add no lines.** `gtd::write_notes_and_now` runs in
+  the creation or edit savepoint. A task created with notes or a true
+  flag gets those lines immediately after its creation.
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
-  as given and NULL when the caller said nothing. The MCP tools take them
+  as given and NULL when the caller said nothing. The CLI task writers
+  use `graph-cli` with no actor. The MCP tools take the words
   as optional arguments that their schemas do not list (a schema is what
   a model reads, and these are for the calling program) and fall back to
   `mcp` for the surface; the TUI
@@ -601,7 +610,7 @@ for the time before the table.
   surface can say anything, so `actor` is never evidence that the owner
   acted. Each word is one short plain label, so the log cannot carry
   text.
-- **The log holds ids, status words and times.** It has no foreign key to
+- **The log holds ids, short labels and times.** It has no foreign key to
   the task: a task that is retyped or deleted keeps its lines and gets no
   closing one, and a task merged into another keeps its lines under its
   old id, which `node_redirect` maps to the kept node.
