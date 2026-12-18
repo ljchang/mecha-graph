@@ -337,17 +337,12 @@ impl WorksAtReport {
 // An auto decision has no record of which branch fired. Give counts for
 // the observable signals, keeping overlapping explanations out of the
 // definitive routes. In particular, today's class_ledger is not history.
-pub(crate) enum Route {
+enum Route {
     Known(&'static str),
     Undetermined(&'static str),
 }
 
-pub(crate) fn route(
-    row: &Row<'_>,
-    extractor: &str,
-    predicate: &str,
-    shadow: bool,
-) -> rusqlite::Result<Route> {
+fn route(row: &Row<'_>, extractor: &str, predicate: &str, shadow: bool) -> rusqlite::Result<Route> {
     use Route::{Known, Undetermined};
     if shadow {
         return Ok(Known("shadow_minted"));
@@ -585,10 +580,22 @@ fn calibration(conn: &Connection) -> Result<Calibration> {
 /// One row per live fact. A candidate can merely corroborate an existing
 /// belief, so match the founding extractor and episode as well as the uid.
 /// Sightings are read separately, so a candidate join cannot multiply them.
-pub(crate) fn live_routes_sql(columns: &str) -> String {
+fn live_sql() -> String {
     format!("
 SELECT f.predicate, COALESCE(f.extractor,''), f.tier <> 'reviewed',
-       f.id, {columns},
+       f.id, f.subject_id, f.object_id IS NOT NULL AS is_node,
+       COALESCE(f.object_id, f.object_value) AS value,
+       CASE WHEN f.predicate='works_at' THEN EXISTS (
+           SELECT 1 FROM nodes WHERE id=f.subject_id AND node_type='person'
+       ) AND (f.object_id IS NULL OR EXISTS (
+           SELECT 1 FROM nodes WHERE id=f.object_id AND node_type='org'
+       )) END AS person_subject,
+       CASE WHEN f.predicate='works_at' THEN (
+           SELECT MAX(a.object_id=f.object_id)
+           FROM fact_current a JOIN nodes org ON org.id=a.object_id AND org.node_type='org'
+           WHERE a.subject_id=f.subject_id AND a.predicate='affiliated_with'
+       ) END AS affiliation_matches,
+       julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved,
        COUNT(c.id) AS matches, c.status='shadow' AS minted, c.reviewed_by AS reviewer,
        c.episode_id IS NULL AND COALESCE(c.confidence,0) >= 0.9 AS high_confidence_no_episode,
        COALESCE(c.accepted_by_ladder, 0) AS accepted_by_ladder,
@@ -604,24 +611,6 @@ LEFT JOIN retrieval_touch t ON t.kind='fact' AND t.ref_id=f.uid
 LEFT JOIN fact_candidate c ON c.fact_uid=f.uid AND c.status IN ('accepted','shadow')
     AND c.episode_id IS f.episode_id AND COALESCE(c.proposed_by,'candidate')=f.extractor
 GROUP BY f.id")
-}
-
-fn live_sql() -> String {
-    live_routes_sql(
-        "f.subject_id, f.object_id IS NOT NULL AS is_node,
-       COALESCE(f.object_id, f.object_value) AS value,
-       CASE WHEN f.predicate='works_at' THEN EXISTS (
-           SELECT 1 FROM nodes WHERE id=f.subject_id AND node_type='person'
-       ) AND (f.object_id IS NULL OR EXISTS (
-           SELECT 1 FROM nodes WHERE id=f.object_id AND node_type='org'
-       )) END AS person_subject,
-       CASE WHEN f.predicate='works_at' THEN (
-           SELECT MAX(a.object_id=f.object_id)
-           FROM fact_current a JOIN nodes org ON org.id=a.object_id AND org.node_type='org'
-           WHERE a.subject_id=f.subject_id AND a.predicate='affiliated_with'
-       ) END AS affiliation_matches,
-       julianday(?1) - julianday(f.ingested_at) AS age, t.ref_id IS NOT NULL AS retrieved",
-    )
 }
 
 /// Pin one read snapshot and one clock across all three populations.

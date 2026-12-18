@@ -614,7 +614,7 @@ enum Command {
     /// record, what the precision gate blocks from extraction, and — with
     /// --floor — utility demotions (dry unless --apply)
     Utility {
-        /// Days a fact must have been live to count as retrieval opportunity
+        /// Minimum age in days for live facts. Facts still closed by expiry always count
         #[arg(long, default_value_t = 21)]
         days: i64,
         /// Classes with fewer eligible facts than this are not measured
@@ -698,7 +698,7 @@ enum Command {
     },
     /// Preview unsupported shadow facts whose evidence window has elapsed
     Expire {
-        /// Close eligible facts and print the undo command to stderr
+        /// Close eligible facts and print an undo command to stderr if any close
         #[arg(long)]
         apply: bool,
         /// Maximum closes, oldest clock first
@@ -4375,7 +4375,7 @@ reject: it was never true (retracted; the class learns)"
             if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", render::render_expiry(&report, apply));
+                print!("{}", render::render_expiry(&report, apply, &style()));
             }
         }
 
@@ -4965,6 +4965,22 @@ reject: it was never true (retracted; the class learns)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_headings_follow_terminal_style() {
+        let style = render::Style { enabled: true };
+        let text = render::render_expiry(&expiry::Report::default(), false, &style);
+        for heading in [
+            "Expiry dry run (nothing changed)",
+            "Eligible by evidence and acceptance",
+            "Eligible by age in days",
+            "Eligible by predicate (top 15)",
+            "Protected",
+            "Kept only by retrieval",
+        ] {
+            assert!(text.contains(&style.bold(heading)), "{heading}");
+        }
+    }
 
     #[test]
     fn repairs_reject_a_merged_id_even_when_it_matches_an_alias() {

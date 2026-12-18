@@ -358,11 +358,11 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
     out
 }
 
-pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> String {
+pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool, style: &Style) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     if !apply {
-        out.push_str("Expiry dry run (nothing changed)\n");
+        writeln!(out, "{}", style.bold("Expiry dry run (nothing changed)")).unwrap();
     }
     writeln!(
         out,
@@ -370,11 +370,14 @@ pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> Strin
         r.scanned, r.eligible, r.within_limit, r.closed, r.limit, r.remaining
     )
     .unwrap();
+    writeln!(out, "{}", style.bold("Eligible by evidence and acceptance")).unwrap();
     writeln!(
-        out, "Eligible by evidence and acceptance\nunverified {} · repeated {} · reviewed {} · shadow {}",
+        out,
+        "unverified {} · repeated {} · reviewed {} · shadow {}",
         r.by_tier.unverified, r.by_tier.repeated, r.by_acceptance.reviewed, r.by_acceptance.shadow
-    ).unwrap();
-    writeln!(out, "Eligible by age in days").unwrap();
+    )
+    .unwrap();
+    writeln!(out, "{}", style.bold("Eligible by age in days")).unwrap();
     for label in mecha_graph_core::expiry::AGE_BANDS {
         writeln!(
             out,
@@ -383,18 +386,21 @@ pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> Strin
         )
         .unwrap();
     }
-    writeln!(out, "Eligible by route").unwrap();
-    for (label, count) in &r.by_route {
-        writeln!(out, "  {label:<24} {count}").unwrap();
-    }
-    writeln!(out, "Eligible by predicate (top 15)").unwrap();
+    writeln!(out, "{}", style.bold("Eligible by predicate (top 15)")).unwrap();
     for (label, count) in &r.by_predicate {
         writeln!(out, "  {label:<24} {count}").unwrap();
     }
     let p = &r.protected;
-    writeln!(out, "Protected\ndenials {} · aggregates {} · corrections {} · task associations {} · disputes {} · confirmed {} · accepted {}",
+    writeln!(out, "{}", style.bold("Protected")).unwrap();
+    writeln!(out, "denials {} · aggregates {} · corrections {} · task associations {} · disputes {} · confirmed {} · accepted {}",
         p.denial, p.aggregate, p.correction, p.task_association, p.dispute, p.confirmed, p.accepted).unwrap();
-    writeln!(out, "Kept only by retrieval {}", r.kept_by_retrieval).unwrap();
+    writeln!(
+        out,
+        "{} {}",
+        style.bold("Kept only by retrieval"),
+        r.kept_by_retrieval
+    )
+    .unwrap();
     out
 }
 

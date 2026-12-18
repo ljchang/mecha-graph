@@ -15,10 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never expire by time. `protected.accepted` counts accepted facts without
   another protection. The nightly job logs the preview after decay.
   `--apply` closes up to 500 facts by default
-  and preserves their history. `--undo <run-id>` reopens them unless
+  and preserves their history. It records a run only when it closes facts.
+  `--undo <run-id>` reopens them unless
   the claim has a live replacement or the closure has changed.
 - `evidence` counts expired facts by tier at closure. `verify --fact`
   identifies an expired fact and `stats` keeps expiry out of decay counts.
+  Class utility keeps expired facts in the retrieval rate so a sweep
+  cannot erase misses.
 
 - Fact search, entity lists and boot memory now rank by evidence.
   Shadow facts get an additional 0.8 multiplier so strong matches can

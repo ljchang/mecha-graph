@@ -1,4 +1,4 @@
-use mecha_graph_core::{db, fact, graph, gtd, rusqlite::Connection, search, trust};
+use mecha_graph_core::{db, expiry, fact, graph, gtd, ladder, rusqlite::Connection, search, trust};
 use serde_json::{json, Value};
 use std::process::{Command, Output};
 
@@ -90,6 +90,82 @@ impl Fixture {
 }
 
 #[test]
+fn class_utility_keeps_misses_through_expiry_and_undo() {
+    let f = Fixture::new();
+    for i in 0..100 {
+        f.shadow_claim(&format!("mix-{i}"), "llm", 1);
+    }
+    f.age(100);
+    f.conn
+        .execute(
+            "INSERT INTO retrieval_touch(kind,ref_id,first_at,last_at)
+             SELECT 'fact',uid,datetime('now'),datetime('now') FROM fact ORDER BY id LIMIT 4",
+            [],
+        )
+        .unwrap();
+    let check = |live| {
+        let classes = ladder::class_utility(&f.conn, 21).unwrap();
+        assert_eq!(classes.len(), 1);
+        let c = &classes[0];
+        assert_eq!((c.live, c.eligible, c.retrieved), (live, 100, 4));
+        assert_eq!(c.rate, Some(0.04));
+    };
+    check(100);
+    let (report, run) = expiry::sweep(&f.conn, true, expiry::DEFAULT_LIMIT).unwrap();
+    assert_eq!(report.closed, 96);
+    check(4);
+    let undo = f.json(&["expire", "--undo", &run.unwrap(), "--json"]);
+    assert_eq!(undo["reopened"], 96);
+    check(100);
+}
+
+#[test]
+fn class_utility_counts_old_retrievals_on_expired_facts_only_while_expiry_owns_them() {
+    let f = Fixture::new();
+    let uid = f.shadow_claim("glaze", "llm", 1);
+    f.age(120);
+    f.conn
+        .execute(
+            "INSERT INTO retrieval_touch(kind,ref_id,first_at,last_at)
+             VALUES ('fact',?1,datetime('now','-100 days'),datetime('now','-100 days'))",
+            [&uid],
+        )
+        .unwrap();
+    assert_eq!(f.apply()["closed"], 1);
+    let classes = ladder::class_utility(&f.conn, 180).unwrap();
+    assert_eq!(classes.len(), 1);
+    let c = &classes[0];
+    assert_eq!((c.live, c.eligible, c.retrieved), (0, 1, 1));
+    fact::invalidate_never_true(&f.conn, &uid).unwrap();
+    assert!(ladder::class_utility(&f.conn, 180).unwrap().is_empty());
+}
+
+#[test]
+fn apply_with_nothing_due_creates_no_run_or_undo_command() {
+    let f = Fixture::new();
+    f.shadow_claim("fresh", "llm", 1);
+    let (report, run) = expiry::sweep(&f.conn, true, expiry::DEFAULT_LIMIT).unwrap();
+    assert_eq!(report.closed, 0);
+    assert!(run.is_none());
+
+    let out = f.run(&["expire", "--apply", "--json"]);
+    assert!(out.status.success());
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["eligible"], 0);
+    assert!(r.get("run_id").is_none());
+    assert!(out.stderr.is_empty());
+    let runs: i64 = f
+        .conn
+        .query_row(
+            "SELECT count(*) FROM event_log WHERE kind='expiry_run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(runs, 0);
+}
+
+#[test]
 fn accepted_unverified_survives_while_an_equally_old_shadow_expires() {
     let f = Fixture::new();
     let accepted = f.claim("accepted", "llm", 1);
@@ -172,6 +248,8 @@ fn preview_is_byte_identical_and_counts_only_in_both_formats() {
         } else {
             assert!(s.contains("accepted 1"));
             assert!(s.contains("dry run") && s.contains("unverified") && s.contains("uses"));
+            assert!(!s.contains("Eligible by route") && !s.contains("shadow_minted"));
+            assert!(!s.contains('\x1b'));
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -254,7 +332,7 @@ fn windows_bands_acceptance_and_oldest_first_cap_use_the_latest_clock() {
     assert_eq!(r["by_tier"]["repeated"], 1);
     assert_eq!(r["by_acceptance"]["shadow"], 3);
     assert_eq!(r["by_acceptance"]["reviewed"], 0);
-    assert_eq!(r["by_route"], json!({"shadow_minted":3}));
+    assert!(r.get("by_route").is_none());
     assert_eq!(r["by_predicate"], json!({"uses":3}));
     assert_eq!(r["by_age_days"], json!({"90-180":1,"180-365":1,"365+":1}));
     assert!(!f.live(&repeated) && f.live(&shadow));

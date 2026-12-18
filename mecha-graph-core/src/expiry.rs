@@ -7,7 +7,7 @@
 //! already discounts weaker evidence by tier.
 
 use crate::{
-    evidence::{self, Route, TierCounts, Tiers},
+    evidence::{TierCounts, Tiers},
     fact, gtd, ids, ledger, precheck,
     trust::{self, Tier},
     Error, Result,
@@ -82,7 +82,6 @@ pub struct Report {
     pub by_tier: TierCounts,
     pub by_acceptance: Tiers,
     pub by_age_days: BTreeMap<&'static str, usize>,
-    pub by_route: BTreeMap<&'static str, usize>,
     pub by_predicate: BTreeMap<String, usize>,
 }
 
@@ -91,8 +90,10 @@ pub struct Report {
 // other statement, so protect every exact match while the proposal is open.
 // A disputed observation has no separate resolution on a still-live row.
 fn scan_sql() -> String {
-    evidence::live_routes_sql(&format!(
-        "f.uid, unixepoch(?1) - unixepoch(f.ingested_at) AS ingested_age,
+    format!(
+        "SELECT f.id, f.uid, f.predicate, COALESCE(f.extractor,'') AS extractor,
+         f.tier <> 'reviewed' AS shadow,
+         unixepoch(?1) - unixepoch(f.ingested_at) AS ingested_age,
          unixepoch(?1) - unixepoch(COALESCE(t.last_at,f.ingested_at)) AS retrieval_age,
          -- MAX ignores malformed dates. A missing sighting falls back to
          -- ingestion, but an unreadable timestamp must fail the scan.
@@ -112,10 +113,12 @@ fn scan_sql() -> String {
           OR (f.object_id IS NOT NULL AND (f.subject_id,f.predicate) IN (
              SELECT subject_id,predicate FROM fact_current
              WHERE object_id IS NOT NULL AND predicate IN (SELECT value FROM json_each(?2))
-             GROUP BY subject_id,predicate HAVING COUNT(DISTINCT object_id)>1))) AS disputed",
+             GROUP BY subject_id,predicate HAVING COUNT(DISTINCT object_id)>1))) AS disputed
+         FROM fact_current f
+         LEFT JOIN retrieval_touch t ON t.kind='fact' AND t.ref_id=f.uid",
         observation = trust::SIGHTING_OBSERVATION,
         sighting = trust::sighting_sql("o.method"),
-    ))
+    )
 }
 
 struct Due {
@@ -150,10 +153,10 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
     let mut rows = stmt.query([now, &predicates])?;
     while let Some(row) = rows.next()? {
         report.scanned += 1;
-        let predicate: String = row.get(0)?;
-        let extractor: String = row.get(1)?;
-        // live_routes_sql uses the same test as Fact::is_shadow, including unknowns.
-        let shadow: bool = row.get(2)?;
+        let predicate: String = row.get("predicate")?;
+        let extractor: String = row.get("extractor")?;
+        // Match Fact::is_shadow, including unknown acceptance values.
+        let shadow: bool = row.get("shadow")?;
         let id = row.get("id")?;
         let tier = measures
             .remove(&id)
@@ -186,17 +189,12 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
             report.kept_by_retrieval += 1;
             continue;
         }
-        let route = match evidence::route(row, &extractor, &predicate, shadow)? {
-            Route::Known(name) => name,
-            Route::Undetermined(_) => "undetermined",
-        };
         let band = match age / SECONDS_PER_DAY {
             ..180 => AGE_BANDS[0],
             180..365 => AGE_BANDS[1],
             _ => AGE_BANDS[2],
         };
         *report.by_age_days.entry(band).or_default() += 1;
-        *report.by_route.entry(route).or_default() += 1;
         *report.by_predicate.entry(predicate).or_default() += 1;
         report.by_acceptance.add(shadow);
         report.by_tier.add(tier);
@@ -225,7 +223,7 @@ pub fn sweep(conn: &Connection, apply: bool, limit: usize) -> Result<(Report, Op
     let (mut report, due) = plan(&tx, &now, limit)?;
     report.remaining = report.eligible;
     report.within_limit = due.len();
-    if !apply {
+    if !apply || due.is_empty() {
         return Ok((report, None));
     }
     let run = ids::new_uid();

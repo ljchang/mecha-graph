@@ -137,9 +137,11 @@ mecha-graph expire --undo "$RUN_ID"
 ```
 
 The preview opens the graph read-only. Use the same `--db` for all
-three commands if you selected a database. Apply prints the undo command
-on stderr. Use its run id for `RUN_ID`. Both `--text` and `--json` keep stdout free of fact text,
-names and ids. Undo writes immediately. It skips later closures and
+three commands if you selected a database. If apply closes any facts, it
+prints the undo command on stderr. Use its run id for `RUN_ID`. If nothing
+closes, apply records no run and prints no undo command. Both `--text` and
+`--json` keep stdout free of fact text, names and ids. Undo writes
+immediately. It skips later closures and
 invalidations and reports live conflicts separately. Reopened facts keep
 their old clocks and can qualify for expiry again.
 
@@ -156,10 +158,10 @@ open dispute, Confirmed evidence and acceptance. `protected.accepted`
 counts reviewed facts that match none of the earlier protections.
 
 The report counts all eligible facts before the cap by evidence tier,
-acceptance, route, the 15 most common predicates and
+acceptance, the 15 most common predicates and
 elapsed days (90 to under 180, 180 to under 365, and 365 or more).
-`by_acceptance.reviewed` stays at zero and `by_acceptance.shadow` equals
-`eligible`.
+The `by_acceptance` object keeps its three fields for consistency.
+`reviewed` stays at zero and both `shadow` and `total` equal `eligible`.
 `remaining` counts eligible facts left live. `within_limit` is what an
 apply at this limit would close, so a preview shows the cap. `kept_by_retrieval` counts
 facts that would otherwise have expired.

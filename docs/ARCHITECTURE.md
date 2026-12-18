@@ -380,10 +380,14 @@ every exact match stays protected until the proposal leaves the queue.
 The report counts each protected fact once, under the first matching
 reason in this order — `denial`, `aggregate`, `correction`, `task_association`,
 `dispute`, `confirmed`, `accepted`. An accepted fact with Confirmed evidence
-therefore counts under `protected.confirmed`. The eligible breakdown keeps
-`by_acceptance.reviewed` at zero.
+therefore counts under `protected.confirmed`. The report keeps the
+`by_acceptance` shape with `reviewed` at zero and both `shadow` and `total`
+equal to `eligible`. Every eligible fact has the same acceptance route,
+so the sweep skips route classification.
 
-An applied run calls `fact::close_valid_time` and writes `belief_expired`
+If the cap leaves nothing to close or no fact qualifies, `--apply` returns
+the report without creating a run. Otherwise it calls
+`fact::close_valid_time` and writes `belief_expired`
 events to `event_log` with the run id, tier and closing time. The
 `expiry_run` event records the run id, time and counts. The closes and
 events commit together. As with decay, the existing FTS and vector rows
@@ -396,7 +400,12 @@ each reopened fact and `expiry_undo_run` for the totals. Ledger order
 distinguishes runs even in the same second. Undo leaves the clock alone.
 `evidence` counts facts still closed by expiry by their tier at closure.
 `verify --fact` identifies an expired reference and `stats` excludes
-expiries from the decay count.
+expiries from the decay count. `ladder::class_utility` uses `expiry::ACTIVE`
+to keep every fact still closed by expiry in its class's eligible count.
+An earlier fact retrieval still counts as a hit. This keeps a sweep from
+raising a class's retrieval rate by removing misses or pushing the class
+below the minimum sample size. Undo returns the fact to the usual live
+opportunity window.
 
 ## Retrieval — filter first, rank second
 
