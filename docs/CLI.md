@@ -113,7 +113,7 @@ default database. See docs/ARCHITECTURE.md, "Boundaries".
 
 | Command | What it does |
 |---|---|
-| `expire [--limit N] [--apply]` | Preview unsupported facts in an existing graph. Apply closes the oldest clocks first, up to 500 by default. Nightly runs the preview only. |
+| `expire [--limit N] [--apply]` | Preview unsupported shadow facts in an existing graph. Apply closes the oldest clocks first, up to 500 by default. Nightly runs the preview only. |
 | `expire --undo <run-id>` | Reopen facts still closed by that run. A live replacement blocks reopening and counts as a conflict. |
 | `decay` | Re-derive every co-occurrence belief; close the ones whose statistic collapsed (valid time only — decay is not error), refresh drifted numbers, alarm on input-set collapse. Nightly. |
 | `verify` | The deterministic verifier tier: dereference a claim's provenance and report what the rows actually say. A lexical miss is residue for a model to judge — never a refutation by itself. |
@@ -143,21 +143,26 @@ names and ids. Undo writes immediately. It skips later closures and
 invalidations and reports live conflicts separately. Reopened facts keep
 their old clocks and can qualify for expiry again.
 
-Unverified facts qualify after 90 days and Repeated facts after 365 days.
-Count from the latest ingestion, eligible recorded sighting or logged
-fact retrieval. The windows are provisional. Confirmed facts, denials,
-corrections, aggregate derivations, task links and open disputes are
-protected. If evidence cannot be measured, the command exits non-zero
-without expiring anything.
+Accepted (`reviewed`) facts never expire by time, regardless of evidence
+tier. Only shadow facts can lapse. Unknown acceptance values count as
+shadow. The provisional windows are 90 days for Unverified shadows and
+365 days for Repeated shadows. Count from the latest ingestion, eligible
+recorded sighting or logged fact retrieval. If evidence cannot be
+measured, the command exits non-zero without expiring anything.
+
+Each protected fact counts once, under the first matching reason in
+order of denial, aggregate derivation, correction, task association,
+open dispute, Confirmed evidence and acceptance. `protected.accepted`
+counts reviewed facts that match none of the earlier protections.
 
 The report counts all eligible facts before the cap by evidence tier,
-reviewed or shadow acceptance, route, the 15 most common predicates and
+acceptance, route, the 15 most common predicates and
 elapsed days (90 to under 180, 180 to under 365, and 365 or more).
+`by_acceptance.reviewed` stays at zero and `by_acceptance.shadow` equals
+`eligible`.
 `remaining` counts eligible facts left live. `within_limit` is what an
 apply at this limit would close, so a preview shows the cap. `kept_by_retrieval` counts
-facts that would otherwise have expired. Each protected fact counts once,
-in order of denial, aggregate, correction, task association, dispute and
-Confirmed evidence.
+facts that would otherwise have expired.
 
 ## Data safety
 

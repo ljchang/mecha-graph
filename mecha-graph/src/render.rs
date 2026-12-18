@@ -392,8 +392,8 @@ pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool) -> Strin
         writeln!(out, "  {label:<24} {count}").unwrap();
     }
     let p = &r.protected;
-    writeln!(out, "Protected\nconfirmed {} · denials {} · aggregates {} · corrections {} · task associations {} · disputes {}",
-        p.confirmed, p.denial, p.aggregate, p.correction, p.task_association, p.dispute).unwrap();
+    writeln!(out, "Protected\ndenials {} · aggregates {} · corrections {} · task associations {} · disputes {} · confirmed {} · accepted {}",
+        p.denial, p.aggregate, p.correction, p.task_association, p.dispute, p.confirmed, p.accepted).unwrap();
     writeln!(out, "Kept only by retrieval {}", r.kept_by_retrieval).unwrap();
     out
 }

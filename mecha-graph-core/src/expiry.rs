@@ -1,5 +1,10 @@
 //! Expiry ends valid time when support has gone quiet. It neither supplies
 //! a verdict nor changes acceptance, confidence or the evidence trail.
+//!
+//! Only shadow facts can lapse. We preserve acceptance history, and for
+//! older reviewed facts the graph cannot distinguish the owner's manual
+//! acceptance from a machine's. Time alone must never close them. Serving
+//! already discounts weaker evidence by tier.
 
 use crate::{
     evidence::{self, Route, TierCounts, Tiers},
@@ -20,25 +25,27 @@ pub const DEFAULT_LIMIT: usize = 500;
 const SECONDS_PER_DAY: i64 = 86_400;
 pub const AGE_BANDS: [&str; 3] = ["90-180", "180-365", "365+"];
 
+/// Count each fact once, under the first applicable protection in field order.
 #[derive(Default, Serialize)]
 pub struct Protected {
     pub denial: usize,
-    pub confirmed: usize,
     pub aggregate: usize,
     pub correction: usize,
     pub task_association: usize,
     pub dispute: usize,
+    pub confirmed: usize,
+    pub accepted: usize,
 }
 
 impl Protected {
-    /// Count each protected positive once. Specific exclusions take
-    /// precedence over the general evidence rule.
+    /// Denials are counted separately before scanning positive facts.
     fn window_days(
         &mut self,
         extractor: &str,
         predicate: &str,
         disputed: bool,
         tier: Tier,
+        shadow: bool,
     ) -> Option<i64> {
         if fact::is_aggregate_method(extractor) {
             self.aggregate += 1;
@@ -51,6 +58,7 @@ impl Protected {
         } else {
             match tier {
                 Tier::Confirmed => self.confirmed += 1,
+                _ if !shadow => self.accepted += 1,
                 Tier::Unverified => return Some(UNVERIFIED_DAYS),
                 Tier::Repeated => return Some(REPEATED_DAYS),
             }
@@ -144,6 +152,7 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
         report.scanned += 1;
         let predicate: String = row.get(0)?;
         let extractor: String = row.get(1)?;
+        // live_routes_sql uses the same test as Fact::is_shadow, including unknowns.
         let shadow: bool = row.get(2)?;
         let id = row.get("id")?;
         let tier = measures
@@ -152,11 +161,13 @@ fn plan(conn: &Connection, now: &str, limit: usize) -> Result<(Report, Vec<Due>)
             .support
             .tier;
 
-        let Some(days) =
-            report
-                .protected
-                .window_days(&extractor, &predicate, row.get("disputed")?, tier)
-        else {
+        let Some(days) = report.protected.window_days(
+            &extractor,
+            &predicate,
+            row.get("disputed")?,
+            tier,
+            shadow,
+        ) else {
             continue;
         };
 

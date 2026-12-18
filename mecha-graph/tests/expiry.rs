@@ -42,6 +42,15 @@ impl Fixture {
         .unwrap()
     }
 
+    fn shadow_claim(&self, value: &str, method: &str, episode: i64) -> String {
+        // assert_fact also upgrades acceptance on corroboration.
+        let uid = self.claim(value, method, episode);
+        self.conn
+            .execute("UPDATE fact SET tier='shadow' WHERE uid=?1", [&uid])
+            .unwrap();
+        uid
+    }
+
     fn age(&self, days: i64) {
         self.conn
             .execute_batch(&format!(
@@ -81,9 +90,53 @@ impl Fixture {
 }
 
 #[test]
+fn accepted_unverified_survives_while_an_equally_old_shadow_expires() {
+    let f = Fixture::new();
+    let accepted = f.claim("accepted", "llm", 1);
+    let shadow = f.shadow_claim("shadow", "llm", 1);
+    f.age(100);
+    for uid in [&accepted, &shadow] {
+        let fact = fact::get_fact_by_uid(&f.conn, uid).unwrap().unwrap();
+        assert_eq!(
+            trust::support_for(&f.conn, fact.id).unwrap().tier,
+            trust::Tier::Unverified
+        );
+    }
+
+    let r = f.apply();
+    assert!(f.live(&accepted));
+    assert!(!f.live(&shadow));
+    assert_eq!(r["protected"]["accepted"], 1);
+    assert_eq!(r["by_acceptance"]["reviewed"], 0);
+    assert_eq!(r["by_acceptance"]["shadow"], 1);
+    assert_eq!(r["closed"], 1);
+}
+
+#[test]
+fn repeated_survives_if_accepted_but_expires_with_unknown_acceptance() {
+    let f = Fixture::new();
+    let accepted = f.claim("accepted", "llm", 1);
+    f.claim("accepted", "llm", 2);
+    let unknown = f.claim("unknown", "llm", 1);
+    f.claim("unknown", "llm", 2);
+    f.conn
+        .execute("UPDATE fact SET tier='future' WHERE uid=?1", [&unknown])
+        .unwrap();
+    f.age(400);
+
+    let r = f.apply();
+    assert!(f.live(&accepted));
+    assert!(!f.live(&unknown));
+    assert_eq!(r["protected"]["accepted"], 1);
+    assert_eq!(r["by_tier"]["repeated"], 1);
+    assert_eq!(r["by_acceptance"]["shadow"], 1);
+}
+
+#[test]
 fn preview_is_byte_identical_and_counts_only_in_both_formats() {
     let f = Fixture::new();
-    let uid = f.claim("glaze", "llm", 1);
+    let uid = f.shadow_claim("glaze", "llm", 1);
+    f.claim("accepted", "llm", 1);
     f.age(100);
     let path = f.dir.path().join("fixture.db");
     f.conn
@@ -111,11 +164,13 @@ fn preview_is_byte_identical_and_counts_only_in_both_formats() {
         if format == "--json" {
             let r: Value = serde_json::from_str(&s).unwrap();
             assert_eq!(r["eligible"], 1);
+            assert_eq!(r["protected"]["accepted"], 1);
             assert_eq!(r["closed"], 0);
             assert_eq!(r["remaining"], 1);
             assert_eq!(r["limit"], 500);
             assert!(r.get("run_id").is_none());
         } else {
+            assert!(s.contains("accepted 1"));
             assert!(s.contains("dry run") && s.contains("unverified") && s.contains("uses"));
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -131,14 +186,14 @@ fn preview_is_byte_identical_and_counts_only_in_both_formats() {
 #[test]
 fn only_eligible_recorded_sightings_and_fact_retrieval_reset_the_clock() {
     let f = Fixture::new();
-    let old = f.claim("old", "llm", 1);
-    let kept = f.claim("kept", "llm", 1);
-    let used = f.claim("used", "llm", 1);
-    let repeated = f.claim("repeated", "llm", 1);
-    f.claim("repeated", "llm", 2);
+    let old = f.shadow_claim("old", "llm", 1);
+    let kept = f.shadow_claim("kept", "llm", 1);
+    let used = f.shadow_claim("used", "llm", 1);
+    let repeated = f.shadow_claim("repeated", "llm", 1);
+    f.shadow_claim("repeated", "llm", 2);
     f.age(180);
-    let new = f.claim("new", "llm", 1);
-    f.claim("kept", "llm", 1);
+    let new = f.shadow_claim("new", "llm", 1);
+    f.shadow_claim("kept", "llm", 1);
     for (method, ep) in [
         ("agent:test", 2),
         ("probe", 2),
@@ -147,7 +202,7 @@ fn only_eligible_recorded_sightings_and_fact_retrieval_reset_the_clock() {
         ("llm", 4),
         ("llm", 5),
     ] {
-        f.claim("old", method, ep);
+        f.shadow_claim("old", method, ep);
     }
     for (kind, uid, age) in [
         ("node", &old, 1),
@@ -175,14 +230,13 @@ fn only_eligible_recorded_sightings_and_fact_retrieval_reset_the_clock() {
 #[test]
 fn windows_bands_acceptance_and_oldest_first_cap_use_the_latest_clock() {
     let f = Fixture::new();
-    let shadow = f.claim("shadow", "llm", 1);
-    let repeated = f.claim("repeated", "llm", 1);
-    f.claim("repeated", "llm", 2);
-    f.claim("boundary", "llm", 1);
-    f.claim("young", "llm", 1);
+    let shadow = f.shadow_claim("shadow", "llm", 1);
+    let repeated = f.shadow_claim("repeated", "llm", 1);
+    f.shadow_claim("repeated", "llm", 2);
+    f.shadow_claim("boundary", "llm", 1);
+    f.shadow_claim("young", "llm", 1);
     f.age(365);
-    f.conn.execute_batch("UPDATE fact SET tier='shadow' WHERE object_value='shadow';
-        UPDATE fact_observation SET observed_at=datetime('now','-180 days') WHERE fact_id=(SELECT id FROM fact WHERE object_value='shadow');
+    f.conn.execute_batch("UPDATE fact_observation SET observed_at=datetime('now','-180 days') WHERE fact_id=(SELECT id FROM fact WHERE object_value='shadow');
         UPDATE fact SET ingested_at=datetime('now','-90 days') WHERE object_value='boundary';
         UPDATE fact SET ingested_at=datetime('now','-89 days') WHERE object_value='young';").unwrap();
     // A preview shows the cap: what an apply would close, with nothing closed.
@@ -198,9 +252,9 @@ fn windows_bands_acceptance_and_oldest_first_cap_use_the_latest_clock() {
     assert_eq!(r["remaining"], 2);
     assert_eq!(r["by_tier"]["unverified"], 2);
     assert_eq!(r["by_tier"]["repeated"], 1);
-    assert_eq!(r["by_acceptance"]["shadow"], 1);
-    assert_eq!(r["by_acceptance"]["reviewed"], 2);
-    assert_eq!(r["by_route"], json!({"shadow_minted":1,"undetermined":2}));
+    assert_eq!(r["by_acceptance"]["shadow"], 3);
+    assert_eq!(r["by_acceptance"]["reviewed"], 0);
+    assert_eq!(r["by_route"], json!({"shadow_minted":3}));
     assert_eq!(r["by_predicate"], json!({"uses":3}));
     assert_eq!(r["by_age_days"], json!({"90-180":1,"180-365":1,"365+":1}));
     assert!(!f.live(&repeated) && f.live(&shadow));
@@ -271,7 +325,7 @@ fn protected_facts_keep_every_extractor_and_both_sides_of_open_conflicts() {
         .unwrap()
         .id;
     fact::record_observation(&f.conn, id, None, "disputed", "gossip:tier1", None).unwrap();
-    let pending = f.claim("pending", "llm", 1);
+    let pending = f.shadow_claim("pending", "llm", 1);
     f.conn
         .execute(
             "INSERT INTO fact_candidate(payload) VALUES (?1)",
@@ -284,7 +338,7 @@ fn protected_facts_keep_every_extractor_and_both_sides_of_open_conflicts() {
     assert_eq!(
         r["protected"],
         json!({"confirmed":2,"aggregate":5,"denial":1,"correction":1,
-        "task_association":gtd::TASK_ENTITY_PREDICATES.len(),"dispute":5})
+        "task_association":gtd::TASK_ENTITY_PREDICATES.len(),"dispute":5,"accepted":0})
     );
     f.conn
         .execute_batch("UPDATE fact_candidate SET status='rejected'")
@@ -296,8 +350,8 @@ fn protected_facts_keep_every_extractor_and_both_sides_of_open_conflicts() {
 #[test]
 fn valid_time_close_keeps_history_and_reassertion_gets_a_clean_trail() {
     let f = Fixture::new();
-    let old = f.claim("glaze", "llm", 1);
-    f.claim("glaze", "llm", 2);
+    let old = f.shadow_claim("glaze", "llm", 1);
+    f.shadow_claim("glaze", "llm", 2);
     f.age(500);
     assert_eq!(f.apply()["closed"], 1);
     let c = &f.conn;
@@ -334,9 +388,9 @@ fn valid_time_close_keeps_history_and_reassertion_gets_a_clean_trail() {
 #[test]
 fn undo_is_run_scoped_refuses_replacements_and_cannot_reverse_a_later_close() {
     let f = Fixture::new();
-    let a = f.claim("a", "llm", 1);
-    let b = f.claim("b", "llm", 1);
-    let c = f.claim("c", "llm", 1);
+    let a = f.shadow_claim("a", "llm", 1);
+    let b = f.shadow_claim("b", "llm", 1);
+    let c = f.shadow_claim("c", "llm", 1);
     f.age(500);
     let out = f.run(&["expire", "--apply", "--json"]);
     assert!(out.status.success());
@@ -362,7 +416,7 @@ fn undo_is_run_scoped_refuses_replacements_and_cannot_reverse_a_later_close() {
 #[test]
 fn unavailable_measurement_and_ledger_failure_leave_every_fact_live() {
     let f = Fixture::new();
-    let a = f.claim("a", "llm", 1);
+    let a = f.shadow_claim("a", "llm", 1);
     f.age(500);
     f.conn
         .execute_batch(
@@ -407,6 +461,7 @@ fn default_cap_and_top_fifteen_predicates_do_not_truncate_totals() {
         )
         .unwrap();
     }
+    tx.execute("UPDATE fact SET tier='shadow'", []).unwrap();
     tx.commit().unwrap();
     f.age(400);
     let r = f.apply();
@@ -422,7 +477,7 @@ fn default_cap_and_top_fifteen_predicates_do_not_truncate_totals() {
 #[test]
 fn readers_distinguish_expiry_from_other_valid_time_closes() {
     let f = Fixture::new();
-    let expired = f.claim("expired", "llm", 1);
+    let expired = f.shadow_claim("expired", "llm", 1);
     let decayed = f.claim("decayed", "npmi", 1);
     f.age(500);
     fact::close_valid_time(&f.conn, &decayed, None).unwrap();
@@ -439,10 +494,10 @@ fn readers_distinguish_expiry_from_other_valid_time_closes() {
 #[test]
 fn unreadable_sighting_time_cannot_be_mistaken_for_no_recent_support() {
     let f = Fixture::new();
-    let old = f.claim("old", "llm", 1);
-    let unknown = f.claim("unknown", "llm", 1);
+    let old = f.shadow_claim("old", "llm", 1);
+    let unknown = f.shadow_claim("unknown", "llm", 1);
     f.age(500);
-    f.claim("unknown", "llm", 2);
+    f.shadow_claim("unknown", "llm", 2);
     f.conn
         .execute(
             "UPDATE fact_observation SET observed_at='unknown' WHERE kind='corroborated'",

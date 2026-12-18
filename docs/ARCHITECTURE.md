@@ -131,7 +131,7 @@ both, embed the sentence, walk the triple.
 |---|---|---|
 | supersede | replaced by a better value | both timestamps |
 | decay | true then, false now (the world moved) | valid time only |
-| expiry | too long without support or use | valid time only, with a `belief_expired` event |
+| expiry | a shadow fact went too long without support or use | valid time only, with a `belief_expired` event |
 | never-true | we were wrong to believe it at all | system time + a zero-length valid window |
 
 Decay and expiry leave `invalidated_at` NULL. Both keep the earlier
@@ -339,14 +339,21 @@ recomputes confidence from the trail. Redaction and undo use the same
 filter when adjusting counts. On existing rows, `observation_count` is
 historical and `mecha-graph recompute-confidence` does not backfill it.
 
-### Expiry of unsupported facts
+### Expiry of unsupported shadow facts
+
+Accepted facts (`fact.tier = 'reviewed'`) never expire by time, whatever
+their evidence tier. We preserve acceptance history. For older facts the
+graph cannot tell whether the owner accepted a fact by hand or a machine
+accepted it automatically. Serving already discounts weaker evidence by
+tier. Only shadow facts can lapse, including facts with an unknown
+acceptance value, following `Fact::is_shadow`.
 
 `expire` uses `trust::measure_facts` for both reviewed and shadow facts.
-The provisional windows in `expiry.rs` are 90 days for Unverified and
-365 days for Repeated. Confirmed facts never expire by time. The sweep
-requires no review and never changes trust. If measurement fails, it
-exits with `evidence_off` and closes nothing. An unreadable clock also
-stops the run before the first close.
+The provisional windows in `expiry.rs` are 90 days for Unverified shadows
+and 365 days for Repeated shadows. Confirmed facts never expire by time.
+The sweep requires no review and never changes trust. If measurement
+fails, it exits with `evidence_off` and closes nothing. An unreadable
+clock on a fact subject to expiry also stops the run before the first close.
 
 The clock starts at the latest of ingestion, the last eligible sighting's
 `fact_observation.observed_at` and the last fact retrieval in
@@ -369,6 +376,12 @@ claims using the live conditions in `flags.rs`. It also protects a live
 fact with a disputed observation and any statement named by a pending
 `precheck_contradicts` flag. Precheck records only the statement, so
 every exact match stays protected until the proposal leaves the queue.
+
+The report counts each protected fact once, under the first matching
+reason in this order — `denial`, `aggregate`, `correction`, `task_association`,
+`dispute`, `confirmed`, `accepted`. An accepted fact with Confirmed evidence
+therefore counts under `protected.confirmed`. The eligible breakdown keeps
+`by_acceptance.reviewed` at zero.
 
 An applied run calls `fact::close_valid_time` and writes `belief_expired`
 events to `event_log` with the run id, tier and closing time. The

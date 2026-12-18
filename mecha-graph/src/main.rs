@@ -696,7 +696,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Preview unsupported facts whose evidence window has elapsed
+    /// Preview unsupported shadow facts whose evidence window has elapsed
     Expire {
         /// Close eligible facts and print the undo command to stderr
         #[arg(long)]
