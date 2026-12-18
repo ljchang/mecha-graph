@@ -432,15 +432,34 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
     // for a lost login, so one non-zero exit proves nothing about the tool.
     // Rotate past it and keep going; whether it counts against the
     // conversation is decided once the pass has seen the others.
-    let count_try = |id: i64, uid: &str, mark: &str, limit: usize| -> Result<()> {
-        let tries = "coalesce(json_extract(meta,'$.transcript_tries'),0) + 1";
+    // `mark` is what this attempt found; None keeps the mark the row has (a
+    // refusal says nothing about which it is). Each mark has its own budget,
+    // so a conversation that changes mark starts that budget from one.
+    let count_try = |id: i64, uid: &str, mark: Option<&str>| -> Result<()> {
+        let current = "json_extract(meta,'$.transcript')";
+        let next = format!("coalesce(?3, {current})");
+        let tries = format!(
+            "CASE WHEN {next} IS {current}
+             THEN coalesce(json_extract(meta,'$.transcript_tries'),0) + 1 ELSE 1 END"
+        );
+        let limit = format!("CASE {next} WHEN 'pending' THEN ?4 ELSE ?5 END");
         let update = format!(
             "UPDATE episode SET meta = json_set(meta,
-             '$.transcript', CASE WHEN {tries} >= ?4 THEN 'absent' ELSE ?3 END,
-             '$.transcript_tries', {tries}, '$.transcript_tried_at', ?5)
+             '$.transcript', CASE WHEN {tries} >= {limit} THEN 'absent' ELSE {next} END,
+             '$.transcript_tries', {tries}, '$.transcript_tried_at', ?6)
              WHERE id = ?1 AND uid = ?2 AND {marked}"
         );
-        conn.execute(&update, params![id, uid, mark, limit, crate::ids::now()])?;
+        conn.execute(
+            &update,
+            params![
+                id,
+                uid,
+                mark,
+                PENDING_ATTEMPTS,
+                MISSING_ATTEMPTS,
+                crate::ids::now()
+            ],
+        )?;
         Ok(())
     };
     let mut refused: Vec<(i64, String)> = Vec::new();
@@ -490,11 +509,11 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
                 continue;
             }
             Err(error) => {
-                let (mark, limit) = match error {
-                    SpeechError::Pending => ("pending", PENDING_ATTEMPTS),
-                    _ => ("missing", MISSING_ATTEMPTS),
+                let mark = match error {
+                    SpeechError::Pending => "pending",
+                    _ => "missing",
                 };
-                count_try(id, &uid, mark, limit)?;
+                count_try(id, &uid, Some(mark))?;
             }
         }
         tool_answered = true;
@@ -508,7 +527,7 @@ pub(crate) fn retry_transcripts(conn: &Connection, report: &mut IngestReport) ->
             report.bee_tool_fault = last_refusal;
         } else {
             for (id, uid) in &refused {
-                count_try(*id, uid, "missing", MISSING_ATTEMPTS)?;
+                count_try(*id, uid, None)?;
             }
         }
     }
@@ -758,7 +777,9 @@ impl Source for BeeStreamSource {
             // A full sync must neither backfill old summaries nor bypass
             // the retry limit. Only refresh an existing transcript on edit.
             if hash == crate::ids::content_hash(&ep.body) {
-                return Ok(false);
+                // Nothing to fetch. The ingest loop still sees the episode,
+                // as unchanged, so a missing raw archive row is filled in.
+                return Ok(true);
             }
             if !has_lines {
                 return Ok(true);

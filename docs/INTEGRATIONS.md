@@ -91,8 +91,13 @@ need zero config.
   the pass goes on. The pass runs only after the listing succeeded, so a
   refusal counts as a `missing` try for that conversation. The exception is
   three refusals in a row with no answer for any conversation: the pass
-  stops, no try is used, and the sync reports a tool failure. A new completed
-  conversation seen during a failure stays `missing`. The diagnostic gives
+  stops, no try is used, and the sync reports a tool failure. Ingest reads
+  the same signal more strictly: a conversation just listed exists, so a
+  non-zero exit while fetching its speech is taken as a tool failure at
+  once, and the rest of that sync's new conversations are marked `missing`
+  untried for the retry pass. A refusal keeps the mark the conversation
+  already has and counts against that mark's own limit; a conversation that
+  changes mark starts the new limit from one. The diagnostic gives
   only the spawn error kind or exit status.
 - **Monitoring**. `source sync` reports direct and retry stores, outstanding
   pending and missing counts, and retired marks as `given up`. Nightly alerts

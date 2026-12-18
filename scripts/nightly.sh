@@ -427,7 +427,7 @@ esac
 if [ -n "${EMBED_CUT:-}" ]; then
     STALE="${STALE:+$STALE; }${EMBED_CUT} stored vector(s) are of shortened passages (the \`EMBED CUT —\` line in the log names the rows and the repair)"
 fi
-for alert in "${SYNC_ALERTS[@]}"; do
+for alert in ${SYNC_ALERTS[@]+"${SYNC_ALERTS[@]}"}; do
     STALE="${STALE:+$STALE; }$alert"
 done
 # Given-up transcripts are a settled count, logged by sync and not alerted:

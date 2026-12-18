@@ -50,6 +50,7 @@ case "$1 $2" in
   "conversations transcript")
     [ "$4" = "--json" ] || exit 1
     if [ -f transcript-fault ]; then exit 8; fi
+    if [ -f "silent-$3" ]; then echo '{"transcript":[]}'; exit 0; fi
     if [ "$3" = 13 ] && [ ! -f ready ]; then echo '{"transcript":[]}'; exit 0; fi
     if [ -f edited ]; then
       echo '{"conversationId":11,"transcript":[{"speaker":"Unknown","start":2,"text":"Corrected"}]}'
@@ -393,6 +394,17 @@ fn tool_fault_stops_retries_and_never_charges_the_conversation() {
     }
 }
 
+fn mark_of(dir: &Path, source_id: &str) -> (String, i64) {
+    let conn = db::open(&dir.join("graph.db")).unwrap();
+    conn.query_row(
+        "SELECT json_extract(meta,'$.transcript'), json_extract(meta,'$.transcript_tries')
+         FROM episode WHERE source_id=?1",
+        [source_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
 #[test]
 fn one_refused_conversation_is_charged_and_does_not_stop_the_pass() {
     // The CLI exits non-zero for a conversation that no longer exists, exactly
@@ -405,23 +417,33 @@ fn one_refused_conversation_is_charged_and_does_not_stop_the_pass() {
     let log = sync(dir, false);
     assert!(!log.contains("Bee tool failed"), "{log}");
     assert!(
-        log.contains("1 pending, 1 missing, 19 retried and stored") && !log.contains("private"),
+        log.contains("2 pending, 0 missing, 19 retried and stored") && !log.contains("private"),
         "{log}"
     );
     let conn = db::open(&dir.join("graph.db")).unwrap();
-    let (mark, tries): (String, i64) = conn
-        .query_row(
-            "SELECT json_extract(meta,'$.transcript'), json_extract(meta,'$.transcript_tries')
-             FROM episode WHERE source_id='101'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((mark.as_str(), tries), ("missing", 1));
-    // It retires on its own budget while everything newer has been served.
-    for _ in 0..4 {
+    // A refusal keeps the mark the conversation had and counts against that
+    // mark's budget: one refusal must not retire a conversation that has
+    // waited four passes as still processing.
+    assert_eq!(mark_of(dir, "101"), ("pending".into(), 1));
+    conn.execute(
+        "UPDATE episode SET meta=json_set(meta,'$.transcript_tries',4) WHERE source_id='101'",
+        [],
+    )
+    .unwrap();
+    sync(dir, false);
+    assert_eq!(mark_of(dir, "101"), ("pending".into(), 5));
+    // Found complete but silent, it starts the shorter budget from one.
+    fs::remove_file(dir.join("gone-101")).unwrap();
+    fs::write(dir.join("silent-101"), "").unwrap();
+    sync(dir, false);
+    assert_eq!(mark_of(dir, "101"), ("missing".into(), 1));
+    fs::remove_file(dir.join("silent-101")).unwrap();
+    fs::write(dir.join("gone-101"), "").unwrap();
+    // It retires on that budget while everything newer has been served.
+    for _ in 0..3 {
         sync(dir, false);
     }
+    assert_eq!(mark_of(dir, "101"), ("missing".into(), 4));
     let log = sync(dir, false);
     assert!(
         log.contains("0 pending, 0 missing") && log.contains("1 given up"),
