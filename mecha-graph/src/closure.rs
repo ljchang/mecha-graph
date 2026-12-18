@@ -223,7 +223,7 @@ pub fn set_status_within(
 ) -> Result<String, String> {
     let exe = match route {
         Route::Direct => {
-            return gtd::set_task_status(conn, task, to)
+            return gtd::set_task_status_by(conn, task, to, &gtd::Who::through(SURFACE))
                 .map(|()| String::new())
                 .map_err(|e| e.to_string())
         }

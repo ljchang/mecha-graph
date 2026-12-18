@@ -163,6 +163,9 @@ const COPY_TABLES: &[&str] = &[
     "agent_verdict",
     "episode_enrichment",
     "task_detail",
+    // Each task's log of status moves. Copied, because it cannot be rebuilt:
+    // a fork that drops it loses how long every task sat in each status.
+    "task_event",
     "project_detail",
     "goal_detail",
     "node_context",
