@@ -57,6 +57,10 @@ mecha-graph source test reflect-open
 mecha-graph source sync reflect-open
 ```
 
+Only one `reflect-open` source can be enabled: notes are keyed by their id
+or their path inside the folder, so a second folder would overwrite the
+first one's notes. With two enabled, sync fails both and reads neither.
+
 A **separate timer** runs `git pull`. Mecha-graph only reads the local
 folder. It never writes, moves or deletes anything there, even with
 `retention = "capture_delete"`. Nightly syncs enabled sources and then
@@ -65,7 +69,7 @@ runs `reflect-process` to promote structured notes.
 - `source test` counts eligible files and names what it could not take
   (unreadable, misplaced, oversize, symlinks, conflict copies). The
   nightly raises an alert when a sync reports any file or folder
-  unreadable. Sync reads regular
+  unreadable, and the sync log names the first five with the reason. Sync reads regular
   `daily/YYYY-MM-DD.md` files and regular `*.md` files anywhere under
   `notes/`. It skips symlinks, dot-directories (including `.reflect/` and
   `.git/`), conflict copies (` (conflict ` followed by a date or hash, as sync tools
@@ -77,9 +81,10 @@ runs `reflect-process` to promote structured notes.
   a title in the file name, and `reflect-process`, title search and alias
   linking read it from the body. Fields other than `id`, including `pinned`, go in
   metadata. Wiki links and aliases use the same rules as zip imports.
-- A `reflect.daily` episode uses the filename date at midnight. Existing
-  zip keys of the form `daily:YYYY-MM-DD` are reused, unless the folder
-  already made its own row for that day. A `reflect.note` uses
+- A `reflect.daily` episode uses the filename date at midnight and the
+  zip importer's key, `daily:YYYY-MM-DD`, so a day read from the folder
+  and the same day in an export are one episode and a deleted day stays
+  deleted for both. A `reflect.note` uses
   the front-matter `id` or, if absent, a key such as `path:notes/Kiln.md`.
   A valid ULID supplies the creation time in UTC. Other new notes use
   their first sync time.

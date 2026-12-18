@@ -104,7 +104,8 @@ fn probe_sync_list_and_repeat() {
     assert_eq!(count(&conn, "SELECT count(*) FROM episode"), 0);
     let log = s.sync();
     assert!(log.contains("+3 inserted, 0 updated, 0 unchanged"), "{log}");
-    let day = get(&conn, "2026-11-04");
+    // The zip importer's key for a day, so the two never make two rows.
+    let day = get(&conn, "daily:2026-11-04");
     assert_eq!(day.source, "reflect.daily");
     assert_eq!(day.occurred_at, "2026-11-04 00:00:00");
     assert_eq!(count(&conn, "SELECT count(*) FROM mention WHERE (node_id='owner' AND extractor='backlink') OR (node_id='kiln' AND extractor='alias')"), 2);
@@ -512,6 +513,10 @@ fn a_file_that_cannot_be_opened_or_named_is_counted_and_the_rest_are_read() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
+        log.contains("could not read: ") && log.contains("notes/Locked.md (PermissionDenied)"),
+        "{log}"
+    );
+    assert!(
         log.contains("3 unreadable")
             && log.contains("3 empty")
             && log.contains("+1 inserted")
@@ -567,4 +572,37 @@ fn a_headingless_note_is_promoted_and_linked_by_the_title_in_its_file_name() {
         .starts_with("# Merge (conflict resolution)"));
     let report = mecha_graph_core::sources::reflect::process_notes(&conn).unwrap();
     assert_eq!(report.promoted, 1, "the structured note is promoted");
+}
+
+#[test]
+fn a_second_notes_folder_is_refused_and_overwrites_nothing() {
+    // Notes are keyed by id or by path inside the folder, so a second folder
+    // holding notes/Kiln.md would take over the first one's episode.
+    let s = Studio::new();
+    s.write("notes/Kiln.md", "# Kiln\nFirst studio");
+    s.add();
+    s.sync();
+    let other = s.temp.path().join("other/notes");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("Kiln.md"), "# Kiln\nSecond studio").unwrap();
+    s.source(&[
+        "add",
+        "reflect-open",
+        "--name",
+        "second",
+        "--dir",
+        other.parent().unwrap().to_str().unwrap(),
+    ]);
+    let output = s.run(&["sync"]);
+    let log = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        log.matches("FAILED — 2 reflect-open sources are enabled")
+            .count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(
+        get(&s.db(), "path:notes/Kiln.md").body,
+        "# Kiln\nFirst studio"
+    );
 }

@@ -4983,7 +4983,18 @@ reject: it was never true (retracted; the class learns)"
                     if retry_absent && targets.iter().any(|(_, cfg)| is_stream(cfg)) {
                         sources::bee::reset_absent(&conn)?;
                     }
+                    // Notes are keyed by their id or their path inside the
+                    // folder, so two folders would overwrite each other's notes.
+                    let folders = config
+                        .sources
+                        .values()
+                        .filter(|c| c.enabled && c.kind == "reflect-open")
+                        .count();
                     for (n, cfg) in targets {
+                        if cfg.kind == "reflect-open" && folders > 1 {
+                            println!("{n}: FAILED — {folders} reflect-open sources are enabled; only one notes folder can be read, disable the others");
+                            continue;
+                        }
                         match integrations::sync_source(&conn, &n, &cfg, full) {
                             Ok(r) => {
                                 println!(
@@ -4993,6 +5004,9 @@ reject: it was never true (retracted; the class learns)"
                                 );
                                 if let Some(summary) = r.reflect_open {
                                     println!("{n}: {summary}");
+                                    if let Some(which) = summary.unreadable_detail() {
+                                        println!("{n}: could not read: {which}");
+                                    }
                                 }
                                 // scripts/nightly.sh reads these lines.
                                 if is_stream(&cfg) {

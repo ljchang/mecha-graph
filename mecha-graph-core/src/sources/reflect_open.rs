@@ -29,6 +29,30 @@ pub struct Summary {
     duplicate_ids: usize,
     misnamed_daily: usize,
     empty: usize,
+    // The first few, with why, so the count can be acted on.
+    unreadable_at: Vec<String>,
+}
+
+impl Summary {
+    fn unread(&mut self, path: &Path, why: &str) {
+        self.unreadable += 1;
+        if self.unreadable_at.len() < 5 {
+            self.unreadable_at
+                .push(format!("{} ({why})", path.display()));
+        }
+    }
+
+    /// Which entries could not be read and why; the report line has the count.
+    pub fn unreadable_detail(&self) -> Option<String> {
+        (!self.unreadable_at.is_empty()).then(|| self.unreadable_at.join("; "))
+    }
+}
+
+fn why(error: &Error) -> String {
+    match error {
+        Error::Io(e) => format!("{:?}", e.kind()),
+        _ => "not readable".into(),
+    }
 }
 
 impl fmt::Display for Summary {
@@ -127,7 +151,9 @@ impl Scan {
             let Ok(name) = entry.file_name().to_str() else {
                 // It can never be keyed, so the count is its only trace.
                 if !root && entry.file_name().to_bytes().ends_with(b".md") {
-                    self.summary.unreadable += 1;
+                    let lossy = entry.file_name().to_string_lossy().into_owned();
+                    self.summary
+                        .unread(&relative.join(lossy), "name is not UTF-8");
                 }
                 continue;
             };
@@ -136,9 +162,17 @@ impl Scan {
             }
             // The listing is a snapshot. A pull may have removed this entry
             // since; that is one entry's trouble, never the folder's.
-            let Ok(stat) = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
-                self.summary.unreadable += usize::from(!root && name.ends_with(".md"));
-                continue;
+            let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(e) => {
+                    // A note or a folder of notes: either way it was listed
+                    // and then could not be looked at.
+                    if !root {
+                        let e = Error::from(io::Error::from(e));
+                        self.summary.unread(&relative.join(name), &why(&e));
+                    }
+                    continue;
+                }
             };
             let ty = FileType::from_raw_mode(stat.st_mode);
             if ty.is_symlink() {
@@ -163,8 +197,8 @@ impl Scan {
                         .and_then(|child| {
                             self.walk(base, &child.into(), &relative.join(name), read)
                         });
-                    if listed.is_err() {
-                        self.summary.unreadable += 1;
+                    if let Err(e) = listed {
+                        self.summary.unread(&relative.join(name), &why(&e));
                     }
                 }
             } else if !root && ty.is_file() && is_conflict_copy(name) {
@@ -175,8 +209,8 @@ impl Scan {
                 // that just removed it) is counted and the rest go on. It
                 // still counts as present, so it is not also reported gone.
                 let relative = relative.join(name);
-                if self.visit(base, dir, &relative, read).is_err() {
-                    self.summary.unreadable += 1;
+                if let Err(e) = self.visit(base, dir, &relative, read) {
+                    self.summary.unread(&relative, &why(&e));
                     self.paths.insert(relative.to_string_lossy().into_owned());
                 }
             }
@@ -217,7 +251,7 @@ impl Scan {
         self.paths.insert(path.clone());
         if !metadata.is_file() {
             // It stopped being a regular file between the listing and the open.
-            self.summary.unreadable += 1;
+            self.summary.unread(relative, "not a regular file");
             return Ok(());
         }
         if metadata.len() > LIMIT {
@@ -234,7 +268,7 @@ impl Scan {
             }
             // One file the reader cannot take must not stop every other note.
             let Ok(raw) = String::from_utf8(bytes) else {
-                self.summary.unreadable += 1;
+                self.summary.unread(relative, "not UTF-8");
                 return Ok(());
             };
             let note = Note::parse(path, date, raw);
@@ -453,7 +487,6 @@ struct Existing {
     by_path: HashMap<String, String>,
     times: HashMap<String, String>,
     deleted: HashSet<String>,
-    daily: HashSet<String>,
     deleted_daily: HashSet<String>,
 }
 
@@ -475,12 +508,6 @@ impl Existing {
                 existing.deleted.insert(key);
             }
         }
-        let mut daily =
-            conn.prepare("SELECT source_id FROM episode WHERE source='reflect.daily'")?;
-        existing.daily = daily
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-
         let mut notes = conn.prepare("SELECT source_id, occurred_at, body, source_ref FROM episode WHERE source='reflect.note'")?;
         let mut rows = notes.query([])?;
         while let Some(row) = rows.next()? {
@@ -550,13 +577,10 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
                 report.tombstoned += 1;
                 continue;
             }
-            // A row this folder already made wins over a zip-era row for
-            // the same day, so a later zip import cannot strand it.
-            let key = if !existing.daily.contains(date) && existing.daily.contains(&legacy) {
-                &legacy
-            } else {
-                date
-            };
+            // One key for a day, the zip importer's: a day made here and the
+            // same day in an old export are then one episode, and a deleted
+            // day stays deleted whichever importer meets it next.
+            let key = &legacy;
             reflect::ep(
                 "reflect.daily",
                 key,
