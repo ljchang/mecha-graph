@@ -48,6 +48,8 @@ need zero config.
 
 Point `dir` at the folder containing `daily/`, `notes/`, or both. Use an
 absolute path so nightly can find the folder from any working directory.
+Every part of that path must be a real directory: a symlink anywhere in it
+is refused, so give the resolved path.
 
 ```bash
 mecha-graph source add reflect-open --dir /path/to/notes-folder
@@ -69,7 +71,8 @@ runs `reflect-process` to promote structured notes.
   YAML front matter. Fields other than `id`, including `pinned`, go in
   metadata. Wiki links and aliases use the same rules as zip imports.
 - A `reflect.daily` episode uses the filename date at midnight. Existing
-  zip keys of the form `daily:YYYY-MM-DD` are reused. A `reflect.note` uses
+  zip keys of the form `daily:YYYY-MM-DD` are reused, unless the folder
+  already made its own row for that day. A `reflect.note` uses
   the front-matter `id` or, if absent, a key such as `path:notes/Kiln.md`.
   A valid ULID supplies the creation time in UTC. Other new notes use
   their first sync time.
@@ -84,13 +87,16 @@ runs `reflect-process` to promote structured notes.
 - An adopted note keeps its extraction state: the same note written
   slightly differently by another app is not read by the extractor again.
   A later edit is.
-- One file never stops the rest. A file that cannot be opened or read,
+- An empty file, a whitespace-only file and a note that is only front
+  matter make no episode and are counted as empty.
+- One file never stops the rest. A file or a folder under `notes/` that
+  cannot be opened or read,
   that a pull removed mid-scan, that is not UTF-8, or whose name is not
   UTF-8 is skipped and counted as unreadable; a file sync could not read
   is not also reported as gone. A day file not named `YYYY-MM-DD.md`, and
   a folder inside `daily/`, are counted as misplaced. Only the folder
-  itself failing to open, or holding neither `daily/` nor `notes/`, fails
-  the sync. Of two files carrying one `id`, the first by path is the note
+  itself, `daily/` or `notes/` failing to open, or the folder holding
+  neither, fails the sync. Of two files carrying one `id`, the first by path is the note
   and the other is counted. A leading `---` block that is not a YAML
   mapping is the note's own text, so the whole file is the body and the
   note is known by its path.

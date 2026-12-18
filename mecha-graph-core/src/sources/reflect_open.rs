@@ -28,13 +28,14 @@ pub struct Summary {
     unreadable: usize,
     duplicate_ids: usize,
     misnamed_daily: usize,
+    empty: usize,
 }
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} adopted, {} notes no longer in the folder, skipped {} conflicts, {} oversize, {} symlinks, {} dot-directories, {} unreadable, {} repeating another note's id, {} misplaced in daily/",
+        write!(f, "{} adopted, {} notes no longer in the folder, skipped {} conflicts, {} oversize, {} symlinks, {} dot-directories, {} unreadable, {} repeating another note's id, {} misplaced in daily/, {} empty",
             self.adopted, self.missing, self.conflicts, self.oversize, self.symlinks, self.hidden_dirs,
-            self.unreadable, self.duplicate_ids, self.misnamed_daily)
+            self.unreadable, self.duplicate_ids, self.misnamed_daily, self.empty)
     }
 }
 
@@ -74,8 +75,12 @@ fn open_root(dir: &Path) -> io::Result<File> {
 }
 
 fn scan(dir: &Path, read: bool) -> Result<Scan> {
-    let root =
-        open_root(dir).map_err(|e| Error::Other(format!("cannot open {}: {e}", dir.display())))?;
+    let root = open_root(dir).map_err(|e| {
+        Error::Other(format!(
+            "cannot open {}: {e} (every part of the path must be a real directory; a symlink is refused, so give the resolved path)",
+            dir.display()
+        ))
+    })?;
     let base = dir.canonicalize()?;
     let mut scan = Scan::default();
     if !scan.walk(&base, &root, Path::new(""), read)? {
@@ -121,13 +126,30 @@ impl Scan {
                 } else if daily {
                     // Days live directly in daily/; a folder there is not read.
                     self.summary.misnamed_daily += 1;
-                } else if !root || matches!(name, "daily" | "notes") {
+                } else if root && matches!(name, "daily" | "notes") {
+                    // These two are the folder: failing to read one fails the sync.
                     let child =
                         openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
                     self.walk(base, &child.into(), &relative.join(name), read)?;
                     found = true;
+                } else if !root {
+                    // A folder of notes that cannot be opened or listed, or
+                    // that a pull just removed, is counted like a file.
+                    let listed = openat(dir, name, DIR_FLAGS, Mode::empty())
+                        .map_err(|e| Error::from(io::Error::from(e)))
+                        .and_then(|child| {
+                            self.walk(base, &child.into(), &relative.join(name), read)
+                        });
+                    if listed.is_err() {
+                        self.summary.unreadable += 1;
+                    }
                 }
-            } else if ty.is_file() && name.contains(" (conflict ") {
+            } else if !root
+                && ty.is_file()
+                && name.contains(" (conflict ")
+                && (name.ends_with(".md") || name.contains(".md (conflict "))
+            {
+                // A note's conflict copy, under either spelling a sync tool gives it.
                 self.summary.conflicts += 1;
             } else if !root && ty.is_file() && name.ends_with(".md") {
                 // A file that cannot be opened or read (its mode, a pull
@@ -194,7 +216,14 @@ impl Scan {
                 self.summary.unreadable += 1;
                 return Ok(());
             };
-            self.files.push(Note::parse(path, date, raw));
+            let note = Note::parse(path, date, raw);
+            // An empty day (the app writes one when it is merely opened) or a
+            // note that is only front matter says nothing: no episode.
+            if note.body().trim().is_empty() {
+                self.summary.empty += 1;
+                return Ok(());
+            }
+            self.files.push(note);
         }
         if date.is_some() {
             self.daily += 1;
@@ -485,7 +514,9 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
                 report.tombstoned += 1;
                 continue;
             }
-            let key = if existing.daily.contains(&legacy) {
+            // A row this folder already made wins over a zip-era row for
+            // the same day, so a later zip import cannot strand it.
+            let key = if !existing.daily.contains(date) && existing.daily.contains(&legacy) {
                 &legacy
             } else {
                 date

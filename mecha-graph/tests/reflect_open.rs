@@ -489,15 +489,27 @@ fn a_file_that_cannot_be_opened_or_named_is_counted_and_the_rest_are_read() {
         "# Clay",
     )
     .unwrap();
-    // Root reads through any mode, so the count is one lower there.
-    let locked_counts = fs::read(&locked).is_err();
+    // A folder of notes that cannot be listed, an empty note, an empty day
+    // and a note that is only front matter.
+    s.write("notes/shut/Slip.md", "# Slip");
+    let shut = s.root.join("notes/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    s.write("notes/Empty.md", " \n");
+    s.write("daily/2026-11-06.md", "");
+    s.write("notes/MetaOnly.md", &format!("---\nid: {ULID}\n---\n"));
+    // Root reads through any mode, so there is nothing to test there.
+    if fs::read(&locked).is_ok() {
+        return;
+    }
     s.add();
     assert!(!s.source(&["test", "reflect-open"]).contains("FAIL"));
     let log = s.sync();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
-    let unreadable = if locked_counts { 2 } else { 1 };
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        log.contains(&format!("{unreadable} unreadable"))
+        log.contains("3 unreadable")
+            && log.contains("3 empty")
+            && log.contains("+1 inserted")
             && log.contains("2 misplaced in daily/")
             && log.contains("0 notes no longer in the folder"),
         "{log}"
