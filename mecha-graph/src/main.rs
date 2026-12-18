@@ -920,6 +920,12 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
+    /// Print a task's log: when it was created and each time its status
+    /// moved, oldest first. With no task, every task's lines
+    TaskLog {
+        /// The task's node id, e.g. 'task-1a2b3c4d'
+        task: Option<String>,
+    },
     /// Place a task in the owner's manual order (lower sorts first); with no
     /// position, print where it is; `--clear` takes it back out. The owner's
     /// lane only: a board drag calls this, and it is deliberately not on
@@ -2762,6 +2768,29 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 println!("survey only; --apply --include-plausible detaches every row above");
             } else {
                 println!("survey only; --apply detaches the slips (--include-plausible the rest)");
+            }
+        }
+        Command::TaskLog { task } => {
+            let events = gtd::task_events(&conn, task.as_deref())?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else if events.is_empty() {
+                // Empty is not "never changed": a task from before the log
+                // has no line until its next move.
+                println!("no lines (the log starts when this build first ran)");
+            } else {
+                for e in &events {
+                    println!(
+                        "{}  {}  {:<8} {} -> {}  by {} via {}",
+                        e.at,
+                        e.task_id,
+                        e.kind,
+                        e.from.as_deref().unwrap_or("-"),
+                        e.to,
+                        e.actor.as_deref().unwrap_or("-"),
+                        e.surface.as_deref().unwrap_or("-"),
+                    );
+                }
             }
         }
         Command::TaskPosition { task, position, clear } => {

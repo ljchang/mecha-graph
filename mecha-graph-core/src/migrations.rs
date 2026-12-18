@@ -162,6 +162,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "only_the_ladder_writes_auto",
         sql: V030_ONLY_THE_LADDER_WRITES_AUTO,
     },
+    Migration {
+        version: 31,
+        name: "task_event",
+        sql: V031_TASK_EVENT,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1301,6 +1306,33 @@ INSERT OR IGNORE INTO node_slot
 /// applied, because `_migrations` does not travel (see V027).
 const V030_ONLY_THE_LADDER_WRITES_AUTO: &str = r#"
 ALTER TABLE fact_candidate ADD COLUMN accepted_by_ladder INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// A task's log: one line when it is created and one each time its status
+/// moves (`gtd::TaskEvent`).
+///
+/// `task_detail` holds where a task is now, with `created_at` and
+/// `completed_at`. Nothing held the moves between, so how long a task sat in
+/// `inbox` or `waiting`, and how often one was reopened, could not be read,
+/// and cannot be rebuilt for the time before this table.
+///
+/// No foreign key to the task on purpose. A task that is retyped or deleted
+/// keeps its lines, which hold ids and status words only. `actor` and
+/// `surface` are what the caller said (`gtd::Who`), NULL when it said
+/// nothing. A task that existed before this migration has no `created`
+/// line; its first line is its first later move.
+const V031_TASK_EVENT: &str = r#"
+CREATE TABLE IF NOT EXISTS task_event (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    from_status TEXT,
+    to_status   TEXT NOT NULL,
+    at          TEXT NOT NULL DEFAULT (datetime('now')),
+    actor       TEXT,
+    surface     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_event_task ON task_event(task_id, id);
 "#;
 
 #[cfg(test)]

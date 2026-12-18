@@ -924,6 +924,12 @@ pub fn accept_commitment(conn: &Connection, candidate_id: i64) -> Result<String>
             due
         ],
     )?;
+    crate::gtd::record_task_created(
+        conn,
+        &task_id,
+        if owed_to_me { "waiting" } else { "next" },
+        &crate::gtd::Who::through("extract"),
+    )?;
 
     // waiting_on → Person is what makes this a graph, not a list (§4.4).
     if owed_to_me && !who.is_empty() && who.to_lowercase() != "me" {

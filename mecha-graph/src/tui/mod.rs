@@ -2890,12 +2890,13 @@ fn handle_gtd(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph_co
                     }
                 };
                 let result = match editing.clone() {
-                    None => gtd::create_task(
+                    None => gtd::create_task_by(
                         &app.conn,
                         &get("name"),
                         due.as_deref(),
                         Some(get("project")).filter(|s| !s.is_empty()).as_deref(),
                         Some(get("context")).filter(|s| !s.is_empty()).as_deref(),
+                        &gtd::Who::through(crate::closure::SURFACE),
                     )
                     .map(|_| "task created".to_string()),
                     Some(node_id) => match gtd::parse_due(&get("defer")) {

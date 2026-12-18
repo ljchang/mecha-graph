@@ -259,6 +259,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
+                    "actor": { "type": "string", "description": "Set by the calling program, never by a model: who it says made this change, as one plain word (for example 'owner' or 'run'). Recorded on the task's log as a claim, not as proof. Leave it out." },
+                    "surface": { "type": "string", "description": "Set by the calling program, never by a model: the door the change came through, as one plain word. Left out, the log says 'mcp'." },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
                     "project": { "type": "string", "description": "Parent, by name or node id — must resolve to exactly one existing node of a container type (project, goal, area, topic, org…); never a task, person, agent, place, event, event_series, document or artifact" },
                     "context": { "type": "string", "description": "GTD context tag, e.g. '@email', '@lab'" },
@@ -293,6 +295,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
                     "status": { "type": "string", "enum": ["next", "inbox", "scheduled", "waiting", "done", "dropped"] },
+                    "actor": { "type": "string", "description": "Set by the calling program, never by a model: who it says made this change, as one plain word (for example 'owner' or 'run'). Recorded on the task's log as a claim, not as proof. Leave it out." },
+                    "surface": { "type": "string", "description": "Set by the calling program, never by a model: the door the change came through, as one plain word. Left out, the log says 'mcp'." },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
                     "defer": { "type": "string", "description": "Hide until this date; \"\" clears" },
                     "context": { "type": "string", "description": "New context tag; \"\" clears" },
@@ -1361,6 +1365,32 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
     Ok(with_evidence_status(with_redirect(out, from), evidence_off))
 }
 
+/// The door a task change is logged under when the caller names none.
+const TASK_SURFACE: &str = "mcp";
+
+/// `actor` and `surface` off a task tool's arguments, checked before the
+/// first write (`gtd::Who`). Both are the caller's claim. `surface` falls
+/// back to [`TASK_SURFACE`], which this server does know.
+fn who_args(args: &Value) -> mecha_graph_core::Result<(Option<String>, String)> {
+    let word = |key: &str| -> mecha_graph_core::Result<Option<String>> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(mecha_graph_core::Error::Other(format!(
+                "`{key}` must be a string"
+            ))),
+        }
+    };
+    let actor = word("actor")?;
+    let surface = word("surface")?.unwrap_or_else(|| TASK_SURFACE.to_string());
+    gtd::Who {
+        actor: actor.as_deref(),
+        surface: Some(surface.as_str()),
+    }
+    .validate()?;
+    Ok((actor, surface))
+}
+
 fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     // The required scalar, checked like its neighbours: a list where the
     // name belongs used to refuse as "task needs a name" — true, and the
@@ -1433,7 +1463,14 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
             .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — no task was created")))?,
         None => None,
     };
-    let task_id = gtd::create_task(conn, name, due.as_deref(), parent.as_deref(), context)?;
+    let (actor, surface) = who_args(args)
+        .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — no task was created")))?;
+    let who = gtd::Who {
+        actor: actor.as_deref(),
+        surface: Some(surface.as_str()),
+    };
+    let task_id =
+        gtd::create_task_by(conn, name, due.as_deref(), parent.as_deref(), context, &who)?;
     // A second write rather than a sixth positional argument, on the
     // `set_task_session` shape: the property has its own validating setter,
     // and `create_task` has a TUI caller that has nothing to say about
@@ -1612,6 +1649,9 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         gtd::resolve_waiting_on(conn, who)
             .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — nothing was changed")))?;
     }
+    // Who the caller says is making the change, for the task's log.
+    let (actor, surface) = who_args(args)
+        .map_err(|e| mecha_graph_core::Error::Other(format!("{e} — nothing was changed")))?;
     // And the provenance pointer. After these, no writer below can refuse.
     match args.get("captured_from") {
         None | Some(Value::Null) => {}
@@ -1639,7 +1679,11 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // the same field cancelled each other; the invariant on the writer is
     // what actually holds, and this order is what lets it see the truth.
     if let Some(status) = status_arg {
-        gtd::set_task_status(conn, task, status)?;
+        let who = gtd::Who {
+            actor: actor.as_deref(),
+            surface: Some(surface.as_str()),
+        };
+        gtd::set_task_status_by(conn, task, status, &who)?;
     }
 
     // Absent field → untouched; "" → cleared — the same tri-state
@@ -2133,6 +2177,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(extracted, 0, "a fresh agent episode awaits extraction");
+    }
+
+    /// A change through the task tools is logged under this server's door,
+    /// with the caller's words where it gave any, and a word that is not a
+    /// plain label refuses the call before anything is written.
+    #[test]
+    fn the_task_tools_log_each_change_with_what_the_caller_said() {
+        let conn = open_memory().unwrap();
+        let id = kg_task_create(&conn, &json!({ "name": "Renew the domain" })).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        kg_task_update(
+            &conn,
+            &json!({ "task": id, "status": "next", "actor": "owner", "surface": "web" }),
+        )
+        .unwrap();
+        // A call that changes no status writes no line.
+        kg_task_update(&conn, &json!({ "task": id, "due": "2026-08-17" })).unwrap();
+        let said: Vec<(String, Option<String>, Option<String>)> =
+            gtd::task_events(&conn, Some(&id))
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.to, e.actor, e.surface))
+                .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("inbox".to_string(), None, Some("mcp".to_string())),
+                (
+                    "next".to_string(),
+                    Some("owner".to_string()),
+                    Some("web".to_string())
+                ),
+            ]
+        );
+
+        for bad in [json!("The Owner"), json!(7)] {
+            let e = kg_task_update(
+                &conn,
+                &json!({ "task": id, "status": "done", "due": "2026-09-01", "actor": bad }),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("nothing was changed"), "{e}");
+            let e = kg_task_create(&conn, &json!({ "name": "x", "surface": bad }))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("no task was created"), "{e}");
+        }
+        let board = kg_task_list(&conn, &json!({})).unwrap();
+        let items = board["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "a refused create made no task");
+        assert_eq!(items[0]["status"], "next");
+        assert_eq!(items[0]["due_at"], "2026-08-17");
     }
 
     #[test]

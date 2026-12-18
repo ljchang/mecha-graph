@@ -2,7 +2,7 @@
 //! MEMORY.md generation (§8.3).
 
 use crate::error::{Error, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Task lifecycle (task_detail.status). Order is the display/cycle order:
@@ -652,6 +652,20 @@ pub fn create_task(
     project_name: Option<&str>,
     context_tag: Option<&str>,
 ) -> Result<String> {
+    create_task_by(conn, name, due, project_name, context_tag, &Who::default())
+}
+
+/// [`create_task`], with who the caller says made it ([`Who`]) written on
+/// the log line for its creation.
+pub fn create_task_by(
+    conn: &Connection,
+    name: &str,
+    due: Option<&str>,
+    project_name: Option<&str>,
+    context_tag: Option<&str>,
+    who: &Who,
+) -> Result<String> {
+    who.validate()?;
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::Other("task needs a name".into()));
@@ -663,18 +677,33 @@ pub fn create_task(
     let task_id = format!("task-{}", &crate::ids::new_uid()[..8]);
     let mut task = crate::graph::Node::new(&task_id, "task", name);
     task.source = "manual".into();
-    crate::graph::upsert_node(conn, &task)?;
-    conn.execute(
-        "INSERT INTO task_detail (node_id, status, task_type, due_at, context_tag, parent_id)
-         VALUES (?1, 'inbox', 'action', ?2, ?3, ?4)",
-        params![
-            task_id,
-            due,
-            context_tag.filter(|s| !s.trim().is_empty()),
-            parent_id
-        ],
-    )?;
-    Ok(task_id)
+    // One savepoint for the node, its board row and the log line: a task
+    // the log never saw created would read as one whose history is lost.
+    conn.execute_batch("SAVEPOINT create_task")?;
+    let result = (|| -> Result<()> {
+        crate::graph::upsert_node(conn, &task)?;
+        conn.execute(
+            "INSERT INTO task_detail (node_id, status, task_type, due_at, context_tag, parent_id)
+             VALUES (?1, 'inbox', 'action', ?2, ?3, ?4)",
+            params![
+                task_id,
+                due,
+                context_tag.filter(|s| !s.trim().is_empty()),
+                parent_id
+            ],
+        )?;
+        record_task_created(conn, &task_id, "inbox", who)
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE create_task")?;
+            Ok(task_id)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO create_task; RELEASE create_task");
+            Err(e)
+        }
+    }
 }
 
 /// Node types that are never a task's parent. Not a whitelist: `project`,
@@ -2523,31 +2552,195 @@ pub fn validate_status(status: &str) -> Result<()> {
 /// task is a new question with a new answer, and guessing the old one is how
 /// a person silently re-acquires an obligation nobody gave them.
 pub fn set_task_status(conn: &Connection, node_id: &str, status: &str) -> Result<()> {
+    set_task_status_by(conn, node_id, status, &Who::default())
+}
+
+/// [`set_task_status`], with who the caller says made the move ([`Who`])
+/// written on its log line.
+///
+/// **Every status change is logged here, in the same savepoint as the
+/// change** (`task_event`, see [`TaskEvent`]): this is the one writer of
+/// `task_detail.status`, so a line written here cannot be skipped by a
+/// surface, and a move whose line cannot be written does not happen. A call
+/// that leaves the status where it was writes no line.
+pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &Who) -> Result<()> {
     validate_status(status)?;
-    let n = conn.execute(
-        "UPDATE task_detail SET status = ?2,
-                completed_at = CASE WHEN ?2 IN ('done','dropped')
-                                    THEN COALESCE(completed_at, datetime('now'))
-                                    ELSE NULL END
-         WHERE node_id = ?1",
-        params![node_id, status],
-    )?;
-    if n == 0 {
-        return Err(Error::Other(format!("{node_id} is not a task")));
-    }
-    if matches!(status, "done" | "dropped") {
-        retire_task_facts(
-            conn,
-            // Positive only, same reason as `remove_task_about`: a live
-            // negative `waiting_on` is a recorded denial that nobody owes
-            // this, and finishing the task does not make that denial stop
-            // being true.
-            node_id,
-            "waiting_on",
-            Retire::Ended,
+    who.validate()?;
+    conn.execute_batch("SAVEPOINT set_task_status")?;
+    let result = (|| -> Result<()> {
+        let was: Option<String> = conn
+            .query_row(
+                "SELECT status FROM task_detail WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(was) = was else {
+            return Err(Error::Other(format!("{node_id} is not a task")));
+        };
+        conn.execute(
+            "UPDATE task_detail SET status = ?2,
+                    completed_at = CASE WHEN ?2 IN ('done','dropped')
+                                        THEN COALESCE(completed_at, datetime('now'))
+                                        ELSE NULL END
+             WHERE node_id = ?1",
+            params![node_id, status],
         )?;
+        if was != status {
+            record_task_event(conn, node_id, EVENT_STATUS, Some(&was), status, who)?;
+        }
+        if matches!(status, "done" | "dropped") {
+            retire_task_facts(
+                conn,
+                // Positive only, same reason as `remove_task_about`: a live
+                // negative `waiting_on` is a recorded denial that nobody owes
+                // this, and finishing the task does not make that denial stop
+                // being true.
+                node_id,
+                "waiting_on",
+                Retire::Ended,
+            )?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE set_task_status")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO set_task_status; RELEASE set_task_status");
+            Err(e)
+        }
     }
+}
+
+/// A task was created: the first line of its log.
+pub const EVENT_CREATED: &str = "created";
+/// A task's status moved from one word to another.
+pub const EVENT_STATUS: &str = "status";
+
+/// The longest word [`Who`] carries.
+pub const WHO_WORD_MAX: usize = 40;
+
+/// Who a caller says changed a task, and through which door.
+///
+/// **A claim, never proof.** Both words are stored as given. A caller that
+/// reaches this through the MCP tools can say anything, so no reader may
+/// take `actor` as evidence that the owner acted; it is what the caller
+/// said, on `kg_upsert`'s rule for a source label. `None` is "the caller did
+/// not say", and is stored as NULL, never as a word.
+///
+/// Each word is short and plain (lowercase letters, digits, `-`, `_`, `:`),
+/// so the log holds labels and cannot be used to carry text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Who<'a> {
+    pub actor: Option<&'a str>,
+    pub surface: Option<&'a str>,
+}
+
+impl<'a> Who<'a> {
+    /// A change made through `surface`, by nobody the caller named.
+    pub fn through(surface: &'a str) -> Self {
+        Who {
+            actor: None,
+            surface: Some(surface),
+        }
+    }
+
+    /// Refuse a word that is empty, too long or not plain.
+    pub fn validate(&self) -> Result<()> {
+        for (name, word) in [("actor", self.actor), ("surface", self.surface)] {
+            let Some(word) = word else { continue };
+            let plain = !word.is_empty()
+                && word.len() <= WHO_WORD_MAX
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_:".contains(&b));
+            if !plain {
+                return Err(Error::Other(format!(
+                    "`{name}` must be one plain word of at most {WHO_WORD_MAX} characters \
+                     (lowercase letters, digits, '-', '_', ':')"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line of a task's log: it was created, or its status moved.
+///
+/// Holds ids, status words and a time, and nothing a task says. A task that
+/// stops being a task (a retype, a deleted node) keeps its lines and gets no
+/// closing one: a log whose last line is open and whose task has no board
+/// row is that case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskEvent {
+    pub id: i64,
+    pub task_id: String,
+    /// [`EVENT_CREATED`] or [`EVENT_STATUS`]; a word a newer build wrote is
+    /// handed back as written.
+    pub kind: String,
+    /// The status left. `None` on a creation.
+    pub from: Option<String>,
+    /// The status entered.
+    pub to: String,
+    /// UTC, `YYYY-MM-DD HH:MM:SS`, as the board's other stamps are.
+    pub at: String,
+    /// The caller's claim, see [`Who`].
+    pub actor: Option<String>,
+    pub surface: Option<String>,
+}
+
+fn record_task_event(
+    conn: &Connection,
+    task_id: &str,
+    kind: &str,
+    from: Option<&str>,
+    to: &str,
+    who: &Who,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO task_event (task_id, kind, from_status, to_status, actor, surface)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![task_id, kind, from, to, who.actor, who.surface],
+    )?;
     Ok(())
+}
+
+/// Log a task's creation in `status`. For the writers that insert a board
+/// row themselves; [`create_task_by`] calls it.
+pub fn record_task_created(
+    conn: &Connection,
+    task_id: &str,
+    status: &str,
+    who: &Who,
+) -> Result<()> {
+    who.validate()?;
+    record_task_event(conn, task_id, EVENT_CREATED, None, status, who)
+}
+
+/// The log, oldest first: one task's lines, or every task's.
+pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, kind, from_status, to_status, at, actor, surface
+           FROM task_event
+          WHERE ?1 IS NULL OR task_id = ?1
+          ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![task_id], |r| {
+        Ok(TaskEvent {
+            id: r.get(0)?,
+            task_id: r.get(1)?,
+            kind: r.get(2)?,
+            from: r.get(3)?,
+            to: r.get(4)?,
+            at: r.get(5)?,
+            actor: r.get(6)?,
+            surface: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 #[derive(Debug, Serialize)]
@@ -5247,5 +5440,158 @@ mod position_tests {
             .find(|t| t.node_id == id)
             .unwrap();
         assert_eq!(t.position, None);
+    }
+
+    fn log_of(conn: &Connection, task: &str) -> Vec<(String, Option<String>, String)> {
+        task_events(conn, Some(task))
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.kind, e.from, e.to))
+            .collect()
+    }
+
+    /// The log is the moves, in order: created, then each change of status.
+    /// A call that leaves the status where it was writes no line, or a board
+    /// that re-sends a row would fill the log with moves nobody made.
+    #[test]
+    fn a_task_logs_its_creation_and_each_status_move_and_nothing_for_a_move_to_itself() {
+        let conn = crate::db::open_memory().unwrap();
+        let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
+        set_task_status(&conn, &id, "next").unwrap();
+        set_task_status(&conn, &id, "next").unwrap();
+        set_task_status(&conn, &id, "done").unwrap();
+        set_task_status(&conn, &id, "next").unwrap();
+        let s = |w: &str| w.to_string();
+        assert_eq!(
+            log_of(&conn, &id),
+            vec![
+                (s("created"), None, s("inbox")),
+                (s("status"), Some(s("inbox")), s("next")),
+                (s("status"), Some(s("next")), s("done")),
+                (s("status"), Some(s("done")), s("next")),
+            ]
+        );
+        // One task's lines are that task's only; with no task, every line.
+        let other = create_task(&conn, "Book the venue", None, None, None).unwrap();
+        assert_eq!(log_of(&conn, &other).len(), 1);
+        assert_eq!(task_events(&conn, None).unwrap().len(), 5);
+    }
+
+    /// The words a caller gives are stored as given, and a caller that gives
+    /// none leaves NULL, never a word that reads like an answer.
+    #[test]
+    fn the_log_keeps_the_callers_words_and_null_where_it_gave_none() {
+        let conn = crate::db::open_memory().unwrap();
+        let who = Who {
+            actor: Some("owner"),
+            surface: Some("web"),
+        };
+        let id = create_task_by(&conn, "Send the figures", None, None, None, &who).unwrap();
+        set_task_status(&conn, &id, "next").unwrap();
+        set_task_status_by(&conn, &id, "waiting", &Who::through("graph-tui")).unwrap();
+        let events = task_events(&conn, Some(&id)).unwrap();
+        let said: Vec<(Option<&str>, Option<&str>)> = events
+            .iter()
+            .map(|e| (e.actor.as_deref(), e.surface.as_deref()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Some("owner"), Some("web")),
+                (None, None),
+                (None, Some("graph-tui")),
+            ]
+        );
+        assert!(events.iter().all(|e| !e.at.is_empty()));
+    }
+
+    /// A word that is not one plain label is refused before anything is
+    /// written: the log holds labels, and must not be a place to put text.
+    #[test]
+    fn a_word_that_is_not_a_plain_label_is_refused_and_nothing_moves() {
+        let conn = crate::db::open_memory().unwrap();
+        let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
+        let long = "a".repeat(WHO_WORD_MAX + 1);
+        for bad in ["", "The Owner", "owner; drop", long.as_str()] {
+            let who = Who {
+                actor: Some(bad),
+                surface: None,
+            };
+            assert!(
+                set_task_status_by(&conn, &id, "next", &who).is_err(),
+                "{bad:?}"
+            );
+            assert!(create_task_by(&conn, "x", None, None, None, &who).is_err());
+        }
+        assert_eq!(get_task(&conn, &id).unwrap().unwrap().status, "inbox");
+        assert_eq!(log_of(&conn, &id).len(), 1);
+        assert_eq!(
+            list_tasks(&conn, true).unwrap().len(),
+            1,
+            "no task was made"
+        );
+    }
+
+    /// The move and its line are one write. With the log unable to take a
+    /// line, the status stays where it was, and so does the claim a close
+    /// would have retired.
+    #[test]
+    fn a_move_whose_line_cannot_be_written_does_not_happen() {
+        let conn = crate::db::open_memory().unwrap();
+        let id = create_task(&conn, "Send the figures", None, None, None).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_log BEFORE INSERT ON task_event BEGIN
+                 SELECT RAISE(ABORT, 'the log is closed');
+             END;",
+        )
+        .unwrap();
+        assert!(set_task_status(&conn, &id, "done").is_err());
+        let t = get_task(&conn, &id).unwrap().unwrap();
+        assert_eq!(t.status, "inbox");
+        assert!(t.completed_at.is_none());
+        assert!(create_task(&conn, "Book the venue", None, None, None).is_err());
+        assert_eq!(list_tasks(&conn, true).unwrap().len(), 1);
+        // And a later move works again once the log does.
+        conn.execute_batch("DROP TRIGGER no_log").unwrap();
+        set_task_status(&conn, &id, "done").unwrap();
+        assert_eq!(log_of(&conn, &id).len(), 2);
+    }
+
+    /// Every writer of a board row's status is one this log covers. A new
+    /// `INSERT INTO task_detail` or `SET status` on it, outside the writers
+    /// counted here, is a move the log would never see.
+    #[test]
+    fn no_writer_of_a_board_status_sits_outside_the_log() {
+        let code = |src: &str| src.split("#[cfg(test)]").next().unwrap().to_string();
+        let sources = [
+            ("gtd.rs", code(include_str!("gtd.rs"))),
+            ("extract.rs", code(include_str!("extract.rs"))),
+            ("graph.rs", code(include_str!("graph.rs"))),
+            ("fact.rs", code(include_str!("fact.rs"))),
+            ("episode.rs", code(include_str!("episode.rs"))),
+            ("linkers.rs", code(include_str!("linkers.rs"))),
+        ];
+        let count = |needle: &str| -> Vec<(&str, usize)> {
+            sources
+                .iter()
+                .map(|(name, src)| (*name, src.matches(needle).count()))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
+        assert_eq!(
+            count("INSERT INTO task_detail"),
+            vec![("gtd.rs", 1), ("extract.rs", 1)],
+            "a new creator of board rows must call record_task_created"
+        );
+        assert_eq!(
+            count("UPDATE task_detail SET status"),
+            vec![("gtd.rs", 1)],
+            "a new writer of a task's status must go through set_task_status_by"
+        );
+        assert_eq!(
+            sources[1].1.matches("record_task_created").count(),
+            1,
+            "extract.rs creates a board row and must log it"
+        );
     }
 }
