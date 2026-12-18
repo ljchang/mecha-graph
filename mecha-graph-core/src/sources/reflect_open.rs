@@ -69,7 +69,22 @@ struct Scan {
     notes: usize,
     summary: Summary,
     paths: HashSet<String>,
+    // Folders the scan met and could not look inside, each with a trailing
+    // slash: everything beneath one is present for all the scan knows.
+    shut: Vec<String>,
     files: Vec<Note>,
+}
+
+impl Scan {
+    /// Whether the scan met this path, or a folder above it that it could
+    /// not look inside. Such a note is neither gone nor up for adoption.
+    fn met(&self, path: &str) -> bool {
+        self.paths.contains(path) || self.shut.iter().any(|dir| path.starts_with(dir.as_str()))
+    }
+
+    fn shut(&mut self, dir: &Path) {
+        self.shut.push(format!("{}/", dir.to_string_lossy()));
+    }
 }
 
 pub fn probe(dir: &Path) -> Result<String> {
@@ -177,7 +192,11 @@ impl Scan {
                     // and then could not be looked at.
                     if !root {
                         let e = Error::from(io::Error::from(e));
-                        self.summary.unread(&relative.join(name), &why(&e));
+                        let entry = relative.join(name);
+                        self.summary.unread(&entry, &why(&e));
+                        // A note or a folder of notes; it is not known which.
+                        self.paths.insert(entry.to_string_lossy().into_owned());
+                        self.shut(&entry);
                     }
                     continue;
                 }
@@ -212,6 +231,7 @@ impl Scan {
                         });
                     if let Err(e) = listed {
                         self.summary.unread(&relative.join(name), &why(&e));
+                        self.shut(&relative.join(name));
                     }
                 }
             } else if !root && ty.is_file() && is_conflict_copy(name) {
@@ -504,11 +524,13 @@ struct Existing {
 }
 
 impl Existing {
-    fn load(conn: &Connection, files: &[Note], seen: &HashSet<String>) -> Result<Self> {
+    fn load(conn: &Connection, scan: &Scan) -> Result<Self> {
+        let files = &scan.files;
         let mut existing = Self::default();
-        // A file the scan saw and could not take (unreadable, not UTF-8,
-        // oversize, empty for a moment during a pull) still owns its
-        // episode: no other note may adopt it.
+        // A file the scan met and could not take (unreadable, not UTF-8,
+        // oversize, empty for a moment during a pull, or beneath a folder
+        // that would not open) still owns its episode: no other note may
+        // adopt it.
         let read: HashSet<&String> = files.iter().map(|n| &n.path).collect();
         let keys: HashSet<&String> = files
             .iter()
@@ -533,7 +555,7 @@ impl Existing {
                 let path = row.get::<_, Option<String>>(3)?;
                 if path
                     .as_ref()
-                    .is_some_and(|p| seen.contains(p) && !read.contains(p))
+                    .is_some_and(|p| scan.met(p) && !read.contains(p))
                 {
                     continue;
                 }
@@ -577,7 +599,7 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
     // counted and left out.
     scan.files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut seen = HashSet::new();
-    let mut summary = scan.summary;
+    let mut summary = std::mem::take(&mut scan.summary);
     scan.files.retain(|n| {
         let fresh = n.date.is_some() || seen.insert(n.key.clone());
         if !fresh {
@@ -585,12 +607,20 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
         }
         fresh
     });
-    let existing = Existing::load(conn, &scan.files, &scan.paths)?;
+    let existing = Existing::load(conn, &scan)?;
     let now = ids::now();
     let mut taken = HashSet::new();
+    // A file's own path is the stronger claim on an episode, whatever order
+    // the files are read in: a title match never takes one of these.
+    let reserved: HashSet<String> = scan
+        .files
+        .iter()
+        .filter(|n| n.date.is_none() && !existing.times.contains_key(&n.key))
+        .filter_map(|n| existing.by_path.get(&n.path).cloned())
+        .collect();
     let mut report = IngestReport::default();
     let mut daily_changes = 0;
-    for note in scan.files {
+    for note in std::mem::take(&mut scan.files) {
         let mut adopted = false;
         // Adopted and saying the same thing, spacing aside.
         let mut same_words = false;
@@ -625,7 +655,8 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
                 let name = title(note.body(), &note.path);
                 let old = existing.by_path.get(&note.path).or_else(|| {
                     match existing.candidates.get(&name).map(Vec::as_slice) {
-                        Some([old]) => Some(old),
+                        // Never one that another file's own path owns.
+                        Some([old]) if !reserved.contains(old) => Some(old),
                         _ => None,
                     }
                 });
@@ -708,7 +739,7 @@ fn import(conn: &Connection, mut scan: Scan) -> Result<IngestReport> {
     // Zip-only notes have no folder path and cannot have disappeared.
     let mut stmt = conn.prepare("SELECT source_ref FROM episode WHERE source IN ('reflect.note','reflect.daily') AND source_ref IS NOT NULL")?;
     for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        if !scan.paths.contains(&path?) {
+        if !scan.met(&path?) {
             summary.missing += 1;
         }
     }

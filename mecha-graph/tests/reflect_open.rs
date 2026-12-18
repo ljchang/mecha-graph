@@ -691,3 +691,57 @@ fn a_note_the_reader_could_not_take_keeps_its_episode_from_a_namesake() {
     assert_eq!(kept.body, "# Kiln\nFirst firing");
     assert_ne!(get(&conn, "path:notes/Archive/Kiln.md").id, first);
 }
+
+#[test]
+fn a_note_under_a_folder_that_will_not_open_is_neither_gone_nor_adopted() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Studio::new();
+    s.write("notes/shut/Slip.md", "# Slip\nPoured on Monday");
+    s.add();
+    s.sync();
+    let conn = s.db();
+    let first = get(&conn, "path:notes/shut/Slip.md").id;
+    let shut = s.root.join("notes/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&shut).is_ok() {
+        // Root lists through any mode, so there is nothing to test there.
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    s.write("notes/Slip.md", "# Slip\nAn unrelated note");
+    let log = s.sync();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        log.contains("0 adopted, 0 notes no longer in the folder")
+            && log.contains("+1 inserted")
+            && log.contains("1 unreadable"),
+        "{log}"
+    );
+    let kept = get(&conn, "path:notes/shut/Slip.md");
+    assert_eq!(kept.id, first);
+    assert_eq!(kept.body, "# Slip\nPoured on Monday");
+}
+
+#[test]
+fn a_files_own_path_beats_an_earlier_files_title_match() {
+    // The note gains an id and a new title in one edit, and a new note that
+    // sorts before it takes the old title. The episode stays with its file.
+    let s = Studio::new();
+    s.write("notes/Kiln.md", "# Kiln\nFirst firing");
+    s.add();
+    s.sync();
+    let conn = s.db();
+    let first = get(&conn, "path:notes/Kiln.md").id;
+    s.write(
+        "notes/Kiln.md",
+        &format!("---\nid: {ULID}\n---\n# Furnace\nFirst firing"),
+    );
+    s.write("notes/Archive/Kiln.md", "# Kiln\nSomething else entirely");
+    let log = s.sync();
+    assert!(
+        log.contains("1 adopted") && log.contains("+1 inserted"),
+        "{log}"
+    );
+    assert_eq!(get(&conn, ULID).id, first);
+    assert_ne!(get(&conn, "path:notes/Archive/Kiln.md").id, first);
+}

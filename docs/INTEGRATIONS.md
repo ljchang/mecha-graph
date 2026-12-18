@@ -99,6 +99,11 @@ runs `reflect-process` to promote structured notes.
   with that title allow adoption. The episode keeps its identity and original time as its key
   changes. No match or an ambiguous match creates a new episode.
   Tombstoned keys stay deleted.
+- An episode is never adopted away from a file that is still there. One
+  whose file the scan met and could not take (unreadable, not UTF-8,
+  oversize, empty, or beneath a folder that would not open) is no
+  candidate, and neither is one a file's own path already claims, whatever
+  order the files are read in. Such a note is not reported as gone either.
 - An adopted note keeps its extraction state when it says the same words,
   spacing aside: the same note written slightly differently by another app
   is not read by the extractor again. One whose words changed since the
