@@ -161,12 +161,12 @@ pub fn health(conn: &Connection) -> Result<HealthStats> {
         merge_queue_depth: scalar("SELECT COUNT(*) FROM fact_candidate WHERE status = 'proposed'")?,
         live_contradictions: crate::fact::live_contradictions(conn)?.len() as i64,
         unfit_parents: crate::gtd::unfit_parent_count(conn)?,
-        decayed_beliefs: conn.query_row(
+        decayed_beliefs: scalar(&format!(
             "SELECT COUNT(*) FROM fact
-             WHERE valid_to IS NOT NULL AND invalidated_at IS NULL",
-            [],
-            |r| r.get(0),
-        )?,
+             WHERE valid_to IS NOT NULL AND invalidated_at IS NULL
+               AND uid NOT IN (SELECT uid FROM ({}))",
+            crate::expiry::ACTIVE
+        ))?,
         llm_only_facts: scalar(
             "SELECT COUNT(*) FROM fact_current WHERE extractor = 'llm' AND observation_count <= 1",
         )?,

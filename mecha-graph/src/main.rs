@@ -8,7 +8,8 @@ mod tui;
 use clap::{Parser, Subcommand};
 use mecha_graph_core::trust::{with_evidence_status, Quotes};
 use mecha_graph_core::{
-    db, embed, entity_audit, episode, eval, fact, graph, gtd, rollup, router, sources, stats,
+    db, embed, entity_audit, episode, eval, expiry, fact, graph, gtd, rollup, router, sources,
+    stats,
 };
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -613,7 +614,7 @@ enum Command {
     /// record, what the precision gate blocks from extraction, and — with
     /// --floor — utility demotions (dry unless --apply)
     Utility {
-        /// Days a fact must have been live to count as retrieval opportunity
+        /// Minimum age in days for live facts. Facts still closed by expiry always count
         #[arg(long, default_value_t = 21)]
         days: i64,
         /// Classes with fewer eligible facts than this are not measured
@@ -694,6 +695,18 @@ enum Command {
         /// Report without writing
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Preview unsupported shadow facts whose evidence window has elapsed
+    Expire {
+        /// Close eligible facts and print an undo command to stderr if any close
+        #[arg(long)]
+        apply: bool,
+        /// Maximum closes, oldest clock first
+        #[arg(long, default_value_t = expiry::DEFAULT_LIMIT)]
+        limit: usize,
+        /// Reopen one run's expiries unless a live replacement or dispute blocks them
+        #[arg(long, value_name = "RUN-ID", conflicts_with_all = ["apply", "limit"])]
+        undo: Option<String>,
     },
     /// Decay sweep: re-derive every co-occurrence belief, close
     /// the ones whose statistic has collapsed (valid time only — decay is
@@ -1472,9 +1485,16 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
 
     let conn = match cli.command {
         Command::Evidence
+        | Command::Expire {
+            apply: false,
+            undo: None,
+            ..
+        }
         | Command::EvidenceCompare { .. }
         | Command::OrgIdentity { apply: false, .. } => db::open_read_only(&db_path)?,
-        Command::OrgIdentity { apply: true, .. } => db::open_existing(&db_path)?,
+        Command::Expire { .. } | Command::OrgIdentity { apply: true, .. } => {
+            db::open_existing(&db_path)?
+        }
         _ => db::open(&db_path)?,
     };
 
@@ -4387,6 +4407,27 @@ reject: it was never true (retracted; the class learns)"
             }
         }
 
+        Command::Expire { undo: Some(run), .. } => {
+            let r = expiry::undo(&conn, &run)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("reopened {} · live conflicts {} · unchanged {}", r.reopened, r.conflicts, r.unchanged);
+            }
+        }
+
+        Command::Expire { apply, limit, undo: None } => {
+            let (report, run) = expiry::sweep(&conn, apply, limit)?;
+            if let Some(run) = run {
+                eprintln!("Undo with mecha-graph expire --undo {run}");
+            }
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render::render_expiry(&report, apply, &style()));
+            }
+        }
+
         Command::Decay { dry_run } => {
             let r = mecha_graph_core::decay::sweep_npmi(&conn, dry_run)?;
             if dry_run {
@@ -4973,6 +5014,22 @@ reject: it was never true (retracted; the class learns)"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_headings_follow_terminal_style() {
+        let style = render::Style { enabled: true };
+        let text = render::render_expiry(&expiry::Report::default(), false, &style);
+        for heading in [
+            "Expiry dry run (nothing changed)",
+            "Eligible by evidence and acceptance",
+            "Eligible by age in days",
+            "Eligible by predicate (top 15)",
+            "Protected",
+            "Kept only by retrieval",
+        ] {
+            assert!(text.contains(&style.bold(heading)), "{heading}");
+        }
+    }
 
     #[test]
     fn repairs_reject_a_merged_id_even_when_it_matches_an_alias() {

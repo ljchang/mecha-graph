@@ -178,6 +178,9 @@ run "$PKG" repair-parents --text
 # visibly via `mecha-graph stats`. MUST follow link: it reads the fresh mention table.
 run "$PKG" decay
 
+# Preview unsupported facts only. Log the counts without closing anything.
+run "$PKG" expire --text
+
 # D3 corrections backfill: kg_upsert processes meta.corrections inline;
 # this drains anything that arrived another way or failed mid-flight.
 run "$PKG" corrections

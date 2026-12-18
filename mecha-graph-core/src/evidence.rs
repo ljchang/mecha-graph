@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Serialize)]
 pub struct Evidence {
+    pub expired: crate::expiry::ExpiredCounts,
     pub routes: BTreeMap<&'static str, Tiers>,
     /// Subtotals of the undetermined route, keyed by the reason.
     pub undetermined: BTreeMap<&'static str, Tiers>,
@@ -34,7 +35,7 @@ pub struct Tiers {
 }
 
 impl Tiers {
-    fn add(&mut self, shadow: bool) {
+    pub(crate) fn add(&mut self, shadow: bool) {
         self.total += 1;
         if shadow {
             self.shadow += 1;
@@ -694,6 +695,7 @@ fn report_at(conn: &Connection, now: &str) -> Result<Evidence> {
     }
     let all = all.finish();
     Ok(Evidence {
+        expired: crate::expiry::counts(conn)?,
         routes, undetermined, tiers: tiers.finish(&all), all, llm: llm.finish(), shadow_age,
         works_at: works_at.counts,
         pending: pending(conn, now)?,

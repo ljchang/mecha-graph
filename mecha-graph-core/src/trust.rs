@@ -188,6 +188,10 @@ pub(crate) fn sighting_sql(method: &str) -> String {
     )
 }
 
+/// Episode-backed observations used by measurement and the expiry clock.
+pub(crate) const SIGHTING_OBSERVATION: &str =
+    "o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL";
+
 /// Shared input for measurement and excerpts. Preserve citation-only facts
 /// and distinct methods on the same episode. Verification needs no episode.
 fn citations(scope: &str) -> String {
@@ -200,7 +204,7 @@ fn citations(scope: &str) -> String {
             UNION
             SELECT o.fact_id, o.episode_id, o.kind, o.method
             FROM fact_observation o JOIN facts f ON f.id=o.fact_id
-            WHERE (o.kind IN ('asserted','corroborated') AND o.episode_id IS NOT NULL)
+            WHERE ({SIGHTING_OBSERVATION})
                OR (o.kind='verified' AND o.method='user')
          )"
     )

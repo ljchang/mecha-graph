@@ -358,6 +358,52 @@ pub fn render_org_identity(report: &mecha_graph_core::orgid::Report, style: &Sty
     out
 }
 
+pub fn render_expiry(r: &mecha_graph_core::expiry::Report, apply: bool, style: &Style) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if !apply {
+        writeln!(out, "{}", style.bold("Expiry dry run (nothing changed)")).unwrap();
+    }
+    writeln!(
+        out,
+        "scanned {} · eligible {} · within limit {} · closed {} · limit {} · remaining {}",
+        r.scanned, r.eligible, r.within_limit, r.closed, r.limit, r.remaining
+    )
+    .unwrap();
+    writeln!(out, "{}", style.bold("Eligible by evidence and acceptance")).unwrap();
+    writeln!(
+        out,
+        "unverified {} · repeated {} · reviewed {} · shadow {}",
+        r.by_tier.unverified, r.by_tier.repeated, r.by_acceptance.reviewed, r.by_acceptance.shadow
+    )
+    .unwrap();
+    writeln!(out, "{}", style.bold("Eligible by age in days")).unwrap();
+    for label in mecha_graph_core::expiry::AGE_BANDS {
+        writeln!(
+            out,
+            "  {label:<24} {}",
+            r.by_age_days.get(label).copied().unwrap_or_default()
+        )
+        .unwrap();
+    }
+    writeln!(out, "{}", style.bold("Eligible by predicate (top 15)")).unwrap();
+    for (label, count) in &r.by_predicate {
+        writeln!(out, "  {label:<24} {count}").unwrap();
+    }
+    let p = &r.protected;
+    writeln!(out, "{}", style.bold("Protected")).unwrap();
+    writeln!(out, "denials {} · aggregates {} · corrections {} · task associations {} · disputes {} · confirmed {} · accepted {}",
+        p.denial, p.aggregate, p.correction, p.task_association, p.dispute, p.confirmed, p.accepted).unwrap();
+    writeln!(
+        out,
+        "{} {}",
+        style.bold("Kept only by retrieval"),
+        r.kept_by_retrieval
+    )
+    .unwrap();
+    out
+}
+
 pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &Style) -> String {
     use std::fmt::Write;
 
@@ -385,6 +431,17 @@ pub fn render_evidence(report: &mecha_graph_core::evidence::Evidence, style: &St
         )
         .unwrap();
     }
+
+    let expired = &report.expired;
+    writeln!(
+        out,
+        "\n{} {} · unverified {} · repeated {}",
+        style.bold("Expired facts"),
+        expired.total,
+        expired.unverified,
+        expired.repeated
+    )
+    .unwrap();
 
     for (name, c) in [("LLM", &report.llm), ("All", &report.all)] {
         writeln!(
@@ -587,7 +644,7 @@ pub fn render_stats(h: &HealthStats, style: &Style) -> String {
         h.merge_queue_depth, h.live_contradictions, h.llm_only_facts
     ));
     out.push_str(&format!(
-        "  decayed beliefs {} (valid time closed, never invalidated)\n",
+        "  decayed beliefs {} (valid time closed by decay; expiry is counted apart)\n",
         h.decayed_beliefs
     ));
 

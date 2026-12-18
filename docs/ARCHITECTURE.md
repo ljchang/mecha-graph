@@ -125,21 +125,20 @@ both, embed the sentence, walk the triple.
   because the surfaces where you'd re-ask are exactly where a denial has
   to be readable.
 
-**Three ways a belief stops being current**, and the difference is not
-cosmetic — it is what the two timelines are *for*:
+**Four ways a belief stops being current**
 
 | | Means | Sets |
 |---|---|---|
 | supersede | replaced by a better value | both timestamps |
 | decay | true then, false now (the world moved) | valid time only |
+| expiry | a shadow fact went too long without support or use | valid time only, with a `belief_expired` event |
 | never-true | we were wrong to believe it at all | system time + a zero-length valid window |
 
-Only decay leaves `invalidated_at` NULL, so `facts_as_of` keeps
-answering correctly for the period the belief actually held, and no
-producing class is blamed for having been right at the time. A
+Decay and expiry leave `invalidated_at` NULL. Both keep the earlier
+period visible to `facts_as_of` without penalising the producer. A
 never-true retraction collapses valid time to a point so no as-of date
-serves it. All three remove a fact from retrieval; `kg_timeline` still
-shows the whole history.
+serves it. All four remove the fact from live retrieval.
+`kg_timeline` still shows the whole history.
 
 ## How episodes become facts: the trust ladder
 
@@ -253,7 +252,8 @@ The report counts each acceptance route by evidence tier in
 `tiers.by_route`. For example, `precheck_auto.unverified` counts facts
 attributed to the ladder that still lack corroboration. The stored
 `fact.tier` tracks acceptance. It supplies no evidence on its own.
-Reading a fact leaves its history, acceptance and expiry unchanged.
+Reading a fact leaves its support and acceptance unchanged. A logged
+retrieval can postpone expiry.
 
 `mecha-graph org-identity --ror <PATH> [--apply] [--json]` streams an
 operator-supplied ROR v2 dump and counts distinct active registry ids.
@@ -338,6 +338,75 @@ Only a new eligible sighting increments the counter, and precheck
 recomputes confidence from the trail. Redaction and undo use the same
 filter when adjusting counts. On existing rows, `observation_count` is
 historical and `mecha-graph recompute-confidence` does not backfill it.
+
+### Expiry of unsupported shadow facts
+
+Accepted facts (`fact.tier = 'reviewed'`) never expire by time, whatever
+their evidence tier. We preserve acceptance history. For older facts the
+graph cannot tell whether the owner accepted a fact by hand or a machine
+accepted it automatically. Serving already discounts weaker evidence by
+tier. Only shadow facts can lapse, including facts with an unknown
+acceptance value, following `Fact::is_shadow`.
+
+`expire` uses `trust::measure_facts` for both reviewed and shadow facts.
+The provisional windows in `expiry.rs` are 90 days for Unverified shadows
+and 365 days for Repeated shadows. Confirmed facts never expire by time.
+The sweep requires no review and never changes trust. If measurement
+fails, it exits with `evidence_off` and closes nothing. An unreadable
+clock on a fact subject to expiry also stops the run before the first close.
+
+The clock starts at the latest of ingestion, the last eligible sighting's
+`fact_observation.observed_at` and the last fact retrieval in
+`retrieval_touch.last_at`. All three are system times. Importing an old
+message today starts a new clock today. The episode date still helps
+determine the evidence tier. Only asserted and corroborated sightings
+with an eligible episode and method reset the clock. Agent, probe and
+aggregate observations cannot reset it. Retrieval is a conservative
+stand-in for useful use until we can measure that directly. A result
+can reach a context pack without helping the reader.
+
+Denials preserve rejection memory. Corrections, aggregate derivations
+(`fact::is_aggregate_method`) and all `gtd::TASK_ENTITY_PREDICATES` stay
+out of expiry. The board derives previous waits from closed `waiting_on`
+edges. The decay sweep rechecks NPMI independently.
+
+`flag_shown` records past displays. The sweep protects both sides of
+current single-valued node conflicts and contested positive and negative
+claims using the live conditions in `flags.rs`. It also protects a live
+fact with a disputed observation and any statement named by a pending
+`precheck_contradicts` flag. Precheck records only the statement, so
+every exact match stays protected until the proposal leaves the queue.
+
+The report counts each protected fact once, under the first matching
+reason in this order — `denial`, `aggregate`, `correction`, `task_association`,
+`dispute`, `confirmed`, `accepted`. An accepted fact with Confirmed evidence
+therefore counts under `protected.confirmed`. The report keeps the
+`by_acceptance` shape with `reviewed` at zero and both `shadow` and `total`
+equal to `eligible`. Every eligible fact has the same acceptance route,
+so the sweep skips route classification.
+
+If the cap leaves nothing to close or no fact qualifies, `--apply` returns
+the report without creating a run. Otherwise it calls
+`fact::close_valid_time` and writes `belief_expired`
+events to `event_log` with the run id, tier and closing time. The
+`expiry_run` event records the run id, time and counts. The closes and
+events commit together. As with decay, the existing FTS and vector rows
+stay in place and live reads filter them out. A later assertion starts
+a separate fact with its own evidence trail.
+
+Undo clears `valid_to` only for a closure still owned by that run.
+It counts a live replacement or any dispute the sweep would protect as
+a conflict and leaves that fact closed. It logs `expiry_undone` for
+each reopened fact and `expiry_undo_run` for the totals. Ledger order
+distinguishes runs even in the same second. Undo leaves the clock alone.
+`evidence` counts facts still closed by expiry by their tier at closure.
+`verify --fact` identifies an expired reference and `stats` excludes
+expiries from the decay count. `ladder::class_utility` uses `expiry::ACTIVE`
+to keep every fact still closed by expiry in its class's eligible count.
+An earlier fact retrieval still counts as a hit. This keeps a sweep from
+raising a class's retrieval rate by removing misses or pushing the class
+below the minimum sample size. Undo returns the fact to the usual live
+opportunity window.
 
 ## Retrieval — filter first, rank second
 
@@ -439,8 +508,8 @@ The envelope omits each of the following fields when it has nothing to report.
   plaintext source files are deleted after verified capture; analytical
   snapshots come from `mecha-graph decrypt` and are transaction-pinned.
 - **Nightly** (03:30 cron): source sync →
-  linker cascade → GPU-gated embed + LLM extract → precheck → scope
-  summaries → `MEMORY.md` boot context → health alerts. Everything is
+  linker cascade → decay → read-only expiry preview → GPU-gated embed +
+  LLM extract → precheck → scope summaries → `MEMORY.md` boot context → health alerts. Everything is
   cursored and idempotent; a missed night just catches up.
 - **Eval**: `~/.mecha-graph/eval/gold.jsonl` (outside the repo — it is mined
   from real episodes; `--gold` or `MECHA_GRAPH_GOLD` override) is a regression

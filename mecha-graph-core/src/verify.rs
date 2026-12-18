@@ -88,7 +88,12 @@ pub fn verify_fact(conn: &Connection, uid: &str) -> Result<ClaimCheck> {
         return Ok(missing(uid, "no fact with this uid"));
     };
     if f.valid_to.is_some() || f.invalidated_at.is_some() {
-        return Ok(missing(uid, "fact is superseded — a stale provenance ref"));
+        let detail = if crate::expiry::is_expired(conn, uid)? {
+            "fact expired for lack of support"
+        } else {
+            "fact is no longer live — a stale provenance ref"
+        };
+        return Ok(missing(uid, detail));
     }
     fact::attach_evidence(
         conn,

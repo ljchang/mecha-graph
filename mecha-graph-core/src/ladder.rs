@@ -475,7 +475,7 @@ pub struct ClassUtility {
     /// Live facts in the class (any tier — utility asks whether the class
     /// is worth having at all, not whether review got to it).
     pub live: i64,
-    /// Live facts old enough to have had retrieval opportunity.
+    /// Live facts old enough for retrieval, plus facts still closed by expiry.
     pub eligible: i64,
     /// Eligible facts a context pack has ever served.
     pub retrieved: i64,
@@ -492,26 +492,32 @@ pub struct UtilityFloors {
     pub floor: f64,
     /// Classes with fewer eligible facts than this are not measured.
     pub min_eligible: i64,
-    /// Days a fact must have been live to count as an opportunity.
+    /// Minimum age for a live fact to count as an opportunity.
     pub opportunity_days: i64,
 }
 
-/// Per-class retrieval record over facts older than the opportunity
-/// window. Class identity is (extractor, predicate) — the extractor on a
-/// minted fact IS the proposer that staged it.
+/// Per-class retrieval record by (extractor, predicate). Expiry preferentially
+/// closes misses, so keep those opportunities and any earlier retrievals in
+/// the rate even when a class has no live facts left.
 pub fn class_utility(conn: &Connection, opportunity_days: i64) -> Result<Vec<ClassUtility>> {
     let cutoff = format!("-{opportunity_days} days");
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(f.extractor,'?') AS proposer, f.predicate,
-                COUNT(*) AS live,
-                SUM(f.ingested_at <= datetime('now', ?1)) AS eligible,
-                SUM(f.ingested_at <= datetime('now', ?1) AND t.ref_id IS NOT NULL) AS retrieved
-         FROM fact f
+    let mut stmt = conn.prepare(&format!(
+        "WITH expired AS ({}), opportunities AS (
+             SELECT uid, COALESCE(extractor,'?') AS proposer, predicate,
+                    valid_to IS NULL AS live,
+                    valid_to IS NOT NULL OR ingested_at <= datetime('now', ?1) AS eligible
+             FROM fact
+             WHERE invalidated_at IS NULL
+               AND (valid_to IS NULL OR uid IN (SELECT uid FROM expired))
+         )
+         SELECT proposer, predicate, SUM(f.live) AS live, SUM(f.eligible) AS eligible,
+                SUM(f.eligible AND t.ref_id IS NOT NULL) AS retrieved
+         FROM opportunities f
          LEFT JOIN retrieval_touch t ON t.kind = 'fact' AND t.ref_id = f.uid
-         WHERE f.valid_to IS NULL AND f.invalidated_at IS NULL
-         GROUP BY proposer, f.predicate
-         ORDER BY proposer, f.predicate",
-    )?;
+         GROUP BY proposer, predicate
+         ORDER BY proposer, predicate",
+        crate::expiry::ACTIVE
+    ))?;
     let rows = stmt
         .query_map(params![cutoff], |r| {
             let eligible: i64 = r.get::<_, Option<i64>>("eligible")?.unwrap_or(0);
