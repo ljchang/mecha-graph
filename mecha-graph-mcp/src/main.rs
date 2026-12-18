@@ -247,8 +247,8 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "include_closed": { "type": "boolean", "description": "Also return done/dropped tasks (default false)" },
-                    "statuses": { "type": "array", "items": { "type": "string", "enum": gtd::TASK_STATUSES }, "description": "Narrow the board to these statuses. Closed tasks still require include_closed." },
-                    "now": { "type": "boolean", "description": "Only tasks with this now flag" },
+                    "statuses": { "type": "array", "items": { "type": "string", "enum": gtd::TASK_STATUSES }, "description": "An empty array applies no status filter. Closed tasks still require include_closed." },
+                    "now": { "type": ["boolean", "null"], "description": "Only tasks with this now flag. Omit or pass null for either." },
                     "entity": { "type": "string", "description": "Only tasks associated with this person, project or topic, by name or node id. Unions three associations: `about` (what the task concerns — survives completion), `waiting_on` (who currently holds the ball — cleared when the task closes) and `assigned_to`, plus tasks whose parent project IS this node. An unknown name is an error, not an empty list." }
                 }
             }
@@ -262,8 +262,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
-                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit to leave unchanged, null or an empty string to clear. Starts no work." },
-                    "now": { "type": "boolean", "description": "The owner's now flag" },
+                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null for no notes. Starts no work." },
+                    "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Defaults to false if omitted or null." },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
                     "project": { "type": "string", "description": "Parent, by name or node id — must resolve to exactly one existing node of a container type (project, goal, area, topic, org…); never a task, person, agent, place, event, event_series, document or artifact" },
                     "context": { "type": "string", "description": "GTD context tag, e.g. '@email', '@lab'" },
@@ -298,8 +298,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
-                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit to leave unchanged, null or an empty string to clear. Starts no work." },
-                    "now": { "type": "boolean", "description": "The owner's now flag" },
+                    "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null to leave unchanged. An empty string clears notes. Starts no work." },
+                    "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Omit or pass null to leave unchanged." },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
                     "defer": { "type": "string", "description": "Hide until this date; \"\" clears" },
                     "context": { "type": "string", "description": "New context tag; \"\" clears" },
@@ -1328,7 +1328,7 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
 
 fn now_arg(args: &Value) -> mecha_graph_core::Result<Option<bool>> {
     match args.get("now") {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         _ => Err(mecha_graph_core::Error::Other(
             "`now` must be a boolean".into(),
@@ -1341,13 +1341,9 @@ fn task_fields(args: &Value) -> mecha_graph_core::Result<gtd::TaskFields<'_>> {
     if let Some(s) = status {
         gtd::validate_status(s)?;
     }
-    let notes = match args.get("notes") {
-        Some(Value::Null) => Some(""),
-        _ => scalar_arg(args, "notes")?,
-    };
     Ok(gtd::TaskFields {
         status,
-        notes,
+        notes: scalar_arg(args, "notes")?,
         now: now_arg(args)?,
     })
 }
@@ -1383,14 +1379,12 @@ fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Val
         }
         None => (None, None),
     };
-    let statuses = (!args["statuses"].is_null())
-        .then(|| name_array(args, "statuses"))
-        .transpose()?;
+    let statuses = name_array(args, "statuses")?;
     let tasks = gtd::task_board(
         conn,
         include_closed,
         entity.as_ref().map(|n| n.id.as_str()),
-        statuses.as_deref(),
+        (!statuses.is_empty()).then_some(statuses.as_slice()),
         now_arg(args)?,
     )?;
     let evidence_off = tasks.iter().any(|t| t.evidence_off);
@@ -2300,6 +2294,7 @@ mod tests {
         assert_eq!(other["task"]["now"], false);
         let list = |args| kg_task_list(&conn, &args).unwrap()["items"].clone();
         assert_eq!(list(json!({})).as_array().unwrap().len(), 2);
+        assert_eq!(list(json!({"statuses": []})), list(json!({})));
         assert_eq!(list(json!({"now": true})), json!([task]));
         assert_eq!(list(json!({"now": false})), json!([other["task"]]));
         let old = ["next", "inbox", "scheduled", "waiting", "done", "dropped"];
@@ -2307,7 +2302,7 @@ mod tests {
         let edit = kg_task_update(
             &conn,
             &json!({
-                "task": made["id"], "status": "next", "notes": null, "now": false
+                "task": made["id"], "status": "next", "notes": "", "now": false
             }),
         )
         .unwrap();
@@ -2315,6 +2310,46 @@ mod tests {
         assert!(edit["task"]["notes"].is_null());
         assert_eq!(edit["task"]["now"], false);
         assert_eq!(list(json!({"now":true})), json!([]));
+    }
+
+    #[test]
+    fn task_fields_null_notes_preserve_owner_text_on_a_status_move() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(
+            &conn,
+            &json!({"name":"Check latch", "notes":"Retest", "now":true}),
+        )
+        .unwrap();
+        let edit = kg_task_update(
+            &conn,
+            &json!({"task":made["id"], "status":"next", "notes":null}),
+        )
+        .unwrap();
+        assert_eq!(edit["task"]["status"], "next");
+        assert_eq!(edit["task"]["notes"], "Retest");
+        let edit = kg_task_update(
+            &conn,
+            &json!({"task":made["id"], "status":"working", "notes":null, "now":null}),
+        )
+        .unwrap();
+        assert_eq!(edit["task"]["status"], "working");
+        assert_eq!(edit["task"]["notes"], "Retest");
+        assert_eq!(edit["task"]["now"], true);
+        assert_eq!(gtd::task_events(&conn, None).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn task_fields_nulls_use_defaults_on_create_and_do_not_filter() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(
+            &conn,
+            &json!({"name":"Check latch", "notes":null, "now":null}),
+        )
+        .unwrap();
+        assert!(made["task"]["notes"].is_null());
+        assert_eq!(made["task"]["now"], false);
+        let board = kg_task_list(&conn, &json!({"now":null})).unwrap();
+        assert_eq!(board["items"], json!([made["task"]]));
     }
 
     #[test]
@@ -2328,7 +2363,7 @@ mod tests {
                 .find(|t| t["name"] == name)
                 .unwrap();
             let props = &tool["inputSchema"]["properties"];
-            assert_eq!(props["now"]["type"], "boolean");
+            assert_eq!(props["now"]["type"], json!(["boolean", "null"]));
             if name == "kg_task_list" {
                 assert_eq!(
                     props["statuses"]["items"]["enum"],

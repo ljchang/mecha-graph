@@ -106,16 +106,20 @@ contradictions and near-duplicates, and unresolvable subjects.
 The board order is `working`, `next`, `inbox`, `scheduled`, `waiting`,
 `done`, `dropped`. The MCP equivalents are `kg_task_list` (optional
 `statuses` array and `now` boolean), `kg_task_create` and `kg_task_update`.
-Both writers return the row under `task`. Sending `notes: null` or an
-empty string clears notes. Omitting the field preserves them.
+An empty `statuses` array leaves the board unfiltered by status. Both
+writers return the row under `task`. A JSON `null` for `notes` or `now`
+acts like an omitted field. Use `notes: ""` to clear the text and
+`now: false` to clear the flag.
 
-The TUI's board screen moves a task with one key per status. Closing a task
-(`d`, `x`) or reopening one writes straight to the database unless
-`[board] close_through` is set in `~/.mecha-graph/config.toml`; set (to
-`"mecha"`, or a path to it), those moves go through `mecha tasks set …
---surface graph-tui` so mecha records and appraises them, and are refused,
-with nothing changed, when that program is missing or the TUI is not on the
-default database. See docs/ARCHITECTURE.md, "Boundaries".
+By default the CLI and TUI write status changes directly. Set
+`[board] close_through` to `"mecha"` or its path in
+`~/.mecha-graph/config.toml` to have mecha record and appraise closures.
+The TUI sends closes (`d`, `x`) and reopens through `mecha tasks set …
+--surface graph-tui`. The CLI refuses the entire edit for those moves.
+Use `mecha tasks set <task> --status <status>` on the default board.
+For a new task, create it open first. To switch between `done` and
+`dropped`, reopen it first. Moves between open statuses stay direct.
+See docs/ARCHITECTURE.md, "Boundaries".
 
 ## Maintain and repair
 

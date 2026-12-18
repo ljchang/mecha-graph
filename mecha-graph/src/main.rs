@@ -58,6 +58,27 @@ impl TaskFields {
     }
 }
 
+fn require_direct_status(
+    db: &std::path::Path,
+    from: Option<&str>,
+    to: &str,
+) -> mecha_graph_core::Result<()> {
+    // A new task starts open for routing purposes, even when created closed.
+    let why = match closure::configured_route(db, from.unwrap_or("inbox"), to) {
+        closure::Route::Direct => return Ok(()),
+        closure::Route::Through(_) => "[board] close_through is set".to_string(),
+        closure::Route::Refuse(why) => why,
+    };
+    let first = if from.is_none() {
+        "create the task open first, then "
+    } else {
+        ""
+    };
+    Err(mecha_graph_core::Error::Other(format!(
+        "nothing was changed: {why} — {first}use mecha tasks set <task> --status {to} on the default board"
+    )))
+}
+
 fn print_task(
     conn: &mecha_graph_core::rusqlite::Connection,
     id: &str,
@@ -3166,11 +3187,23 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             }
         }
         Command::TaskCreate { name, fields } => {
+            if let Some(to) = fields.status.as_deref() {
+                require_direct_status(&db_path, None, to)?;
+            }
             let id = gtd::create_task_with_fields(&conn, &name, None, None, None, fields.fields(), &gtd::Who::through("graph-cli"))?;
             print_task(&conn, &id, want_json(cli_json, cli_text))?;
         }
         Command::TaskUpdate { task, fields } => {
-            gtd::update_task_fields(&conn, &task, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            // Keep the read and write together so a concurrent close cannot
+            // turn a direct move into an unrecorded reopen.
+            let tx = conn.unchecked_transaction()?;
+            if let Some(to) = fields.status.as_deref() {
+                let from = gtd::get_task(&tx, &task)?
+                    .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
+                require_direct_status(&db_path, Some(&from.status), to)?;
+            }
+            gtd::update_task_fields(&tx, &task, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            tx.commit()?;
             print_task(&conn, &task, want_json(cli_json, cli_text))?;
         }
         Command::Tasks { all, entity, statuses, now } => {

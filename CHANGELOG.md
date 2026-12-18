@@ -129,6 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP task tools treat null `notes` and `now` as omitted. An empty string
+  clears notes. An empty `statuses` list applies no status filter.
+- `task-create` and `task-update` honour `[board] close_through`. When set,
+  they refuse closes and reopens and point to `mecha tasks set`.
 - `query --as-of` warns on stderr even when piped and reports unresolved
   input in JSON. Both CLI and `kg_search` historical results name each
   item's entity and flag truncation above 25 facts per entity.

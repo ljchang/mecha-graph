@@ -2957,23 +2957,10 @@ fn handle_gtd(app: &mut App, key: KeyCode, mods: KeyModifiers) -> mecha_graph_co
             // the task since, and a move that looks open-to-open here would
             // then be an unrecorded reopen.
             let from = gtd::get_task(&app.conn, &id).map(|t| t.map(|t| t.status));
-            let close_through = mecha_graph_core::integrations::load_config()
-                .map(|c| c.board.close_through)
-                .map_err(|e| e.to_string());
             let route = match &from {
                 Err(e) => crate::closure::Route::Refuse(format!("{id} could not be read ({e})")),
                 Ok(None) => crate::closure::Route::Refuse(format!("{id} is no longer a task")),
-                Ok(Some(from)) => crate::closure::route(
-                    close_through
-                        .as_ref()
-                        .map(Option::as_deref)
-                        .map_err(String::as_str),
-                    &app.db_path,
-                    crate::closure::served_db(std::env::var_os("HOME").as_deref()).as_deref(),
-                    from,
-                    status,
-                    std::env::var_os("PATH").as_deref(),
-                ),
+                Ok(Some(from)) => crate::closure::configured_route(&app.db_path, from, status),
             };
             let name: String = name.chars().take(50).collect();
             // A move through mecha waits on a child that starts a graph

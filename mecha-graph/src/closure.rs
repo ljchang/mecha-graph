@@ -4,8 +4,8 @@
 //! mecha records and appraises (its closure record, `~/.mecha/closures`), and
 //! the TUI's status keys used to write it straight to this database, where
 //! nothing saw it. With `[board] close_through` set in
-//! `~/.mecha-graph/config.toml`, a move across the open/closed line is handed
-//! to that program as
+//! `~/.mecha-graph/config.toml`, the CLI refuses moves across the open/closed
+//! line and the TUI hands them to that program as
 //!
 //! ```text
 //! mecha tasks set <task> --status <status> --surface graph-tui [--only-open]
@@ -65,9 +65,27 @@ pub enum Route {
     Refuse(String),
 }
 
+/// Read the owner's routing choice for each move on either board surface.
+pub fn configured_route(db: &Path, from: &str, to: &str) -> Route {
+    let close_through = mecha_graph_core::integrations::load_config()
+        .map(|c| c.board.close_through)
+        .map_err(|e| e.to_string());
+    route(
+        close_through
+            .as_ref()
+            .map(Option::as_deref)
+            .map_err(String::as_str),
+        db,
+        served_db(std::env::var_os("HOME").as_deref()).as_deref(),
+        from,
+        to,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
 /// Decide the route. `close_through` is the configured program — `Err` when
 /// the config could not be read, since then whether the owner opted in is
-/// unknown. `db` is the database this TUI has open, `served` the one mecha's
+/// unknown. `db` is the database the board has open, `served` the one mecha's
 /// graph server opens, `path` the `PATH` a bare program name is looked up on.
 pub fn route(
     close_through: Result<Option<&str>, &str>,
@@ -107,7 +125,7 @@ pub fn route(
     };
     if !same_file(db, served) {
         return Route::Refuse(format!(
-            "this TUI is not on mecha's graph database ({} is not {})",
+            "this board is not on mecha's graph database ({} is not {})",
             db.display(),
             served.display()
         ));
