@@ -62,13 +62,20 @@ folder. It never writes, moves or deletes anything there, even with
 `retention = "capture_delete"`. Nightly syncs enabled sources and then
 runs `reflect-process` to promote structured notes.
 
-- `source test` counts eligible files. Sync reads regular
+- `source test` counts eligible files and names what it could not take
+  (unreadable, misplaced, oversize, symlinks, conflict copies). The
+  nightly raises an alert when a sync reports any file or folder
+  unreadable. Sync reads regular
   `daily/YYYY-MM-DD.md` files and regular `*.md` files anywhere under
   `notes/`. It skips symlinks, dot-directories (including `.reflect/` and
-  `.git/`), names containing ` (conflict ` and files over 2 MiB. The report
+  `.git/`), conflict copies (` (conflict ` followed by a date or hash, as sync tools
+  write them) and files over 2 MiB. The report
   counts skipped directories without opening them.
 - Each episode archives the original Markdown. Its searchable body omits
-  YAML front matter. Fields other than `id`, including `pinned`, go in
+  YAML front matter. A note whose text does not open with a `#` line gets
+  its file name as a `# ` heading, as the zip importer does: the app keeps
+  a title in the file name, and `reflect-process`, title search and alias
+  linking read it from the body. Fields other than `id`, including `pinned`, go in
   metadata. Wiki links and aliases use the same rules as zip imports.
 - A `reflect.daily` episode uses the filename date at midnight. Existing
   zip keys of the form `daily:YYYY-MM-DD` are reused, unless the folder

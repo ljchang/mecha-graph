@@ -50,10 +50,21 @@ struct Scan {
 
 pub fn probe(dir: &Path) -> Result<String> {
     let scan = scan(dir, false)?;
-    Ok(format!(
-        "{} daily files, {} note files",
-        scan.daily, scan.notes
-    ))
+    let mut line = format!("{} daily files, {} note files", scan.daily, scan.notes);
+    // What the reader could not take is part of the answer to "is it set up".
+    let s = &scan.summary;
+    for (count, what) in [
+        (s.unreadable, "unreadable"),
+        (s.misnamed_daily, "misplaced in daily/"),
+        (s.oversize, "oversize"),
+        (s.symlinks, "symlinks"),
+        (s.conflicts, "conflict copies"),
+    ] {
+        if count > 0 {
+            line.push_str(&format!(", {count} {what}"));
+        }
+    }
+    Ok(line)
 }
 
 // Each openat takes just one component, relative to an already open directory.
@@ -72,6 +83,18 @@ fn open_root(dir: &Path) -> io::Result<File> {
         fd = openat(&fd, component.as_os_str(), DIR_FLAGS, Mode::empty())?;
     }
     Ok(fd.into())
+}
+
+/// A sync tool's conflict copy of a note: the marker is followed by a date
+/// or hash, under either spelling (`Clay (conflict 2026-…).md`,
+/// `Clay.md (conflict 2026-…)`). A note whose own title merely contains the
+/// words is a note.
+fn is_conflict_copy(name: &str) -> bool {
+    let Some((before, after)) = name.split_once(" (conflict ") else {
+        return false;
+    };
+    after.starts_with(|c: char| c.is_ascii_digit())
+        && (name.ends_with(").md") || (before.ends_with(".md") && name.ends_with(')')))
 }
 
 fn scan(dir: &Path, read: bool) -> Result<Scan> {
@@ -144,11 +167,7 @@ impl Scan {
                         self.summary.unreadable += 1;
                     }
                 }
-            } else if !root
-                && ty.is_file()
-                && name.contains(" (conflict ")
-                && (name.ends_with(".md") || name.contains(".md (conflict "))
-            {
+            } else if !root && ty.is_file() && is_conflict_copy(name) {
                 // A note's conflict copy, under either spelling a sync tool gives it.
                 self.summary.conflicts += 1;
             } else if !root && ty.is_file() && name.ends_with(".md") {
@@ -194,11 +213,13 @@ impl Scan {
         .map(File::from)
         .map_err(io::Error::from)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Ok(());
-        }
         let path = relative.to_string_lossy().into_owned();
         self.paths.insert(path.clone());
+        if !metadata.is_file() {
+            // It stopped being a regular file between the listing and the open.
+            self.summary.unreadable += 1;
+            return Ok(());
+        }
         if metadata.len() > LIMIT {
             self.summary.oversize += 1;
             return Ok(());
@@ -239,7 +260,7 @@ struct Note {
     key: String,
     date: Option<String>,
     raw: String,
-    body_start: usize,
+    body: String,
     meta: Option<Value>,
 }
 
@@ -349,6 +370,21 @@ impl Note {
         let (mut meta, body_start) = front_matter(&raw)
             .and_then(|(yaml, offset)| Some((metadata(yaml)?, offset)))
             .unwrap_or_default();
+        // The app keeps a note's title in its file name when the text has no
+        // heading. The zip importer puts it back as a heading, and so does
+        // this one, under the same test: `reflect-process`, title search and
+        // alias linking all read the title from the body. Days have none.
+        let text = &raw[body_start..];
+        let body = if date.is_some() || text.trim().is_empty() || text.trim_start().starts_with('#')
+        {
+            text.to_owned()
+        } else {
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            format!("# {stem}\n\n{text}")
+        };
         let id = meta.remove("id");
         let key = date
             .or_else(|| {
@@ -363,13 +399,13 @@ impl Note {
             key,
             date: date.map(str::to_owned),
             raw,
-            body_start,
+            body,
             meta: (!meta.is_empty()).then_some(Value::Object(meta)),
         }
     }
 
     fn body(&self) -> &str {
-        &self.raw[self.body_start..]
+        &self.body
     }
 }
 

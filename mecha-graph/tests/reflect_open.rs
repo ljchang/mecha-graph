@@ -120,7 +120,7 @@ fn probe_sync_list_and_repeat() {
     assert_eq!(episode::get_raw(&conn, note.id).unwrap().unwrap(), raw);
     assert_eq!(
         get(&conn, "path:notes/Glazes/Blue.md").body,
-        "A blue glaze. #test\n"
+        "# Blue\n\nA blue glaze. #test\n"
     );
     let log = s.sync();
     assert!(log.contains("+0 inserted, 0 updated, 3 unchanged"), "{log}");
@@ -194,7 +194,7 @@ fn adopts_unique_zip_title_but_leaves_ambiguous_matches_and_claimed_keys() {
     let reserved = seed(&conn, "glaze", "# Glaze");
     s.write(
         "notes/Firing.md",
-        &format!("---\nid: {ULID}\n---\nIntro\n# Kiln\nNew"),
+        &format!("---\nid: {ULID}\n---\n# Kiln\nNew"),
     );
     s.write("notes/Bowl.md", "No heading");
     s.write("notes/Glaze.md", "# Glaze");
@@ -208,9 +208,14 @@ fn adopts_unique_zip_title_but_leaves_ambiguous_matches_and_claimed_keys() {
     let note = get(&conn, ULID);
     assert_eq!(note.id, id);
     assert_eq!(note.occurred_at, STAMP);
-    assert_eq!(note.body, "Intro\n# Kiln\nNew");
+    assert_eq!(note.body, "# Kiln\nNew");
     assert_eq!(get(&conn, "glaze").id, reserved);
-    assert_eq!(get(&conn, "path:notes/Bowl.md").body, "No heading");
+    // The title lives in the file name when the text has no heading; the
+    // body carries it as the zip importer's does.
+    assert_eq!(
+        get(&conn, "path:notes/Bowl.md").body,
+        "# Bowl\n\nNo heading"
+    );
     assert_eq!(count(&conn, "SELECT count(*) FROM episode"), 6);
     assert!(s.sync().contains("4 unchanged"));
     s.write(
@@ -406,7 +411,7 @@ fn one_file_the_reader_cannot_take_does_not_stop_the_rest() {
     );
     assert!(get(&conn, "path:notes/Rule.md")
         .body
-        .starts_with("---\nA line"));
+        .starts_with("# Rule\n\n---\nA line"));
     assert_eq!(
         get(&conn, ULID).source_ref.as_deref(),
         Some("notes/Wheel copy.md")
@@ -531,4 +536,35 @@ fn a_deleted_note_stays_deleted_whichever_key_its_file_wears_next() {
     let log = s.sync();
     assert!(log.contains("+0 inserted"), "{log}");
     assert_eq!(count(&conn, "SELECT count(*) FROM episode"), 0);
+}
+
+#[test]
+fn a_headingless_note_is_promoted_and_linked_by_the_title_in_its_file_name() {
+    // The same structured note the zip importer would promote: without the
+    // title in the body, reflect-process reads it as plain prose.
+    let s = Studio::new();
+    s.write(
+        "notes/Kiln.md",
+        "- Type: #person\n- Email: kiln@studio.test\n",
+    );
+    s.write("notes/Merge (conflict resolution).md", "Notes on a clash.");
+    s.write(
+        "notes/Clay (conflict 2026-11-04 16-43-35 95d20e67).md",
+        "# Clay",
+    );
+    s.add();
+    let log = s.sync();
+    assert!(
+        log.contains("+2 inserted") && log.contains("1 conflicts"),
+        "{log}"
+    );
+    let conn = s.db();
+    assert!(get(&conn, "path:notes/Kiln.md")
+        .body
+        .starts_with("# Kiln\n\n"));
+    assert!(get(&conn, "path:notes/Merge (conflict resolution).md")
+        .body
+        .starts_with("# Merge (conflict resolution)"));
+    let report = mecha_graph_core::sources::reflect::process_notes(&conn).unwrap();
+    assert_eq!(report.promoted, 1, "the structured note is promoted");
 }

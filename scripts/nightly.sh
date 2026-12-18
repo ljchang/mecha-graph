@@ -159,6 +159,10 @@ while IFS= read -r line; do
     case "$line" in
         "Bee tool failed:"*|*": FAILED — Bee tool failed:"*) SYNC_ALERTS+=("Bee tool failed") ;;
     esac
+    # A notes folder the reader could partly not read is not a clean night.
+    if [[ $line =~ ^([^:]+):\ .*\ ([0-9]+)\ unreadable, ]] && [ "${BASH_REMATCH[2]}" -gt 0 ]; then
+        SYNC_ALERTS+=("${BASH_REMATCH[2]} unreadable in source ${BASH_REMATCH[1]}")
+    fi
 done < <(tail -n +"$SYNC_LOG_FROM" "$LOG")
 if [ "$BEE_REPORTED" = 0 ]; then
     # Configuration only, without auth checks. An unreadable list cannot
