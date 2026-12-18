@@ -5347,8 +5347,20 @@ mod tests {
         );
     }
 
+    // In a debug build this test's own frame and the derived command parser
+    // need more than a test thread's two megabytes together (it overflowed
+    // at two and passes at three), and the parser grows with every command.
     #[test]
     fn org_identity_preview_and_apply_show_only_counts_in_both_formats() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(org_identity_preview_and_apply)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn org_identity_preview_and_apply() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path();
         let cli = Cli::try_parse_from([
