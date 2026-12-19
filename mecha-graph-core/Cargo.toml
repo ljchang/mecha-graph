@@ -11,6 +11,8 @@ rusqlite.workspace = true
 sqlite-vec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+granit-parser = { version = "2.2", default-features = false, features = ["std"] }
+rustix = { version = "1", features = ["fs"] }
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true

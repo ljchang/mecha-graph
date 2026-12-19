@@ -1003,6 +1003,16 @@ fn undo_apply(
                         "DELETE FROM episode_tombstone WHERE source = ?1 AND source_id = ?2",
                         params![source, source_id],
                     )?;
+                    // The second tombstone a folder note's delete wrote
+                    // (`redact::purge_one`), by the path it was read from.
+                    if let Some(path) = row.get(4).and_then(|v| v.as_str()) {
+                        conn.execute(
+                            "DELETE FROM episode_tombstone
+                             WHERE source = 'reflect.note' AND ?1 = 'reflect.note'
+                               AND source_id = 'path:' || ?2",
+                            params![source, path],
+                        )?;
+                    }
                 }
             }
             // The episode row first, and it must land. Its id is a plain

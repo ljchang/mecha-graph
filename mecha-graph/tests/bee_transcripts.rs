@@ -609,9 +609,18 @@ Bee transcripts: 0 stored, 0 pending, 3 missing, 0 retried and stored, 6 given u
         log.contains("Bee transcript backlog unknown: sync did not report"),
         "{log}"
     );
+    let quiet = r#"[{"kind":"bee","mode":"stream","enabled":false},{"kind":"bee","enabled":true}]"#;
+    let log = run("", quiet);
+    assert!(log.contains("health: no alerts"), "{log}");
+    // A notes folder the reader could partly not read is named in the alerts.
     let log = run(
-        "",
-        r#"[{"kind":"bee","mode":"stream","enabled":false},{"kind":"bee","enabled":true}]"#,
+        "studio: 0 adopted, 0 notes no longer in the folder, skipped 0 conflicts, 0 oversize, 0 symlinks, 0 dot-directories, 2 unreadable, 0 repeating another note's id, 0 misplaced in daily/, 0 empty",
+        quiet,
+    );
+    assert!(log.contains("2 unreadable in source studio"), "{log}");
+    let log = run(
+        "studio: 0 adopted, 0 notes no longer in the folder, skipped 0 conflicts, 0 oversize, 0 symlinks, 0 dot-directories, 0 unreadable, 0 repeating another note's id, 0 misplaced in daily/, 0 empty",
+        quiet,
     );
     assert!(log.contains("health: no alerts"), "{log}");
 }

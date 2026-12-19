@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mecha-graph source add reflect-open --dir <path>` imports a local
+  Reflect Open Markdown folder on each sync. It adopts unique title
+  matches from earlier imports without sending them through extraction
+  again, updates edits in place, keeps episodes for missing files, and
+  skips and counts a file it cannot read. The folder stays read-only under every retention
+  setting. Nightly runs `reflect-process` after sync.
 - Tasks gain the open `working` status, optional owner notes and a `now`
   flag (schema 33). `task-create`, `task-update` and the MCP task tools
   read and write them. `tasks` and `kg_task_list` filter by status and

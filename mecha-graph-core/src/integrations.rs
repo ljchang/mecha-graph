@@ -23,7 +23,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const KINDS: &[&str] = &[
-    "bee", "ics", "sessions", "slack", "imessage", "mbox", "github",
+    "bee",
+    "ics",
+    "sessions",
+    "slack",
+    "imessage",
+    "mbox",
+    "github",
+    "reflect-open",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +352,13 @@ pub fn test_source(_name: &str, cfg: &SourceConfig) -> TestResult {
                 Err(e) => fail(format!("auth.test failed: {e}")),
             },
         },
+        "reflect-open" => match cfg
+            .require("dir")
+            .and_then(|dir| sources::reflect_open::probe(dir.as_ref()))
+        {
+            Ok(detail) => pass(detail),
+            Err(e) => fail(e.to_string()),
+        },
         "imessage" => match cfg.get_str("db") {
             None => fail("no 'db' path — sync chat.db from the Mac first".into()),
             Some(db) => {
@@ -475,6 +489,8 @@ pub fn sync_source(
             let src = sources::github::GithubSource::from_config(cfg)?;
             sources::github::ingest_github(conn, &src, cursor_for("github")?.as_deref())
         }
+        // The live folder is read-only under every retention policy.
+        "reflect-open" => sources::reflect_open::sync(conn, cfg.require("dir")?.as_ref()),
         "imessage" => {
             let src = sources::imessage::IMessageSource::from_config(cfg)?;
             let retention = cfg.retention();

@@ -1359,7 +1359,7 @@ enum SourceAction {
     List,
     /// Add (or reconfigure) a source
     Add {
-        /// Kind: bee | ics | sessions | slack | imessage | mbox
+        /// Kind: bee | ics | sessions | slack | imessage | mbox | github | reflect-open
         kind: String,
         /// Name (defaults to the kind)
         #[arg(long)]
@@ -1370,6 +1370,9 @@ enum SourceAction {
         /// ics/imessage/mbox: local file path
         #[arg(long)]
         path: Option<PathBuf>,
+        /// reflect-open: read-only Markdown folder containing daily/ or notes/
+        #[arg(long)]
+        dir: Option<PathBuf>,
         /// imessage: path to a synced copy of chat.db
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1519,6 +1522,29 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
     let cli_json = cli.json;
     let cli_text = cli.text;
     let db_path = cli.db.unwrap_or_else(db::default_db_path);
+
+    // A probe needs neither a writable graph nor a config bootstrap on disk.
+    if let Command::Source {
+        action: SourceAction::Test { name },
+    } = &cli.command
+    {
+        use mecha_graph_core::integrations;
+        let mut config = integrations::load_config()?;
+        integrations::ensure_defaults(&mut config);
+        if let Some(n) = name {
+            if !config.sources.contains_key(n) {
+                return Err(mecha_graph_core::Error::Other(format!("no source '{n}'")));
+            }
+        }
+        for (n, cfg) in &config.sources {
+            if name.as_ref().is_some_and(|target| target != n) {
+                continue;
+            }
+            let t = integrations::test_source(n, cfg);
+            println!("{n:<12} {}: {}", if t.ok { "ok" } else { "FAIL" }, t.detail);
+        }
+        return Ok(());
+    }
 
     // Encrypt/Decrypt manage the file itself — don't hold it open.
     match &cli.command {
@@ -4954,6 +4980,7 @@ reject: it was never true (retracted; the class learns)"
                             "slack" => &["slack"],
                             "github" => &["github"],
                             "imessage" => &["sms"],
+                            "reflect-open" => &["reflect.daily", "reflect.note"],
                             "mbox" => &["email.mbox"],
                             _ => &[],
                         };
@@ -4985,7 +5012,7 @@ reject: it was never true (retracted; the class learns)"
                 }
 
                 SourceAction::Add {
-                    kind, name, url, path, db, token, self_email, self_handles,
+                    kind, name, url, path, dir, db, token, self_email, self_handles,
                     retention, mode, no_test,
                 } => {
                     if let Some(r) = &retention {
@@ -5002,6 +5029,18 @@ reject: it was never true (retracted; the class learns)"
                         )));
                     }
                     let name = name.unwrap_or_else(|| kind.clone());
+                    if kind == "reflect-open" {
+                        if let Some(other) = config
+                            .sources
+                            .iter()
+                            .find(|(n, c)| c.kind == "reflect-open" && **n != name)
+                        {
+                            return Err(mecha_graph_core::Error::Other(format!(
+                                "source '{}' already reads a notes folder; only one can, because notes are keyed by id or by path inside the folder — `source rm {}` first",
+                                other.0, other.0
+                            )));
+                        }
+                    }
                     let mut settings = std::collections::BTreeMap::new();
                     let mut set = |k: &str, v: Option<String>| {
                         if let Some(v) = v {
@@ -5010,7 +5049,14 @@ reject: it was never true (retracted; the class learns)"
                     };
                     set("url", url);
                     set("path", path.map(|p| p.to_string_lossy().to_string()));
-                    set("db", db.map(|p| p.to_string_lossy().to_string()));
+                    if kind == "reflect-open" {
+                        // Nightly may run from a different working directory.
+                        // Preserve symlinks for the reader to reject.
+                        let dir = dir.map(std::path::absolute).transpose()?;
+                        set("dir", dir.map(|p| p.to_string_lossy().into_owned()));
+                    } else {
+                        set("db", db.map(|p| p.to_string_lossy().to_string()));
+                    }
                     set("token", token);
                     set("self_email", self_email);
                     set("self_handles", self_handles);
@@ -5034,20 +5080,7 @@ reject: it was never true (retracted; the class learns)"
                     println!("next: mecha-graph source sync {name}");
                 }
 
-                SourceAction::Test { name } => {
-                    let targets: Vec<(&String, &SourceConfig)> = match &name {
-                        Some(n) => config
-                            .sources
-                            .get(n)
-                            .map(|c| vec![(n, c)])
-                            .ok_or_else(|| mecha_graph_core::Error::Other(format!("no source '{n}'")))?,
-                        None => config.sources.iter().collect(),
-                    };
-                    for (n, cfg) in targets {
-                        let t = integrations::test_source(n, cfg);
-                        println!("{:<12} {}", n, if t.ok { format!("ok: {}", t.detail) } else { format!("FAIL: {}", t.detail) });
-                    }
-                }
+                SourceAction::Test { .. } => unreachable!("handled before opening the database"),
 
                 SourceAction::Sync { name, full, retry_absent } => {
                     let targets: Vec<(String, SourceConfig)> = match &name {
@@ -5068,7 +5101,19 @@ reject: it was never true (retracted; the class learns)"
                     if retry_absent && targets.iter().any(|(_, cfg)| is_stream(cfg)) {
                         sources::bee::reset_absent(&conn)?;
                     }
+                    // Notes are keyed by their id or their path inside the
+                    // folder, so two folders would overwrite each other's notes.
+                    // A disabled one counts: a sync by name reads it.
+                    let folders = config
+                        .sources
+                        .values()
+                        .filter(|c| c.kind == "reflect-open")
+                        .count();
                     for (n, cfg) in targets {
+                        if cfg.kind == "reflect-open" && folders > 1 {
+                            println!("{n}: FAILED — {folders} reflect-open sources are configured; only one notes folder can be read, remove the others with `source rm`");
+                            continue;
+                        }
                         match integrations::sync_source(&conn, &n, &cfg, full) {
                             Ok(r) => {
                                 println!(
@@ -5076,6 +5121,12 @@ reject: it was never true (retracted; the class learns)"
                                     r.inserted, r.updated, r.unchanged, r.tombstone_note(),
                                     r.mentions + r.alias_mentions
                                 );
+                                if let Some(summary) = r.reflect_open {
+                                    println!("{n}: {summary}");
+                                    if let Some(which) = summary.unreadable_detail() {
+                                        println!("{n}: could not read: {which}");
+                                    }
+                                }
                                 // scripts/nightly.sh reads these lines.
                                 if is_stream(&cfg) {
                                     if let Some(fault) = r.bee_tool_fault {
@@ -5309,8 +5360,20 @@ mod tests {
         );
     }
 
+    // In a debug build this test's own frame and the derived command parser
+    // need more than a test thread's two megabytes together (it overflowed
+    // at two and passes at three), and the parser grows with every command.
     #[test]
     fn org_identity_preview_and_apply_show_only_counts_in_both_formats() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(org_identity_preview_and_apply)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn org_identity_preview_and_apply() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path();
         let cli = Cli::try_parse_from([
