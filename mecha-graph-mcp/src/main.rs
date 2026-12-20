@@ -262,8 +262,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
-                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "The shape describes what kind of work the task needs." },
-                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "The lane says whether you, mecha or both will do the work." },
+                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "What kind of work the task was read as. Omit it unless a reading of this task was actually made: an absent shape means not read yet, and `unknown` means it was read and fits no other word." },
+                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "Whose work the task is: the owner's (`yours`), mecha's, or shared. Omit it to leave the task without one; it is the owner's to set." },
                     "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null for no notes. Starts no work." },
                     "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Defaults to false if omitted or null." },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
@@ -300,8 +300,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
-                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "The shape describes what kind of work the task needs." },
-                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "The lane says whether you, mecha or both will do the work." },
+                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "What kind of work the task was read as. Omit it unless a reading of this task was actually made: an absent shape means not read yet, and `unknown` means it was read and fits no other word." },
+                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "Whose work the task is: the owner's (`yours`), mecha's, or shared. Omit it to leave the task without one; it is the owner's to set." },
                     "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null to leave unchanged. An empty string clears notes. Starts no work." },
                     "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Omit or pass null to leave unchanged." },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
