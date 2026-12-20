@@ -1518,7 +1518,10 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         context,
         fields,
         &who,
-    )?;
+    )
+    // The writer is where `lane: "unknown"` is told from an echo, so it
+    // can still refuse; its savepoint leaves no task.
+    .map_err(created_suffix)?;
     // The pointer was checked before creation so a refusal leaves no task.
     if !args["captured_from"].is_null() {
         gtd::set_task_captured_from(conn, &task_id, Some(&args["captured_from"]))?;
@@ -1720,7 +1723,9 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
             actor: actor.as_deref(),
             surface: Some(surface.as_str()),
         };
-        gtd::update_task_fields(conn, task, fields, &who)?;
+        // The first writer, and the one place a field can still refuse
+        // (`lane: "unknown"` over a lane this build can name).
+        gtd::update_task_fields(conn, task, fields, &who).map_err(changed_nothing)?;
     }
 
     // Absent field → untouched; "" → cleared — the same tri-state
@@ -2485,12 +2490,15 @@ mod tests {
             json!({"shape":"wait-for", "lane":"lamp"}),
             json!({"shape":true}),
             json!({"lane":[]}),
+            json!({"lane":"unknown"}),
         ] {
             args["name"] = json!("Check panel");
-            assert!(kg_task_create(&conn, &args).is_err());
+            let refused = kg_task_create(&conn, &args).unwrap_err().to_string();
+            assert!(refused.ends_with("no task was created"), "{refused}");
             args["task"] = made["id"].clone();
             args["due"] = json!("2030-01-01");
-            assert!(kg_task_update(&conn, &args).is_err());
+            let refused = kg_task_update(&conn, &args).unwrap_err().to_string();
+            assert!(refused.ends_with("nothing was changed"), "{refused}");
         }
         assert!(kg_task_list(&conn, &json!({"now":1})).is_err());
         assert!(kg_task_list(&conn, &json!({"statuses":["later"]})).is_err());
