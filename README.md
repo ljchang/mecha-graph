@@ -94,6 +94,11 @@ The server speaks stdio and exposes eleven tools: `kg_search`, `kg_entity`,
 `kg_timeline`, `kg_related`, `kg_upsert`, `kg_verify`, `kg_pending`,
 `kg_verdict`, and a small task family (`kg_task_list` / `create` / `update`).
 
+Tasks can carry notes, a `now` flag, a `shape` describing the work and a
+`lane` saying who will do it. The [task commands](docs/CLI.md) and MCP
+tools share the same board. `task-log` shows each change, including the
+old and new shape or lane. Note text stays out of the log.
+
 **mecha** (`~/.mecha/config.toml`) — the tools carry their own `kg_`
 namespace, so skip the server prefix, and mark the graph untrusted so
 reading it arms the trifecta interlock:

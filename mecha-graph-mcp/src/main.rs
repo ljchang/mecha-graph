@@ -242,7 +242,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (working, next, inbox, scheduled, waiting), then by due date. Each task carries its status, notes, now flag, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should I do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (working, next, inbox, scheduled, waiting), then by due date. Each task carries its status, notes, now flag, shape, lane, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should I do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -262,6 +262,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "The task, phrased as an action" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
+                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "What kind of work the task was read as. Omit it unless a reading of this task was actually made: an absent shape means not read yet, and `unknown` means it was read and fits no other word." },
+                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "Whose work the task is: the owner's (`yours`), mecha's, or shared. Omit it to leave the task without one; it is the owner's to set." },
                     "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null for no notes. Starts no work." },
                     "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Defaults to false if omitted or null." },
                     "due": { "type": "string", "description": "YYYY-MM-DD, 'today', 'tomorrow', or '+Nd'" },
@@ -292,12 +294,14 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_update",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
-            "description": "Change a task's status, notes, now flag or schedule. 'done'/'dropped' stamp completed_at; reopening clears it. For due/defer/context/waiting_on: omit the field to leave it untouched, pass \"\" to clear it. waiting_on names who currently has the ball and must already exist in the graph. Takes the task's node_id from kg_task_list.",
+            "description": "Change a task's status, notes, now flag, shape, lane or schedule. 'done'/'dropped' stamp completed_at; reopening clears it. For due/defer/context/waiting_on: omit the field to leave it untouched, pass \"\" to clear it. waiting_on names who currently has the ball and must already exist in the graph. Takes the task's node_id from kg_task_list.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "The task's node_id, e.g. 'task-1a2b3c4d'" },
                     "status": { "type": "string", "enum": gtd::TASK_STATUSES, "description": "working means the owner is working on this task" },
+                    "shape": { "type": "string", "enum": gtd::TASK_SHAPES, "description": "What kind of work the task was read as. Omit it unless a reading of this task was actually made: an absent shape means not read yet, and `unknown` means it was read and fits no other word." },
+                    "lane": { "type": "string", "enum": gtd::TASK_LANES, "description": "Whose work the task is: the owner's (`yours`), mecha's, or shared. Omit it to leave the task without one; it is the owner's to set." },
                     "notes": { "type": ["string", "null"], "description": "The owner's own text. Omit or pass null to leave unchanged. An empty string clears notes. Starts no work." },
                     "now": { "type": ["boolean", "null"], "description": "The owner's now flag. Omit or pass null to leave unchanged." },
                     "due": { "type": "string", "description": "New due date (YYYY-MM-DD, 'today', 'tomorrow', '+Nd'); \"\" clears" },
@@ -1301,7 +1305,7 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         .is_some_and(|d| d < today && t.completed_at.is_none());
     json!({
         "id": t.node_id, "name": t.name, "status": t.status,
-        "notes": t.notes, "now": t.now,
+        "notes": t.notes, "now": t.now, "shape": t.shape, "lane": t.lane,
         "due_at": t.due_at, "defer_until": t.defer_until,
         "context": t.context_tag, "project": t.project,
         // The parent's node id beside its name — the pointer a consumer
@@ -1337,15 +1341,15 @@ fn now_arg(args: &Value) -> mecha_graph_core::Result<Option<bool>> {
 }
 
 fn task_fields(args: &Value) -> mecha_graph_core::Result<gtd::TaskFields<'_>> {
-    let status = scalar_arg(args, "status")?;
-    if let Some(s) = status {
-        gtd::validate_status(s)?;
-    }
-    Ok(gtd::TaskFields {
-        status,
+    let fields = gtd::TaskFields {
+        status: scalar_arg(args, "status")?,
         notes: scalar_arg(args, "notes")?,
         now: now_arg(args)?,
-    })
+        shape: scalar_arg(args, "shape")?.map(str::to_owned),
+        lane: scalar_arg(args, "lane")?.map(str::to_owned),
+    };
+    fields.validate()?;
+    Ok(fields)
 }
 
 fn kg_task_list(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
@@ -1514,7 +1518,10 @@ fn kg_task_create(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
         context,
         fields,
         &who,
-    )?;
+    )
+    // The writer is where `lane: "unknown"` is told from an echo, so it
+    // can still refuse; its savepoint leaves no task.
+    .map_err(created_suffix)?;
     // The pointer was checked before creation so a refusal leaves no task.
     if !args["captured_from"].is_null() {
         gtd::set_task_captured_from(conn, &task_id, Some(&args["captured_from"]))?;
@@ -1711,12 +1718,14 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // task — an open `waiting` task that nobody owes. Two ordering fixes for
     // the same field cancelled each other; the invariant on the writer is
     // what actually holds, and this order is what lets it see the truth.
-    if fields.status.is_some() || fields.now.is_some() || fields.notes.is_some() {
+    if fields != gtd::TaskFields::default() {
         let who = gtd::Who {
             actor: actor.as_deref(),
             surface: Some(surface.as_str()),
         };
-        gtd::update_task_fields(conn, task, fields, &who)?;
+        // The first writer, and the one place a field can still refuse
+        // (`lane: "unknown"` over a lane this build can name).
+        gtd::update_task_fields(conn, task, fields, &who).map_err(changed_nothing)?;
     }
 
     // Absent field → untouched; "" → cleared — the same tri-state
@@ -2313,6 +2322,97 @@ mod tests {
     }
 
     #[test]
+    fn task_shape_and_lane_round_trip_and_log_who() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(
+            &conn,
+            &json!({
+                "name":"Count lamps", "shape":"list-item", "lane":"yours",
+                "actor":"lamp", "surface":"crate"
+            }),
+        )
+        .unwrap();
+        assert_eq!(made["task"]["shape"], "list-item");
+        assert_eq!(made["task"]["lane"], "yours");
+        let edit = kg_task_update(
+            &conn,
+            &json!({
+                "task":made["id"], "shape":"look-up", "lane":"mecha"
+            }),
+        )
+        .unwrap();
+        assert_eq!(edit["task"]["shape"], "look-up");
+        assert_eq!(edit["task"]["lane"], "mecha");
+        let unchanged = kg_task_update(
+            &conn,
+            &json!({
+                "task":made["id"], "shape":null, "lane":null
+            }),
+        )
+        .unwrap();
+        assert_eq!(unchanged["task"], edit["task"]);
+        let board = kg_task_list(&conn, &json!({})).unwrap();
+        assert_eq!(board["items"], json!([edit["task"]]));
+
+        let events = gtd::task_events(&conn, None).unwrap();
+        assert_eq!(events.len(), 5);
+        for (i, kind, first, second) in [
+            (1, "shape", "list-item", "look-up"),
+            (2, "lane", "yours", "mecha"),
+        ] {
+            let initial = &events[i];
+            assert_eq!(initial.kind, kind);
+            assert_eq!(initial.from, None);
+            assert_eq!(initial.to, first);
+            assert_eq!(initial.actor.as_deref(), Some("lamp"));
+            assert_eq!(initial.surface.as_deref(), Some("crate"));
+            let correction = &events[i + 2];
+            assert_eq!(correction.kind, kind);
+            assert_eq!(correction.from.as_deref(), Some(first));
+            assert_eq!(correction.to, second);
+            assert_eq!(correction.actor, None);
+            assert_eq!(correction.surface.as_deref(), Some("mcp"));
+        }
+    }
+
+    #[test]
+    fn task_board_distinguishes_unread_and_future_words() {
+        let conn = open_memory().unwrap();
+        let made = kg_task_create(
+            &conn,
+            &json!({"name":"Sort crates", "shape":null, "lane":null}),
+        )
+        .unwrap();
+        for key in ["shape", "lane"] {
+            assert_eq!(made["task"].get(key), Some(&Value::Null));
+        }
+        conn.execute("UPDATE task_detail SET shape = 'gasket', lane = 'lamp'", [])
+            .unwrap();
+        let board = kg_task_list(&conn, &json!({})).unwrap();
+        assert_eq!(board["items"][0]["shape"], "unknown");
+        assert_eq!(board["items"][0]["lane"], "unknown");
+        // The board's own row sent back changes nothing.
+        kg_task_update(
+            &conn,
+            &json!({"task":made["id"], "shape":"unknown", "lane":"unknown"}),
+        )
+        .unwrap();
+        let kept: String = conn
+            .query_row("SELECT shape FROM task_detail", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "gasket");
+        kg_task_update(&conn, &json!({"task":made["id"], "shape":"decide"})).unwrap();
+        let old: String = conn
+            .query_row(
+                "SELECT from_status FROM task_event WHERE kind = 'shape'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, "gasket");
+    }
+
+    #[test]
     fn task_fields_null_notes_preserve_owner_text_on_a_status_move() {
         let conn = open_memory().unwrap();
         let made = kg_task_create(
@@ -2371,6 +2471,8 @@ mod tests {
                 );
             } else {
                 assert_eq!(props["status"]["enum"], json!(gtd::TASK_STATUSES));
+                assert_eq!(props["shape"]["enum"], json!(gtd::TASK_SHAPES));
+                assert_eq!(props["lane"]["enum"], json!(gtd::TASK_LANES));
                 assert_eq!(props["notes"]["type"], json!(["string", "null"]));
             }
         }
@@ -2384,12 +2486,19 @@ mod tests {
             json!({"now":"true"}),
             json!({"notes":42}),
             json!({"status":"later"}),
+            json!({"shape":"crate", "lane":"shared"}),
+            json!({"shape":"wait-for", "lane":"lamp"}),
+            json!({"shape":true}),
+            json!({"lane":[]}),
+            json!({"lane":"unknown"}),
         ] {
             args["name"] = json!("Check panel");
-            assert!(kg_task_create(&conn, &args).is_err());
+            let refused = kg_task_create(&conn, &args).unwrap_err().to_string();
+            assert!(refused.ends_with("no task was created"), "{refused}");
             args["task"] = made["id"].clone();
             args["due"] = json!("2030-01-01");
-            assert!(kg_task_update(&conn, &args).is_err());
+            let refused = kg_task_update(&conn, &args).unwrap_err().to_string();
+            assert!(refused.ends_with("nothing was changed"), "{refused}");
         }
         assert!(kg_task_list(&conn, &json!({"now":1})).is_err());
         assert!(kg_task_list(&conn, &json!({"statuses":["later"]})).is_err());

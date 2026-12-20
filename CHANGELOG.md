@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tasks gain an optional `shape` for the kind of work and a `lane` for
+  who will do it (schema 34). Set them with `task-create`, `task-update`
+  or the MCP task tools. Existing tasks start with both fields unset.
+  The task log records the previous and new words when either changes.
 - `mecha-graph source add reflect-open --dir <path>` imports a local
   Reflect Open Markdown folder on each sync. It adopts unique title
   matches from earlier imports without sending them through extraction

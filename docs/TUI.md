@@ -108,7 +108,8 @@ never-was-true are different retractions.
 
 ### 6 · Tasks
 
-The GTD board shows the owner's `now` flag. Space cycles through
+The GTD board shows the owner's `now` flag and any shape and lane set
+through the CLI or MCP task tools. Space cycles through
 `working`, `next`, `inbox`, `scheduled` and `waiting`.
 
 ```
