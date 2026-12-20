@@ -4505,6 +4505,12 @@ fn draw_gtd(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::default().fg(Color::DarkGray),
                 ));
             }
+            for label in crate::task_labels(t) {
+                spans.push(Span::styled(
+                    format!("  {label}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();

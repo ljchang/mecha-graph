@@ -103,14 +103,21 @@ contradictions and near-duplicates, and unresolvable subjects.
 |---|---|
 | `gtd` | Weekly review of stalled projects, waiting-on claims, inbox tasks and goals without projects. |
 | `tasks` | List open tasks, including `working` and `next`. Narrow with `--entity`, `--status working,next`, `--now` or `--now=false`. Add `--all` to include closed tasks. |
-| `task-create <name>` | Capture a task. Defaults to `inbox`, no notes and an unset flag. Accepts `--status`, `--notes` and `--now`. |
-| `task-update <task>` | Change the supplied fields by task id. Use `--notes ""` to clear notes and `--now=false` to clear the flag. |
+| `task-create <name>` | Capture a task. Defaults to `inbox`, no notes, no shape or lane and an unset flag. Accepts `--status`, `--notes`, `--now`, `--shape` and `--lane`. |
+| `task-update <task>` | Change the supplied fields by task id using the same flags as `task-create`. Use `--notes ""` to clear notes and `--now=false` to clear the flag. |
+
+`--shape` describes the work. Choose `list-item`, `reach-someone`,
+`assemble-and-draft`, `look-up`, `decide`, `wait-for`, `owner-only` or
+`unknown`. Leave it unset until you read the task. Use `unknown` if you
+read it and still cannot tell. `--lane` says who will do the work.
+Choose `yours`, `mecha` or `shared`. The board shows both fields in JSON
+with `null` for each unset field.
 
 The board order is `working`, `next`, `inbox`, `scheduled`, `waiting`,
 `done`, `dropped`. The MCP equivalents are `kg_task_list` (optional
 `statuses` array and `now` boolean), `kg_task_create` and `kg_task_update`.
 An empty `statuses` array leaves the board unfiltered by status. Both
-writers return the row under `task`. A JSON `null` for `notes` or `now`
+writers return the row under `task`. A JSON `null` for `notes`, `now`, `shape` or `lane`
 acts like an omitted field. Use `notes: ""` to clear the text and
 `now: false` to clear the flag.
 
@@ -137,7 +144,7 @@ See docs/ARCHITECTURE.md, "Boundaries".
 | `invalidate-phantoms` | One-shot repair: retract co-occurrence beliefs with zero remaining support. |
 | `repair-parents` | Survey tasks filed under a node that is never a parent (a person, the agent, a place, another task, a parent whose row is gone), marking a filing under a place or an event *plausible*, and list tasks detached earlier and not re-filed. `--apply` detaches the slips, recording where each was on the task node, and keeps the plausible ones unless `--include-plausible`; `task-project <task> <its parent's id>` marks a plausible filing as meant and takes it off the survey. Nightly as a survey; `stats` alerts on the slips. |
 | `task-project <task> [<parent>]` | Re-file a task under a container by name or node id, clear its parent with `""`, or with no parent print where it is filed and every detachment recorded on it. |
-| `task-log [task]` | Print creation and changes to status, notes and the now flag, oldest first, with the caller's actor and surface labels. Note text stays out of the log. Omit the id for all tasks. `--json` gives the same rows. Tasks predating the log have no lines until a tracked field changes. An unknown id with no lines is an error. |
+| `task-log [task]` | Print creation and changes to status, notes, the now flag, shape and lane, oldest first, with the caller's actor and surface labels. Shape and lane changes show the old and new words. Note text stays out of the log. Omit the id for all tasks. `--json` gives the same rows. Tasks predating the log have no lines until a tracked field changes. An unknown id with no lines is an error. |
 | `task-position <task> [position]` / `--clear` | Place a task in the owner's manual order (any finite number, lower first); with no position, print where it is; `--clear` takes it back out. Owner-only: a board drag calls it, and `kg_task_create` / `kg_task_update` refuse a `position` (a `null` reads as absent), so no model rearranges the list. `kg_task_list` reports `position` (null when unplaced) and `created_at` on every task. |
 | `backfill-derivation` | Retrofit provenance onto derived facts written before derived-fact provenance existed. |
 | `tombstone` | Deletion tombstones — what re-ingest is blocked from resurrecting; `tombstone rm` lifts one. |

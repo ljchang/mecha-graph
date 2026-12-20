@@ -29,10 +29,16 @@ fn task_fields_on_the_cli() {
         "--notes",
         "Read twice",
         "--now",
+        "--shape",
+        "look-up",
+        "--lane",
+        "mecha",
     ]);
     assert_eq!(task["status"], "working");
     assert_eq!(task["now"], true);
     assert_eq!(task["notes"], "Read twice");
+    assert_eq!(task["shape"], "look-up");
+    assert_eq!(task["lane"], "mecha");
     assert_eq!(run(&["tasks", "--now"]), json!([task]));
     assert_eq!(run(&["tasks", "--status", "inbox,next"]), json!([]));
     let id = task["node_id"].as_str().unwrap();
@@ -44,13 +50,25 @@ fn task_fields_on_the_cli() {
         "--now=false",
         "--notes",
         "",
+        "--shape",
+        "decide",
+        "--lane",
+        "shared",
     ]);
     assert_eq!(edited["status"], "next");
     assert_eq!(edited["now"], false);
     assert!(edited["notes"].is_null());
+    assert_eq!(edited["shape"], "decide");
+    assert_eq!(edited["lane"], "shared");
     assert_eq!(run(&["tasks", "--now=false"]), json!([edited]));
     let events = run(&["task-log", id]);
-    assert_eq!(events.as_array().unwrap().len(), 6);
+    assert_eq!(events.as_array().unwrap().len(), 10);
+    assert_eq!(events[8]["kind"], "shape");
+    assert_eq!(events[8]["from"], "look-up");
+    assert_eq!(events[8]["to"], "decide");
+    assert_eq!(events[9]["kind"], "lane");
+    assert_eq!(events[9]["from"], "mecha");
+    assert_eq!(events[9]["to"], "shared");
     assert!(events
         .as_array()
         .unwrap()

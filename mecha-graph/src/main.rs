@@ -46,6 +46,12 @@ struct TaskFields {
     /// Set the now flag. Use --now=false to clear it.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     now: Option<bool>,
+    /// What kind of work the task needs.
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_SHAPES.iter().copied()))]
+    shape: Option<String>,
+    /// Who will do the work.
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_LANES.iter().copied()))]
+    lane: Option<String>,
 }
 
 impl TaskFields {
@@ -54,6 +60,8 @@ impl TaskFields {
             status: self.status.as_deref(),
             notes: self.notes.as_deref(),
             now: self.now,
+            shape: self.shape.clone(),
+            lane: self.lane.clone(),
         }
     }
 }
@@ -79,6 +87,12 @@ fn require_direct_status(
     )))
 }
 
+fn task_labels(t: &gtd::TaskItem) -> impl Iterator<Item = String> + '_ {
+    [("shape", &t.shape), ("lane", &t.lane)]
+        .into_iter()
+        .filter_map(|(field, value)| value.as_ref().map(|word| format!("{field}={word}")))
+}
+
 fn print_task(
     conn: &mecha_graph_core::rusqlite::Connection,
     id: &str,
@@ -89,7 +103,11 @@ fn print_task(
     if json {
         println!("{}", serde_json::to_string_pretty(&t)?);
     } else {
-        println!("{}  {}  {}  now={}", t.node_id, t.status, t.name, t.now);
+        print!("{}  {}  {}  now={}", t.node_id, t.status, t.name, t.now);
+        for label in task_labels(&t) {
+            print!("  {label}");
+        }
+        println!();
         if let Some(notes) = t.notes {
             println!("{notes}");
         }
@@ -1012,7 +1030,7 @@ enum Command {
         /// task was filed before any detachment
         project: Option<String>,
     },
-    /// Print creation, status, notes and now changes, oldest first. With no task, every task's lines
+    /// Print creation and changes to status, notes, now, shape and lane, oldest first. Omit the task for all tasks
     TaskLog {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: Option<String>,
@@ -3265,6 +3283,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     if t.now {
                         extra.push("now".into());
                     }
+                    extra.extend(task_labels(&t));
                     if let Some(d) = &t.due_at {
                         extra.push(format!("due {}", &d[..10.min(d.len())]));
                     }

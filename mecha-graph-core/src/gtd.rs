@@ -16,6 +16,17 @@ pub const TASK_STATUSES: &[&str] = &[
     "done",
     "dropped",
 ];
+pub const TASK_SHAPES: &[&str] = &[
+    "list-item",
+    "reach-someone",
+    "assemble-and-draft",
+    "look-up",
+    "decide",
+    "wait-for",
+    "owner-only",
+    "unknown",
+];
+pub const TASK_LANES: &[&str] = &["yours", "mecha", "shared"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskItem {
@@ -26,6 +37,8 @@ pub struct TaskItem {
     pub status: String,
     pub notes: Option<String>,
     pub now: bool,
+    pub shape: Option<String>,
+    pub lane: Option<String>,
     pub task_type: String,
     pub due_at: Option<String>,
     pub defer_until: Option<String>,
@@ -312,7 +325,7 @@ fn list_tasks_filtered(
                 -- 1 or 0, which would read as a real, early placement.
                 CASE WHEN json_type(n.properties, '$.position') IN ('integer', 'real')
                      THEN json_extract(n.properties, '$.position') END,
-                td.notes, td.now
+                td.notes, td.now, td.shape, td.lane
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
@@ -429,6 +442,12 @@ fn list_tasks_filtered(
                 position: r.get(17)?,
                 notes: r.get(18)?,
                 now: r.get(19)?,
+                shape: r
+                    .get::<_, Option<String>>(20)?
+                    .map(|s| read_task_word(s, TASK_SHAPES)),
+                lane: r
+                    .get::<_, Option<String>>(21)?
+                    .map(|s| read_task_word(s, TASK_LANES)),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -717,11 +736,34 @@ pub fn create_task_by(
 }
 
 /// Omitted fields keep their values. An empty note clears the text.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TaskFields<'a> {
     pub status: Option<&'a str>,
     pub notes: Option<&'a str>,
     pub now: Option<bool>,
+    pub shape: Option<String>,
+    pub lane: Option<String>,
+}
+
+impl TaskFields<'_> {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(status) = self.status {
+            validate_status(status)?;
+        }
+        for (field, value, words) in [
+            ("shape", self.shape.as_deref(), TASK_SHAPES),
+            ("lane", self.lane.as_deref(), TASK_LANES),
+        ] {
+            let Some(word) = value else { continue };
+            if !words.contains(&word) {
+                return Err(Error::Other(format!(
+                    "unknown task {field} '{word}' (one of {})",
+                    words.join("|")
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn create_task_with_fields(
@@ -734,8 +776,8 @@ pub fn create_task_with_fields(
     who: &Who,
 ) -> Result<String> {
     who.validate()?;
+    fields.validate()?;
     let status = fields.status.unwrap_or("inbox");
-    validate_status(status)?;
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::Other("task needs a name".into()));
@@ -764,7 +806,7 @@ pub fn create_task_with_fields(
             ],
         )?;
         record_task_created(conn, &task_id, status, who)?;
-        write_notes_and_now(conn, &task_id, fields, who)?;
+        write_task_details(conn, &task_id, fields, who)?;
         Ok(task_id)
     })
 }
@@ -777,19 +819,20 @@ pub fn update_task_fields(
     who: &Who,
 ) -> Result<()> {
     who.validate()?;
+    fields.validate()?;
     crate::redact::in_savepoint(conn, "update_task_fields", || {
         if let Some(status) = fields.status {
             set_task_status_by(conn, node_id, status, who)?;
         } else {
             require_task(conn, node_id)?;
         }
-        write_notes_and_now(conn, node_id, fields, who)
+        write_task_details(conn, node_id, fields, who)
     })
 }
 
 // Both callers hold a savepoint. Compare notes in SQL so neither the old
 // nor the new text ever has to pass through the event writer.
-fn write_notes_and_now(
+fn write_task_details(
     conn: &Connection,
     node_id: &str,
     fields: TaskFields<'_>,
@@ -817,6 +860,34 @@ fn write_notes_and_now(
                 ("true", "false")
             };
             record_task_event(conn, node_id, EVENT_NOW, Some(from), to, who)?;
+        }
+    }
+    if fields.shape.is_some() || fields.lane.is_some() {
+        // Compare the stored words before the board maps unfamiliar ones to "unknown".
+        let (shape, lane): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT shape, lane FROM task_detail WHERE node_id = ?1",
+            [node_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        for (kind, from, to, sql) in [
+            (
+                EVENT_SHAPE,
+                shape,
+                fields.shape,
+                "UPDATE task_detail SET shape = ?2 WHERE node_id = ?1",
+            ),
+            (
+                EVENT_LANE,
+                lane,
+                fields.lane,
+                "UPDATE task_detail SET lane = ?2 WHERE node_id = ?1",
+            ),
+        ] {
+            let Some(to) = to.as_deref() else { continue };
+            if from.as_deref() != Some(to) {
+                conn.execute(sql, [node_id, to])?;
+                record_task_event(conn, node_id, kind, from.as_deref(), to, who)?;
+            }
         }
     }
     Ok(())
@@ -2737,7 +2808,17 @@ pub const EVENT_CREATED: &str = "created";
 pub const EVENT_STATUS: &str = "status";
 pub const EVENT_NOTES: &str = "notes";
 pub const EVENT_NOW: &str = "now";
+pub const EVENT_SHAPE: &str = "shape";
+pub const EVENT_LANE: &str = "lane";
 pub const EVENT_UNKNOWN: &str = "unknown";
+
+fn read_task_word(word: String, words: &[&str]) -> String {
+    if words.contains(&word.as_str()) {
+        word
+    } else {
+        EVENT_UNKNOWN.to_owned()
+    }
+}
 
 /// The longest word [`Who`] carries.
 pub const WHO_WORD_MAX: usize = 40;
@@ -2799,9 +2880,9 @@ pub struct TaskEvent {
     pub task_id: String,
     /// An unrecognized event from a newer writer reads as [`EVENT_UNKNOWN`].
     pub kind: String,
-    /// Previous status or flag value, when applicable.
+    /// Previous value, when applicable.
     pub from: Option<String>,
-    /// New status, flag value or the word `changed`.
+    /// New value or the word `changed` for notes.
     pub to: String,
     /// UTC, `YYYY-MM-DD HH:MM:SS`, as the board's other stamps are.
     pub at: String,
@@ -2852,14 +2933,9 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
             EVENT_CREATED | EVENT_STATUS => TASK_STATUSES,
             EVENT_NOTES => &["changed"],
             EVENT_NOW => &["false", "true"],
+            EVENT_SHAPE => TASK_SHAPES,
+            EVENT_LANE => TASK_LANES,
             _ => &[],
-        };
-        let read_word = |word: String| {
-            if words.contains(&word.as_str()) {
-                word
-            } else {
-                EVENT_UNKNOWN.to_owned()
-            }
         };
         Ok(TaskEvent {
             id: r.get(0)?,
@@ -2869,8 +2945,10 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
             } else {
                 kind
             },
-            from: r.get::<_, Option<String>>(3)?.map(read_word),
-            to: read_word(r.get(4)?),
+            from: r
+                .get::<_, Option<String>>(3)?
+                .map(|s| read_task_word(s, words)),
+            to: read_task_word(r.get(4)?, words),
             at: r.get(5)?,
             actor: r.get(6)?,
             surface: r.get(7)?,
@@ -5730,9 +5808,9 @@ mod position_tests {
                 &conn,
                 &id,
                 TaskFields {
-                    status: None,
                     notes,
                     now,
+                    ..Default::default()
                 },
                 &who,
             )
@@ -5781,50 +5859,135 @@ mod position_tests {
     }
 
     #[test]
-    fn failed_flag_log_rolls_back_the_whole_edit_or_creation() {
+    fn failed_field_log_rolls_back_the_whole_edit_or_creation() {
+        for kind in [EVENT_NOW, EVENT_SHAPE, EVENT_LANE] {
+            let conn = db::open_memory().unwrap();
+            let id = create_task(&conn, "Check valve", None, None, None).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER no_event BEFORE INSERT ON task_event
+                 WHEN NEW.kind = '{kind}' BEGIN SELECT RAISE(ABORT, 'closed'); END;",
+            ))
+            .unwrap();
+            let fields = TaskFields {
+                status: Some("working"),
+                notes: Some("gasket"),
+                now: Some(true),
+                shape: Some("look-up".into()),
+                lane: Some("mecha".into()),
+            };
+            assert!(update_task_fields(&conn, &id, fields.clone(), &Who::default()).is_err());
+            assert!(create_task_with_fields(
+                &conn,
+                "Check tap",
+                None,
+                None,
+                None,
+                fields,
+                &Who::default()
+            )
+            .is_err());
+            let board = list_tasks(&conn, true).unwrap();
+            assert_eq!(board.len(), 1);
+            assert_eq!(board[0].status, "inbox");
+            assert_eq!(board[0].notes, None);
+            assert!(!board[0].now);
+            assert_eq!(board[0].shape, None);
+            assert_eq!(board[0].lane, None);
+            assert_eq!(task_events(&conn, None).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn shape_and_lane_only_write_and_log_changes() {
         let conn = db::open_memory().unwrap();
-        let id = create_task(&conn, "Check valve", None, None, None).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER no_flag BEFORE INSERT ON task_event
-            WHEN NEW.kind = 'now' BEGIN SELECT RAISE(ABORT, 'closed'); END;",
-        )
-        .unwrap();
-        let fields = TaskFields {
-            status: Some("working"),
-            notes: Some("Read twice"),
-            now: Some(true),
+        let id = create_task(&conn, "Sort gaskets", None, None, None).unwrap();
+        let who = Who {
+            actor: Some("lamp"),
+            surface: Some("crate"),
         };
-        assert!(update_task_fields(&conn, &id, fields, &Who::default()).is_err());
-        assert!(create_task_with_fields(
-            &conn,
-            "Check tap",
-            None,
-            None,
-            None,
-            fields,
-            &Who::default()
-        )
-        .is_err());
-        let board = list_tasks(&conn, true).unwrap();
-        assert_eq!(board.len(), 1);
-        assert_eq!(board[0].status, "inbox");
-        assert_eq!(board[0].notes, None);
-        assert!(!board[0].now);
-        assert_eq!(task_events(&conn, None).unwrap().len(), 1);
+        let edit = |shape: &str, lane: &str| {
+            update_task_fields(
+                &conn,
+                &id,
+                TaskFields {
+                    shape: Some(shape.into()),
+                    lane: Some(lane.into()),
+                    ..Default::default()
+                },
+                &who,
+            )
+            .unwrap();
+        };
+        edit("unknown", "yours");
+        let changes = conn.total_changes();
+        edit("unknown", "yours");
+        assert_eq!(conn.total_changes(), changes);
+        edit("decide", "shared");
+        let task = get_task(&conn, &id).unwrap().unwrap();
+        assert_eq!(task.shape.as_deref(), Some("decide"));
+        assert_eq!(task.lane.as_deref(), Some("shared"));
+        assert_eq!(
+            &log_of(&conn, &id)[1..],
+            &[
+                ("shape".into(), None, "unknown".into()),
+                ("lane".into(), None, "yours".into()),
+                ("shape".into(), Some("unknown".into()), "decide".into()),
+                ("lane".into(), Some("yours".into()), "shared".into()),
+            ]
+        );
+        for event in &task_events(&conn, Some(&id)).unwrap()[1..] {
+            assert_eq!(event.actor.as_deref(), who.actor);
+            assert_eq!(event.surface.as_deref(), who.surface);
+        }
+    }
+
+    #[test]
+    fn invalid_shape_or_lane_refuses_the_whole_write() {
+        let conn = db::open_memory().unwrap();
+        let id = create_task(&conn, "Count lamps", None, None, None).unwrap();
+        let changes = conn.total_changes();
+        for (shape, lane, field) in [("crate", "mecha", "shape"), ("look-up", "unknown", "lane")] {
+            let fields = TaskFields {
+                status: Some("done"),
+                shape: Some(shape.into()),
+                lane: Some(lane.into()),
+                ..Default::default()
+            };
+            let err = update_task_fields(&conn, &id, fields.clone(), &Who::default()).unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+            let err = create_task_with_fields(
+                &conn,
+                "Sort crates",
+                None,
+                None,
+                None,
+                fields,
+                &Who::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+            assert_eq!(conn.total_changes(), changes);
+        }
     }
 
     #[test]
     fn future_task_event_words_load_as_unknown() {
         let conn = db::open_memory().unwrap();
         conn.execute_batch(
-            "INSERT INTO task_event (task_id, kind, to_status) VALUES
-            ('t', 'future', 'later'), ('t', 'status', 'later')",
+            "INSERT INTO task_event (task_id, kind, from_status, to_status) VALUES
+            ('t', 'future', NULL, 'later'), ('t', 'status', NULL, 'later'),
+            ('t', 'shape', 'lamp', 'crate'), ('t', 'lane', 'crate', 'lamp')",
         )
         .unwrap();
         let events = task_events(&conn, None).unwrap();
         assert_eq!(events[0].kind, EVENT_UNKNOWN);
         assert_eq!(events[1].kind, EVENT_STATUS);
         assert_eq!(events[1].to, EVENT_UNKNOWN);
+        for (event, kind) in events[2..].iter().zip([EVENT_SHAPE, EVENT_LANE]) {
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.from.as_deref(), Some(EVENT_UNKNOWN));
+            assert_eq!(event.to, EVENT_UNKNOWN);
+        }
     }
 
     /// Every writer of a board row's status is one this log covers. A new
@@ -5890,7 +6053,7 @@ mod position_tests {
             vec![("mecha-graph-core/src/gtd.rs", 1)],
             "a new writer of a task's status must go through set_task_status_by"
         );
-        for field in ["notes", "now"] {
+        for field in ["notes", "now", "shape", "lane"] {
             assert_eq!(
                 count(&format!("UPDATE task_detail SET {field}")),
                 vec![("mecha-graph-core/src/gtd.rs", 1)],

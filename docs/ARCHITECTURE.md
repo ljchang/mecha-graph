@@ -609,7 +609,7 @@ landed here. What the opt-in changes, and what it does not:
   installs keep the direct write. Moves between open statuses stay direct
   even when opted in — they are not verdicts.
 - **The CLI checks the same route** (`closure::route`). With the opt-in,
-  `task-update` refuses a close or reopen, including any notes or flag edits
+  `task-update` refuses a close or reopen, including any other edits
   in that command. Use `mecha tasks set <task> --status <status>` on the
   default board. `task-create` treats an initial `done` or `dropped` as a
   close and refuses it too. Create the task open first.
@@ -634,15 +634,20 @@ landed here. What the opt-in changes, and what it does not:
 **Task state lives on the board row** (`task_detail`). The owner moves a
 task to `working` when work begins. It appears alongside `next` at the
 front of the open board. Schema 33 adds optional free-text `notes` and a
-separate `now` flag, initially false. Notes start no work. Moving a task
-leaves both fields alone.
+separate `now` flag, initially false. Notes start no work. Schema 34 adds
+`shape` for the kind of work and `lane` for who will do it. Both start
+as NULL until someone reads the task. A shape of `unknown` means someone
+read it and could not tell what kind of work it needs. Moving a task
+leaves these fields alone.
 
 **Every task keeps a log** (`task_event`, schema 31). Creation records
 the initial status. Each move adds a line so time in each status can be
 read from the log. Since schema 33, setting or clearing `now` records
 the old and new boolean words. A note edit records only `notes` and
-`changed`, including when the owner clears the text. Readers of
-`gtd::TaskEvent` treat unfamiliar words as `unknown`.
+`changed`, including when the owner clears the text. A `shape` or `lane`
+event records the previous word (NULL the first time) and the new word.
+Writers check `gtd::TASK_SHAPES` and `gtd::TASK_LANES`. The board and log
+show unfamiliar words from newer builds as `unknown`.
 
 - **The line is written by the writer, in the same savepoint as the
   change.** `gtd::set_task_status_by` is the one writer of a task's
@@ -652,9 +657,9 @@ the old and new boolean words. A note edit records only `notes` and
   A test reads every source file of
   the three crates and counts the SQL that writes a board row, so a new
   writer fails it.
-- **Unchanged fields add no lines.** `gtd::write_notes_and_now` runs in
-  the creation or edit savepoint. A task created with notes or a true
-  flag gets those lines immediately after its creation.
+- **Unchanged fields add no lines.** `gtd::write_task_details` runs in
+  the creation or edit savepoint. A task created with notes, a true
+  flag, a shape or a lane gets those lines immediately after its creation.
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
   as given and NULL when the caller said nothing. The CLI task writers
   use `graph-cli` with no actor. The MCP tools take the words
