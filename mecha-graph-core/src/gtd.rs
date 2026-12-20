@@ -755,7 +755,11 @@ impl TaskFields<'_> {
             ("lane", self.lane.as_deref(), TASK_LANES),
         ] {
             let Some(word) = value else { continue };
-            if !words.contains(&word) {
+            // `unknown` is what a reader is shown for a stored word this
+            // build cannot name, so a caller may send it back. Whether it
+            // is an echo or a choice is the writer's to tell
+            // (`write_task_details`).
+            if !words.contains(&word) && word != EVENT_UNKNOWN {
                 return Err(Error::Other(format!(
                     "unknown task {field} '{word}' (one of {})",
                     words.join("|")
@@ -884,6 +888,23 @@ fn write_task_details(
             ),
         ] {
             let Some(to) = to.as_deref() else { continue };
+            let words = if kind == EVENT_SHAPE {
+                TASK_SHAPES
+            } else {
+                TASK_LANES
+            };
+            // A row read from the board shows `unknown` for a word a newer
+            // build stored. Sent back unchanged, it must not replace that
+            // word, or an older build erases what it cannot read.
+            if to == EVENT_UNKNOWN && from.as_deref().is_some_and(|w| !words.contains(&w)) {
+                continue;
+            }
+            if !words.contains(&to) {
+                return Err(Error::Other(format!(
+                    "unknown task {kind} '{to}' (one of {})",
+                    words.join("|")
+                )));
+            }
             if from.as_deref() != Some(to) {
                 conn.execute(sql, [node_id, to])?;
                 record_task_event(conn, node_id, kind, from.as_deref(), to, who)?;
@@ -5942,11 +5963,75 @@ mod position_tests {
     }
 
     #[test]
+    fn an_echoed_unknown_never_replaces_a_newer_builds_word() {
+        let conn = db::open_memory().unwrap();
+        let id = create_task(&conn, "Stack crates", None, None, None).unwrap();
+        conn.execute(
+            "UPDATE task_detail SET shape = 'weld', lane = 'crew' WHERE node_id = ?1",
+            [&id],
+        )
+        .unwrap();
+        // What the board shows for both, sent back as it was read, with
+        // a real edit beside it.
+        let task = get_task(&conn, &id).unwrap().unwrap();
+        assert_eq!(task.shape.as_deref(), Some("unknown"));
+        assert_eq!(task.lane.as_deref(), Some("unknown"));
+        let events = task_events(&conn, Some(&id)).unwrap().len();
+        update_task_fields(
+            &conn,
+            &id,
+            TaskFields {
+                notes: Some("gasket"),
+                shape: task.shape.clone(),
+                lane: task.lane.clone(),
+                ..Default::default()
+            },
+            &Who::default(),
+        )
+        .unwrap();
+        let stored: (String, String) = conn
+            .query_row(
+                "SELECT shape, lane FROM task_detail WHERE node_id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("weld".into(), "crew".into()));
+        // The note was saved and logged; neither word was.
+        assert_eq!(task_events(&conn, Some(&id)).unwrap().len(), events + 1);
+        // A real word still replaces it, with the stored word as `from`.
+        update_task_fields(
+            &conn,
+            &id,
+            TaskFields {
+                lane: Some("yours".into()),
+                ..Default::default()
+            },
+            &Who::default(),
+        )
+        .unwrap();
+        // And `unknown` is not a lane anyone can choose.
+        let other = create_task(&conn, "Count lamps", None, None, None).unwrap();
+        for target in [&id, &other] {
+            assert!(update_task_fields(
+                &conn,
+                target,
+                TaskFields {
+                    lane: Some("unknown".into()),
+                    ..Default::default()
+                },
+                &Who::default(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn invalid_shape_or_lane_refuses_the_whole_write() {
         let conn = db::open_memory().unwrap();
         let id = create_task(&conn, "Count lamps", None, None, None).unwrap();
         let changes = conn.total_changes();
-        for (shape, lane, field) in [("crate", "mecha", "shape"), ("look-up", "unknown", "lane")] {
+        for (shape, lane, field) in [("crate", "mecha", "shape"), ("look-up", "crew", "lane")] {
             let fields = TaskFields {
                 status: Some("done"),
                 shape: Some(shape.into()),

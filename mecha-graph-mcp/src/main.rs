@@ -2386,7 +2386,17 @@ mod tests {
         let board = kg_task_list(&conn, &json!({})).unwrap();
         assert_eq!(board["items"][0]["shape"], "unknown");
         assert_eq!(board["items"][0]["lane"], "unknown");
-        kg_task_update(&conn, &json!({"task":made["id"], "shape":"unknown"})).unwrap();
+        // The board's own row sent back changes nothing.
+        kg_task_update(
+            &conn,
+            &json!({"task":made["id"], "shape":"unknown", "lane":"unknown"}),
+        )
+        .unwrap();
+        let kept: String = conn
+            .query_row("SELECT shape FROM task_detail", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "gasket");
+        kg_task_update(&conn, &json!({"task":made["id"], "shape":"decide"})).unwrap();
         let old: String = conn
             .query_row(
                 "SELECT from_status FROM task_event WHERE kind = 'shape'",
