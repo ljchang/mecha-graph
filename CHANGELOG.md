@@ -186,6 +186,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   candidates with (each nightly now embeds just before its precheck, so
   the embed did not finish). Both lines were printed and read by nothing.
 
+### Added
+
+- The task log can record offers, proposed and approved briefs, and
+  questions raised and answered (schema 35). Approval records which
+  fields changed. The log holds no message or brief text.
+
 ## [0.1.6] - 2026-12-11
 
 ### Added
