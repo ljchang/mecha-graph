@@ -1604,15 +1604,25 @@ fn work_event(conn: &Connection, args: &Value, value: &Value) -> mecha_graph_cor
     let task = args["task"]
         .as_str()
         .filter(|_| {
-            // A null argument is an absent one here too.
-            args.as_object()
-                .is_some_and(|o| o.values().filter(|v| !v.is_null()).count() == 1)
+            // A null argument is an absent one here too, and who is calling
+            // is a word on the line, never an edit.
+            args.as_object().is_some_and(|o| {
+                o.iter()
+                    .all(|(k, v)| v.is_null() || matches!(k.as_str(), "task" | "actor" | "surface"))
+            })
         })
         .ok_or_else(|| {
-            mecha_graph_core::Error::Other("a work event takes only the task id".into())
+            mecha_graph_core::Error::Other(
+                "a work event takes the task id, and optionally actor and surface".into(),
+            )
         })?;
     let event: gtd::WorkEvent = serde_json::from_value(value.clone())?;
-    gtd::record_work_event(conn, task, &event)?;
+    let (actor, surface) = who_args(args)?;
+    let who = gtd::Who {
+        actor: actor.as_deref(),
+        surface: Some(surface.as_str()),
+    };
+    gtd::record_work_event(conn, task, &event, who)?;
     Ok(json!({"recorded": event.event_id}))
 }
 
@@ -2271,7 +2281,8 @@ mod tests {
         params["_meta"] = json!({(WORK_EVENT):event});
         params["arguments"]["status"] = json!("done");
         assert_eq!(call(&params)["isError"], true);
-        params["arguments"] = json!({"task":id, "status":null, "notes":null});
+        params["arguments"] =
+            json!({"task":id, "status":null, "notes":null, "actor":"mecha", "surface":"web"});
         for _ in 0..2 {
             let reply = call(&params);
             assert_eq!(reply["isError"], false, "{reply}");
@@ -2306,6 +2317,8 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log[1].to, "next");
         assert_eq!(log[2].kind, "brief_approved");
+        assert_eq!(log[2].actor.as_deref(), Some("mecha"));
+        assert_eq!(log[2].surface.as_deref(), Some("web"));
         assert_eq!(log[2].at, "2026-04-01 01:02:03");
         assert_eq!(
             log[2].changed_fields.as_ref().unwrap(),

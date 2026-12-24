@@ -662,7 +662,7 @@ show unfamiliar words from newer builds as `unknown`.
   the board: an offer made, shown, taken, declined or expired, a brief
   proposed or approved, an ask raised or answered. `kg_task_update` takes
   one as call metadata, never as an argument, and such a call names the
-  task and nothing else. The kinds and the changed field names are closed
+  task, optionally who is calling, and nothing else. The kinds and the changed field names are closed
   sets and the ids at most 64 plain characters, so a line is a poor place
   for text and no field is meant to hold any. `at` is
   the caller's claim of when the act happened, since a retry may come

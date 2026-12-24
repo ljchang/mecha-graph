@@ -1429,8 +1429,10 @@ mod tests {
                 ask_id: (i >= 7).then(|| "ask-3".into()),
                 changed_fields: (i == 6).then(Vec::new),
             };
-            assert!(gtd::record_work_event(&conn, "missing", &event).is_err());
-            gtd::record_work_event(&conn, &task, &event).unwrap();
+            assert!(
+                gtd::record_work_event(&conn, "missing", &event, gtd::Who::through("mcp")).is_err()
+            );
+            gtd::record_work_event(&conn, &task, &event, gtd::Who::through("mcp")).unwrap();
             let lines = gtd::task_events(&conn, Some(&task)).unwrap();
             assert_eq!(lines.len(), i + 2);
             assert_eq!(lines[i + 1].kind, *kind);

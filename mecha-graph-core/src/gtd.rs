@@ -2969,7 +2969,12 @@ fn opaque_id(id: &str) -> bool {
 
 /// Append only. A lost acknowledgement can be retried, but a collision
 /// with a different observation must never be acknowledged.
-pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Result<()> {
+///
+/// `who` is what the caller said, as on every line. It is not part of the
+/// observation, so a retry that names itself differently is still a retry.
+/// The log keeps whole seconds, and two times inside one second are one.
+pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent, who: Who) -> Result<()> {
+    who.validate()?;
     let kind = event.kind.as_str();
     if !WORK_KINDS.contains(&kind)
         || !opaque_id(task)
@@ -3026,10 +3031,23 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Re
         fields
     ];
     let inserted = conn.execute(
-        "INSERT INTO task_event (task_id, kind, to_status, at, event_id, item_id, ask_id, changed_fields, surface)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'mcp'
+        "INSERT INTO task_event (task_id, kind, to_status, at, event_id, item_id, ask_id, changed_fields, actor, surface)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
          WHERE EXISTS (SELECT 1 FROM task_detail WHERE node_id = ?1)
-         ON CONFLICT(event_id) DO NOTHING", args)?;
+         ON CONFLICT(event_id) DO NOTHING",
+        params![
+            task,
+            kind,
+            to,
+            at,
+            event.event_id,
+            event.item_id,
+            event.ask_id,
+            fields,
+            who.actor,
+            who.surface
+        ],
+    )?;
     if inserted == 0
         && !conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM task_event WHERE task_id=?1 AND kind=?2 AND to_status=?3
@@ -3076,7 +3094,9 @@ pub fn record_task_created(
     record_task_event(conn, task_id, EVENT_CREATED, None, status, who)
 }
 
-/// The log, oldest first: one task's lines, or every task's.
+/// The log in the order it was recorded: one task's lines, or every task's.
+/// A work event's `at` is when the act happened, which a late retry can put
+/// before the line above it.
 pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskEvent>> {
     let mut stmt = conn.prepare(
         "SELECT * FROM task_event
