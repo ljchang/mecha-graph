@@ -665,7 +665,7 @@ show unfamiliar words from newer builds as `unknown`.
   task and nothing else. The kinds and the changed field names are closed
   sets, the ids at most 64 characters, so no line can carry text. `at` is
   the caller's claim of when the act happened, since a retry may come
-  later; a time in the future is refused. A retry with the same event id
+  later; a time more than five minutes ahead is refused. A retry with the same event id
   and the same content is acknowledged and adds no line, and the same id
   with anything else is refused.
 - **Unchanged fields add no lines.** `gtd::write_task_details` runs in

@@ -354,7 +354,8 @@ fn handle_tool_call(
         "kg_verdict" => kg_verdict(conn, &args),
         "kg_task_list" => kg_task_list(conn, &args),
         "kg_task_create" => kg_task_create(conn, &args),
-        "kg_task_update" => match params["_meta"].get(WORK_EVENT) {
+        // A JSON null is absent, as everywhere on this surface.
+        "kg_task_update" => match params["_meta"].get(WORK_EVENT).filter(|v| !v.is_null()) {
             Some(event) => work_event(conn, &args, event),
             None => kg_task_update(conn, &args),
         },
@@ -2259,6 +2260,8 @@ mod tests {
             "_meta":{(WORK_EVENT):{}}}});
         let call = |p: &Value| handle_tool_call(&conn, &embed::Embedder::default(), p).unwrap();
         assert_eq!(call(&params)["isError"], false);
+        params["_meta"] = json!({(WORK_EVENT): null});
+        assert_eq!(call(&params)["isError"], false, "null is absent");
         let event = json!({"kind":"brief_approved", "event_id":"event-7", "item_id":"item-3",
                      "changed_fields":["steps","goes_to"], "at":"2026-04-01T01:02:03Z"});
         params["_meta"] = json!({(WORK_EVENT):event});

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The task log can record offers, proposed and approved briefs, and
+  questions raised and answered (schema 35). Approval records which
+  fields changed. The log holds no message or brief text.
 - Tasks gain an optional `shape` for the kind of work and a `lane` for
   who will do it (schema 34). Set them with `task-create`, `task-update`
   or the MCP task tools. Existing tasks start with both fields unset.
@@ -185,12 +188,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached the scan cap, and when some live facts had no vector to compare
   candidates with (each nightly now embeds just before its precheck, so
   the embed did not finish). Both lines were printed and read by nothing.
-
-### Added
-
-- The task log can record offers, proposed and approved briefs, and
-  questions raised and answered (schema 35). Approval records which
-  fields changed. The log holds no message or brief text.
 
 ## [0.1.6] - 2026-12-11
 

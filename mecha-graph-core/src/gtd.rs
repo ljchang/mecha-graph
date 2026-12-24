@@ -2996,8 +2996,8 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Re
         ));
     }
     // The one time in this log a caller claims, since a retry may come long
-    // after the act. A claim from the future is refused, so the log's order
-    // can be late but never ahead.
+    // after the act. Five minutes allow for a clock that runs fast. A later
+    // claim is refused.
     if event.at > chrono::Utc::now() + chrono::Duration::minutes(5) {
         return Err(Error::Other("a work event cannot be in the future".into()));
     }
@@ -3037,9 +3037,12 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Re
             |r| r.get::<_, bool>(0),
         )?
     {
-        return Err(Error::Other(
-            "missing task or conflicting work event id".into(),
-        ));
+        // Two answers, since a client drops the one and must mend the other.
+        return Err(Error::Other(if is_task(conn, task)? {
+            "this work event id already names a different event".into()
+        } else {
+            format!("{task} is not a task, so it takes no work event")
+        }));
     }
     Ok(())
 }
