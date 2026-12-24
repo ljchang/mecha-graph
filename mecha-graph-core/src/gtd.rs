@@ -2910,6 +2910,160 @@ pub struct TaskEvent {
     /// The caller's claim, see [`Who`].
     pub actor: Option<String>,
     pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_fields: Option<Vec<String>>,
+}
+
+const WORK_KINDS: &[&str] = &[
+    "offer_made",
+    "offer_shown",
+    "offer_taken",
+    "offer_declined",
+    "offer_expired",
+    "brief_proposed",
+    "brief_approved",
+    "ask_raised",
+    "ask_answered",
+];
+const BRIEF_FIELDS: &[&str] = &[
+    "deliverable",
+    "goes_to",
+    "preview",
+    "steps",
+    "people_to_ask",
+    "done_when",
+];
+
+/// A single observation. The time is the time of the act, even on retry.
+/// The writer checks the vocabulary and the fields each kind may carry.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkEvent {
+    pub event_id: String,
+    pub item_id: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub kind: String,
+    pub shape: Option<String>,
+    pub ask_id: Option<String>,
+    pub changed_fields: Option<Vec<String>>,
+}
+
+/// Short on purpose, as [`WHO_WORD_MAX`] is: a long id in base64url's own
+/// alphabet would carry text into a log that holds none. A node id
+/// (`task-<uuid>`, 41) and a UUID (36) both fit.
+const OPAQUE_ID_MAX: usize = 64;
+
+fn opaque_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= OPAQUE_ID_MAX
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+/// Append only. A lost acknowledgement can be retried, but a collision
+/// with a different observation must never be acknowledged.
+///
+/// `who` is what the caller said, as on every line. It is not part of the
+/// observation, so a retry that names itself differently is still a retry.
+/// The log keeps whole seconds, and two times inside one second are one.
+pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent, who: Who) -> Result<()> {
+    who.validate()?;
+    let kind = event.kind.as_str();
+    if !WORK_KINDS.contains(&kind)
+        || !opaque_id(task)
+        || !opaque_id(&event.event_id)
+        || !opaque_id(&event.item_id)
+        || event.ask_id.is_some() != matches!(kind, "ask_raised" | "ask_answered")
+        || event.ask_id.as_deref().is_some_and(|id| !opaque_id(id))
+        || event.shape.is_some() != (kind == "offer_made")
+        || event
+            .shape
+            .as_deref()
+            // `unknown` is a reading too: looked at, and could not tell.
+            .is_some_and(|s| !TASK_SHAPES.contains(&s))
+        || event.changed_fields.is_some() != (kind == "brief_approved")
+        || event.changed_fields.as_ref().is_some_and(|fields| {
+            fields.len() > BRIEF_FIELDS.len()
+                || fields
+                    .iter()
+                    .enumerate()
+                    .any(|(i, f)| !BRIEF_FIELDS.contains(&f.as_str()) || fields[..i].contains(f))
+        })
+    {
+        return Err(Error::Other(
+            "invalid work event ids, kind, shape or changed fields".into(),
+        ));
+    }
+    // The one time in this log a caller claims, since a retry may come long
+    // after the act. Five minutes allow for a clock that runs fast. A later
+    // claim is refused.
+    if event.at > chrono::Utc::now() + chrono::Duration::minutes(5) {
+        return Err(Error::Other("a work event cannot be in the future".into()));
+    }
+    let at = event.at.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fields = event
+        .changed_fields
+        .as_ref()
+        .map(|fields| {
+            // A set: its order is the caller's serializer talking. Stored
+            // sorted, or an honest retry would read as another observation.
+            let mut fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            fields.sort_unstable();
+            serde_json::to_string(&fields)
+        })
+        .transpose()?;
+    let to = event.shape.as_deref().unwrap_or("recorded");
+    let args = params![
+        task,
+        kind,
+        to,
+        at,
+        event.event_id,
+        event.item_id,
+        event.ask_id,
+        fields
+    ];
+    let inserted = conn.execute(
+        "INSERT INTO task_event (task_id, kind, to_status, at, event_id, item_id, ask_id, changed_fields, actor, surface)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+         WHERE EXISTS (SELECT 1 FROM task_detail WHERE node_id = ?1)
+         ON CONFLICT(event_id) DO NOTHING",
+        params![
+            task,
+            kind,
+            to,
+            at,
+            event.event_id,
+            event.item_id,
+            event.ask_id,
+            fields,
+            who.actor,
+            who.surface
+        ],
+    )?;
+    if inserted == 0
+        && !conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM task_event WHERE task_id=?1 AND kind=?2 AND to_status=?3
+          AND at=?4 AND event_id=?5 AND item_id=?6 AND ask_id IS ?7 AND changed_fields IS ?8)",
+            args,
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        // Two answers, since a client drops the one and must mend the other.
+        return Err(Error::Other(if is_task(conn, task)? {
+            "this work event id already names a different event".into()
+        } else {
+            format!("{task} is not a task, so it takes no work event")
+        }));
+    }
+    Ok(())
 }
 
 fn record_task_event(
@@ -2940,39 +3094,57 @@ pub fn record_task_created(
     record_task_event(conn, task_id, EVENT_CREATED, None, status, who)
 }
 
-/// The log, oldest first: one task's lines, or every task's.
+/// The log in the order it was recorded: one task's lines, or every task's.
+/// A work event's `at` is when the act happened, which a late retry can put
+/// before the line above it.
 pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskEvent>> {
     let mut stmt = conn.prepare(
-        "SELECT id, task_id, kind, from_status, to_status, at, actor, surface
-           FROM task_event
+        "SELECT * FROM task_event
           WHERE ?1 IS NULL OR task_id = ?1
           ORDER BY id",
     )?;
     let rows = stmt.query_map(params![task_id], |r| {
-        let kind: String = r.get(2)?;
+        // Also read pre-35 logs during migration. Only an absent column
+        // means "old log", never a conversion or database error.
+        let optional = |name: &str| match r.get::<_, Option<String>>(name) {
+            Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+            other => other,
+        };
+        let kind: String = r.get("kind")?;
         let words: &[&str] = match kind.as_str() {
             EVENT_CREATED | EVENT_STATUS => TASK_STATUSES,
             EVENT_NOTES => &["changed"],
             EVENT_NOW => &["false", "true"],
-            EVENT_SHAPE => TASK_SHAPES,
+            EVENT_SHAPE | "offer_made" => TASK_SHAPES,
             EVENT_LANE => TASK_LANES,
+            k if WORK_KINDS.contains(&k) => &["recorded"],
             _ => &[],
         };
         Ok(TaskEvent {
-            id: r.get(0)?,
-            task_id: r.get(1)?,
+            id: r.get("id")?,
+            task_id: r.get("task_id")?,
             kind: if words.is_empty() {
                 EVENT_UNKNOWN.to_owned()
             } else {
                 kind
             },
             from: r
-                .get::<_, Option<String>>(3)?
+                .get::<_, Option<String>>("from_status")?
                 .map(|s| read_task_word(s, words)),
-            to: read_task_word(r.get(4)?, words),
-            at: r.get(5)?,
-            actor: r.get(6)?,
-            surface: r.get(7)?,
+            to: read_task_word(r.get("to_status")?, words),
+            at: r.get("at")?,
+            actor: r.get("actor")?,
+            surface: r.get("surface")?,
+            event_id: optional("event_id")?,
+            item_id: optional("item_id")?,
+            ask_id: optional("ask_id")?,
+            changed_fields: optional("changed_fields")?.map(|raw| {
+                serde_json::from_str::<Vec<String>>(&raw)
+                    .unwrap_or_else(|_| vec![EVENT_UNKNOWN.into()])
+                    .into_iter()
+                    .map(|f| read_task_word(f, BRIEF_FIELDS))
+                    .collect()
+            }),
         })
     })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

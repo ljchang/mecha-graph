@@ -182,6 +182,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_shape_lane",
         sql: V034_TASK_SHAPE_LANE,
     },
+    Migration {
+        version: 35,
+        name: "task_work_events",
+        sql: V035_TASK_WORK_EVENTS,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1375,9 +1380,84 @@ ALTER TABLE task_detail ADD COLUMN shape TEXT;
 ALTER TABLE task_detail ADD COLUMN lane TEXT;
 "#;
 
+// Old writers name their columns. The retry key is unique across tasks,
+// so even a mistaken replay against a different task cannot add a line.
+const V035_TASK_WORK_EVENTS: &str = r#"
+ALTER TABLE task_event ADD COLUMN event_id TEXT;
+ALTER TABLE task_event ADD COLUMN item_id TEXT;
+ALTER TABLE task_event ADD COLUMN ask_id TEXT;
+ALTER TABLE task_event ADD COLUMN changed_fields TEXT;
+CREATE UNIQUE INDEX idx_task_event_retry ON task_event(event_id);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_events_migrate_without_rewriting_the_v034_log() {
+        use crate::gtd;
+        crate::db::register_vec_extension();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        apply_migrations(&conn, &MIGRATIONS[..34]).unwrap();
+        let task = gtd::create_task(&conn, "Count gears", None, None, None).unwrap();
+        let old = gtd::task_events(&conn, None).unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(gtd::task_events(&conn, None).unwrap(), old);
+        for (i, kind) in [
+            "offer_made",
+            "offer_shown",
+            "offer_taken",
+            "offer_declined",
+            "offer_expired",
+            "brief_proposed",
+            "brief_approved",
+            "ask_raised",
+            "ask_answered",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let event = gtd::WorkEvent {
+                event_id: format!("event-{i}"),
+                item_id: "item-3".into(),
+                kind: kind.to_string(),
+                at: chrono::Utc::now(),
+                shape: (i == 0).then(|| "unknown".into()),
+                ask_id: (i >= 7).then(|| "ask-3".into()),
+                changed_fields: (i == 6).then(Vec::new),
+            };
+            assert!(
+                gtd::record_work_event(&conn, "missing", &event, gtd::Who::through("mcp")).is_err()
+            );
+            gtd::record_work_event(&conn, &task, &event, gtd::Who::through("mcp")).unwrap();
+            let lines = gtd::task_events(&conn, Some(&task)).unwrap();
+            assert_eq!(lines.len(), i + 2);
+            assert_eq!(lines[i + 1].kind, *kind);
+            assert_eq!(lines[i + 1].ask_id, event.ask_id);
+            assert_eq!(lines[i + 1].item_id.as_deref(), Some("item-3"));
+            assert_eq!(lines[i + 1].changed_fields, event.changed_fields);
+        }
+        // v34 selects only its original columns and maps new kinds to unknown.
+        let old_kind: String = conn
+            .query_row("SELECT kind FROM task_event WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_kind, "offer_made");
+        conn.execute(
+            r#"UPDATE task_event SET changed_fields='["future"]' WHERE kind='brief_approved'"#,
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            gtd::task_events(&conn, None).unwrap()[7]
+                .changed_fields
+                .as_ref()
+                .unwrap(),
+            &["unknown"]
+        );
+    }
 
     #[test]
     fn task_shape_and_lane_start_null_on_the_v033_board() {

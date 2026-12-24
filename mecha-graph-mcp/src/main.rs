@@ -10,6 +10,7 @@ use mecha_graph_core::{context, db, embed, episode, fact, graph, gtd, rollup, ro
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+const WORK_EVENT: &str = "mecha-factory.ai/work-event";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 fn main() {
@@ -293,6 +294,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kg_task_update",
+            "_meta": { (WORK_EVENT): 1 },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
             "description": "Change a task's status, notes, now flag, shape, lane or schedule. 'done'/'dropped' stamp completed_at; reopening clears it. For due/defer/context/waiting_on: omit the field to leave it untouched, pass \"\" to clear it. waiting_on names who currently has the ball and must already exist in the graph. Takes the task's node_id from kg_task_list.",
             "inputSchema": {
@@ -352,7 +354,11 @@ fn handle_tool_call(
         "kg_verdict" => kg_verdict(conn, &args),
         "kg_task_list" => kg_task_list(conn, &args),
         "kg_task_create" => kg_task_create(conn, &args),
-        "kg_task_update" => kg_task_update(conn, &args),
+        // A JSON null is absent, as everywhere on this surface.
+        "kg_task_update" => match params["_meta"].get(WORK_EVENT).filter(|v| !v.is_null()) {
+            Some(event) => work_event(conn, &args, event),
+            None => kg_task_update(conn, &args),
+        },
         _ => Err(mecha_graph_core::Error::Other(format!(
             "unknown tool {name}"
         ))),
@@ -1592,6 +1598,34 @@ fn scalar_arg<'a>(args: &'a Value, key: &str) -> mecha_graph_core::Result<Option
     }
 }
 
+// Call metadata is outside model arguments. An event call cannot also
+// edit the board. Like actor/surface, it is a caller claim, never authority.
+fn work_event(conn: &Connection, args: &Value, value: &Value) -> mecha_graph_core::Result<Value> {
+    let task = args["task"]
+        .as_str()
+        .filter(|_| {
+            // A null argument is an absent one here too, and who is calling
+            // is a word on the line, never an edit.
+            args.as_object().is_some_and(|o| {
+                o.iter()
+                    .all(|(k, v)| v.is_null() || matches!(k.as_str(), "task" | "actor" | "surface"))
+            })
+        })
+        .ok_or_else(|| {
+            mecha_graph_core::Error::Other(
+                "a work event takes the task id, and optionally actor and surface".into(),
+            )
+        })?;
+    let event: gtd::WorkEvent = serde_json::from_value(value.clone())?;
+    let (actor, surface) = who_args(args)?;
+    let who = gtd::Who {
+        actor: actor.as_deref(),
+        surface: Some(surface.as_str()),
+    };
+    gtd::record_work_event(conn, task, &event, who)?;
+    Ok(json!({"recorded": event.event_id}))
+}
+
 fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<Value> {
     let task = args["task"]
         .as_str()
@@ -2220,6 +2254,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(extracted, 0, "a fresh agent episode awaits extraction");
+    }
+
+    #[test]
+    fn work_events_are_call_metadata_and_do_not_move_a_task() {
+        let conn = open_memory().unwrap();
+        let id = kg_task_create(&conn, &json!({"name":"Count tiles"})).unwrap()["id"].clone();
+        let tools = tool_definitions();
+        let update = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "kg_task_update")
+            .unwrap();
+        assert_eq!(update["_meta"]["mecha-factory.ai/work-event"], 1);
+        assert!(!update["inputSchema"].to_string().contains("work-event"));
+        // Old calls still work. Model arguments cannot set call metadata.
+        let mut params = json!({"name":"kg_task_update", "arguments":{"task": id,"status":"next",
+            "_meta":{(WORK_EVENT):{}}}});
+        let call = |p: &Value| handle_tool_call(&conn, &embed::Embedder::default(), p).unwrap();
+        assert_eq!(call(&params)["isError"], false);
+        params["_meta"] = json!({(WORK_EVENT): null});
+        assert_eq!(call(&params)["isError"], false, "null is absent");
+        let event = json!({"kind":"brief_approved", "event_id":"event-7", "item_id":"item-3",
+                     "changed_fields":["steps","goes_to"], "at":"2026-04-01T01:02:03Z"});
+        params["_meta"] = json!({(WORK_EVENT):event});
+        params["arguments"]["status"] = json!("done");
+        assert_eq!(call(&params)["isError"], true);
+        params["arguments"] =
+            json!({"task":id, "status":null, "notes":null, "actor":"mecha", "surface":"web"});
+        for _ in 0..2 {
+            let reply = call(&params);
+            assert_eq!(reply["isError"], false, "{reply}");
+            assert_eq!(
+                serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap())
+                    .unwrap(),
+                json!({"recorded":"event-7"})
+            );
+        }
+        // The same set in another order is the same event.
+        params["_meta"][WORK_EVENT]["changed_fields"] = json!(["goes_to", "steps"]);
+        assert_eq!(call(&params)["isError"], false);
+        for (field, bad) in [
+            ("item_id", json!("x".repeat(65))),
+            ("at", json!("2999-04-01T01:02:03Z")),
+            ("changed_fields", json!(["text"])),
+            ("changed_fields", json!(["steps", "steps"])),
+            ("changed_fields", json!(["preview"])), // same retry id, different event
+            ("kind", json!("new_kind")),
+            ("body", json!("words")),
+            ("ask_id", json!("ask-1")),
+            ("item_id", json!("two words")),
+        ] {
+            let mut invalid = params.clone();
+            if bad != json!(["preview"]) {
+                invalid["_meta"][WORK_EVENT]["event_id"] = json!("event-8");
+            }
+            invalid["_meta"][WORK_EVENT][field] = bad;
+            assert_eq!(call(&invalid)["isError"], true);
+        }
+        let log = gtd::task_events(&conn, None).unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[1].to, "next");
+        assert_eq!(log[2].kind, "brief_approved");
+        assert_eq!(log[2].actor.as_deref(), Some("mecha"));
+        assert_eq!(log[2].surface.as_deref(), Some("web"));
+        assert_eq!(log[2].at, "2026-04-01 01:02:03");
+        assert_eq!(
+            log[2].changed_fields.as_ref().unwrap(),
+            &["goes_to", "steps"]
+        );
+        assert_eq!(
+            gtd::get_task(&conn, id.as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .status,
+            "next"
+        );
     }
 
     /// The words are for the calling program, so the schema a model reads

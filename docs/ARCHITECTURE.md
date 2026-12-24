@@ -657,6 +657,18 @@ show unfamiliar words from newer builds as `unknown`.
   A test reads every source file of
   the three crates and counts the SQL that writes a board row, so a new
   writer fails it.
+- **Work events are the exception to that first rule** (schema 35).
+  `gtd::record_work_event` appends an observation and changes nothing on
+  the board: an offer made, shown, taken, declined or expired, a brief
+  proposed or approved, an ask raised or answered. `kg_task_update` takes
+  one as call metadata, never as an argument, and such a call names the
+  task, optionally who is calling, and nothing else. The kinds and the changed field names are closed
+  sets and the ids at most 64 plain characters, so a line is a poor place
+  for text and no field is meant to hold any. `at` is
+  the caller's claim of when the act happened, since a retry may come
+  later; a time more than five minutes ahead is refused. A retry with the same event id
+  and the same content is acknowledged and adds no line, and the same id
+  with anything else is refused.
 - **Unchanged fields add no lines.** `gtd::write_task_details` runs in
   the creation or edit savepoint. A task created with notes, a true
   flag, a shape or a lane gets those lines immediately after its creation.
