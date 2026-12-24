@@ -2946,8 +2946,22 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             } else {
                 for e in &events {
+                    let mut about = String::new();
+                    for (label, id) in [("item", &e.item_id), ("ask", &e.ask_id)] {
+                        if let Some(id) = id {
+                            about.push_str(&format!("  {label} {id}"));
+                        }
+                    }
+                    if let Some(fields) = &e.changed_fields {
+                        let fields = if fields.is_empty() {
+                            "nothing".into()
+                        } else {
+                            fields.join(", ")
+                        };
+                        about.push_str(&format!("  changed {fields}"));
+                    }
                     println!(
-                        "{}  {}  {:<8} {} -> {}  by {} via {}",
+                        "{}  {}  {:<8} {} -> {}  by {} via {}{about}",
                         e.at,
                         e.task_id,
                         e.kind,

@@ -2260,7 +2260,7 @@ mod tests {
         let call = |p: &Value| handle_tool_call(&conn, &embed::Embedder::default(), p).unwrap();
         assert_eq!(call(&params)["isError"], false);
         let event = json!({"kind":"brief_approved", "event_id":"event-7", "item_id":"item-3",
-                     "changed_fields":["steps","goes_to"], "at":"2030-04-01T01:02:03Z"});
+                     "changed_fields":["steps","goes_to"], "at":"2026-04-01T01:02:03Z"});
         params["_meta"] = json!({(WORK_EVENT):event});
         params["arguments"]["status"] = json!("done");
         assert_eq!(call(&params)["isError"], true);
@@ -2274,7 +2274,12 @@ mod tests {
                 json!({"recorded":"event-7"})
             );
         }
+        // The same set in another order is the same event.
+        params["_meta"][WORK_EVENT]["changed_fields"] = json!(["goes_to", "steps"]);
+        assert_eq!(call(&params)["isError"], false);
         for (field, bad) in [
+            ("item_id", json!("x".repeat(65))),
+            ("at", json!("2999-04-01T01:02:03Z")),
             ("changed_fields", json!(["text"])),
             ("changed_fields", json!(["steps", "steps"])),
             ("changed_fields", json!(["preview"])), // same retry id, different event
@@ -2294,10 +2299,10 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log[1].to, "next");
         assert_eq!(log[2].kind, "brief_approved");
-        assert_eq!(log[2].at, "2030-04-01 01:02:03");
+        assert_eq!(log[2].at, "2026-04-01 01:02:03");
         assert_eq!(
             log[2].changed_fields.as_ref().unwrap(),
-            &["steps", "goes_to"]
+            &["goes_to", "steps"]
         );
         assert_eq!(
             gtd::get_task(&conn, id.as_str().unwrap())

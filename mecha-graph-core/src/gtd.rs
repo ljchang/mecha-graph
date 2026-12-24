@@ -2954,9 +2954,14 @@ pub struct WorkEvent {
     pub changed_fields: Option<Vec<String>>,
 }
 
+/// Short on purpose, as [`WHO_WORD_MAX`] is: a long id in base64url's own
+/// alphabet would carry text into a log that holds none. A node id
+/// (`task-<uuid>`, 41) and a UUID (36) both fit.
+const OPAQUE_ID_MAX: usize = 64;
+
 fn opaque_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 128
+        && id.len() <= OPAQUE_ID_MAX
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -2990,11 +2995,23 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Re
             "invalid work event ids, kind, shape or changed fields".into(),
         ));
     }
+    // The one time in this log a caller claims, since a retry may come long
+    // after the act. A claim from the future is refused, so the log's order
+    // can be late but never ahead.
+    if event.at > chrono::Utc::now() + chrono::Duration::minutes(5) {
+        return Err(Error::Other("a work event cannot be in the future".into()));
+    }
     let at = event.at.format("%Y-%m-%d %H:%M:%S").to_string();
     let fields = event
         .changed_fields
         .as_ref()
-        .map(serde_json::to_string)
+        .map(|fields| {
+            // A set: its order is the caller's serializer talking. Stored
+            // sorted, or an honest retry would read as another observation.
+            let mut fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            fields.sort_unstable();
+            serde_json::to_string(&fields)
+        })
         .transpose()?;
     let to = event.shape.as_deref().unwrap_or("recorded");
     let args = params![
