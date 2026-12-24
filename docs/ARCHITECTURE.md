@@ -663,7 +663,8 @@ show unfamiliar words from newer builds as `unknown`.
   proposed or approved, an ask raised or answered. `kg_task_update` takes
   one as call metadata, never as an argument, and such a call names the
   task and nothing else. The kinds and the changed field names are closed
-  sets, the ids at most 64 characters, so no line can carry text. `at` is
+  sets and the ids at most 64 plain characters, so a line is a poor place
+  for text and no field is meant to hold any. `at` is
   the caller's claim of when the act happened, since a retry may come
   later; a time more than five minutes ahead is refused. A retry with the same event id
   and the same content is acknowledged and adds no line, and the same id

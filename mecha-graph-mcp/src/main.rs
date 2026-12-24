@@ -1603,7 +1603,11 @@ fn scalar_arg<'a>(args: &'a Value, key: &str) -> mecha_graph_core::Result<Option
 fn work_event(conn: &Connection, args: &Value, value: &Value) -> mecha_graph_core::Result<Value> {
     let task = args["task"]
         .as_str()
-        .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
+        .filter(|_| {
+            // A null argument is an absent one here too.
+            args.as_object()
+                .is_some_and(|o| o.values().filter(|v| !v.is_null()).count() == 1)
+        })
         .ok_or_else(|| {
             mecha_graph_core::Error::Other("a work event takes only the task id".into())
         })?;
@@ -2267,7 +2271,7 @@ mod tests {
         params["_meta"] = json!({(WORK_EVENT):event});
         params["arguments"]["status"] = json!("done");
         assert_eq!(call(&params)["isError"], true);
-        params["arguments"] = json!({"task":id});
+        params["arguments"] = json!({"task":id, "status":null, "notes":null});
         for _ in 0..2 {
             let reply = call(&params);
             assert_eq!(reply["isError"], false, "{reply}");

@@ -2981,7 +2981,8 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent) -> Re
         || event
             .shape
             .as_deref()
-            .is_some_and(|s| !TASK_SHAPES.contains(&s) || s == EVENT_UNKNOWN)
+            // `unknown` is a reading too: looked at, and could not tell.
+            .is_some_and(|s| !TASK_SHAPES.contains(&s))
         || event.changed_fields.is_some() != (kind == "brief_approved")
         || event.changed_fields.as_ref().is_some_and(|fields| {
             fields.len() > BRIEF_FIELDS.len()

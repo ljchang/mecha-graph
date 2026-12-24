@@ -1425,7 +1425,7 @@ mod tests {
                 item_id: "item-3".into(),
                 kind: kind.to_string(),
                 at: chrono::Utc::now(),
-                shape: (i == 0).then(|| "look-up".into()),
+                shape: (i == 0).then(|| "unknown".into()),
                 ask_id: (i >= 7).then(|| "ask-3".into()),
                 changed_fields: (i == 6).then(Vec::new),
             };
