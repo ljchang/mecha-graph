@@ -1905,7 +1905,8 @@ pub fn set_task_parent_id_by(
             return Ok(());
         }
         if let Some(pid) = parent_id {
-            if matches!(who.actor, Some("harness" | "model")) {
+            // A run is a model too, and an unnamed caller is not the owner.
+            if who.actor != Some("owner") {
                 check_automatic_project(conn, node_id, pid)?;
             }
             let Some(parent) = crate::graph::get_node(conn, pid)? else {
@@ -2960,7 +2961,7 @@ pub fn park_candidates(conn: &Connection, days: u32, now: &str) -> Result<Vec<Pa
         "SELECT t.node_id, a.last_activity_at
          FROM task_detail t JOIN nodes n ON n.id=t.node_id
          JOIN task_activity a ON a.node_id=t.node_id
-         WHERE t.parked_at IS NULL AND t.status NOT IN ('done','dropped')
+         WHERE t.parked_at IS NULL AND t.status NOT IN ('done','dropped','waiting')
            AND julianday(a.last_activity_at) <= julianday(?1)-?2
            AND (t.due_at IS NULL OR julianday(t.due_at)<=julianday(?1))
            AND (t.defer_until IS NULL OR julianday(t.defer_until)<=julianday(?1))
@@ -6711,6 +6712,9 @@ mod someday_tests {
         .unwrap();
         set_task_status(&c, &done, "done").unwrap();
         set_task_status(&c, &dropped, "dropped").unwrap();
+        // Waiting on nobody named is still waiting.
+        let unnamed = capture();
+        set_task_status(&c, &unnamed, "waiting").unwrap();
         let log = task_events(&c, None).unwrap();
         let candidates = park_candidates(&c, 60, "2100-01-01T00:00:00Z").unwrap();
         assert_eq!(candidates.len(), 2);
@@ -6793,6 +6797,11 @@ mod someday_tests {
                 actor: Some("model"),
                 surface: Some("mcp"),
             },
+            Who {
+                actor: Some("run"),
+                surface: Some("graph-cli"),
+            },
+            Who::default(),
         ] {
             for name in ["c", "Spare disk", "Pine disk b"] {
                 assert!(set_task_project_by(&c, &survivor, name, &who).is_err());

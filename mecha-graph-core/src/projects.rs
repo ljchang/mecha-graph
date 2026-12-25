@@ -580,7 +580,9 @@ mod tests {
         gtd::set_task_project_by(&c, &t, "q", &owner).unwrap();
         gtd::set_task_project_by(&c, &t, "", &owner).unwrap();
         gtd::set_task_project_by(&c, &t, "", &owner).unwrap();
-        gtd::set_task_project_by(&c, &t, "q", &run).unwrap();
+        // A refused filing leaves no line.
+        assert!(gtd::set_task_project_by(&c, &t, "q", &run).is_err());
+        gtd::set_task_project_by(&c, &t, "q", &owner).unwrap();
         graph::merge_nodes_by(&c, "p", "q", &owner).unwrap();
         graph::merge_nodes_by(&c, "z", "p", &owner).unwrap();
         c.execute("UPDATE task_detail SET parent_id='z'", [])
@@ -612,7 +614,7 @@ mod tests {
                 ("applied", None, Some("p"), "run", Some("web")),
                 ("changed", Some("p"), Some("q"), "owner", Some("graph-cli")),
                 ("cleared", Some("q"), None, "owner", Some("graph-cli")),
-                ("applied", None, Some("q"), "run", Some("web")),
+                ("applied", None, Some("q"), "owner", Some("graph-cli")),
                 ("changed", Some("q"), Some("p"), "owner", Some("graph-cli")),
                 ("cleared", Some("p"), None, "owner", Some("graph-cli")),
                 (
