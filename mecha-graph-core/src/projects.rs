@@ -502,6 +502,38 @@ mod tests {
         );
     }
 
+    const OWNER: Who = Who {
+        actor: Some("owner"),
+        surface: None,
+    };
+
+    #[test]
+    fn only_the_owner_merges_away_a_listed_project() {
+        let c = open_memory().unwrap();
+        node(&c, "keep", "area");
+        node(&c, "dup", "org");
+        adopt(&c, "dup").unwrap();
+        let before = list(&c).unwrap();
+        for actor in [
+            None,
+            Some("run"),
+            Some("mcp"),
+            Some("harness"),
+            Some("model"),
+            Some(""),
+        ] {
+            let who = Who { actor, ..OWNER };
+            assert!(
+                graph::merge_nodes_by(&c, "keep", "dup", &who).is_err(),
+                "{actor:?}"
+            );
+        }
+        assert!(graph::merge_nodes(&c, "keep", "dup").is_err());
+        assert_eq!(list(&c).unwrap(), before);
+        graph::merge_nodes_by(&c, "keep", "dup", &OWNER).unwrap();
+        assert_eq!(list(&c).unwrap()[0].node_id, "keep");
+    }
+
     #[test]
     fn merge_and_retype_preserve_the_listing_and_each_child() {
         let c = open_memory().unwrap();
@@ -527,16 +559,16 @@ mod tests {
         for id in ["dup", "keep", "top"] {
             gtd::create_task(&c, "Sort jigs", None, Some(id), None).unwrap();
         }
-        graph::merge_nodes(&c, "keep", "dup").unwrap();
+        graph::merge_nodes_by(&c, "keep", "dup", &OWNER).unwrap();
         let p = get(&c, "keep").unwrap();
         assert_eq!(p.listed_at, archived.listed_at);
         assert_eq!(
             (p.rank, p.layout.as_str(), p.status.as_str(), p.open_tasks),
             (Some(2), "checklist", "archived", 2)
         );
-        graph::merge_nodes(&c, "keep", "top").unwrap();
+        graph::merge_nodes_by(&c, "keep", "top", &OWNER).unwrap();
         graph::retype_node(&c, "keep", "topic").unwrap();
-        assert!(graph::merge_nodes(&c, "bad", "keep").is_err());
+        assert!(graph::merge_nodes_by(&c, "bad", "keep", &OWNER).is_err());
         assert!(graph::retype_node(&c, "keep", "artifact").is_err());
         let p = list(&c).unwrap();
         assert_eq!(p.len(), 1);
@@ -554,7 +586,7 @@ mod tests {
             "round"
         );
         node(&c, "bare", "project");
-        graph::merge_nodes(&c, "bare", "keep").unwrap();
+        graph::merge_nodes_by(&c, "bare", "keep", &OWNER).unwrap();
         assert_eq!(get(&c, "bare").unwrap().open_tasks, 3);
         node(&c, "empty", "area");
         adopt(&c, "empty").unwrap();
@@ -675,7 +707,7 @@ mod tests {
         .unwrap();
         assert!(gtd::create_task(&c, "Fit nut", None, Some("a"), None).is_err());
         assert!(gtd::set_task_project(&c, &t, "b").is_err());
-        assert!(graph::merge_nodes(&c, "b", "a").is_err());
+        assert!(graph::merge_nodes_by(&c, "b", "a", &OWNER).is_err());
         assert_eq!(gtd::list_tasks(&c, true).unwrap().len(), 1);
         assert_eq!(get(&c, "a").unwrap().open_tasks, 1);
         assert_eq!(gtd::task_events(&c, None).unwrap().len(), 2);

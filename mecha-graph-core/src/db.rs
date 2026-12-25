@@ -163,6 +163,8 @@ const COPY_TABLES: &[&str] = &[
     // them loses the only record of how a mechanism has been performing.
     "agent_verdict",
     "episode_enrichment",
+    // After `fact`: V037's triggers stamp `edited_at` when a fact lands, so
+    // the other order would restart every task's idle clock in a copy.
     "task_detail",
     // Each task's log of status moves. Copied, because it cannot be rebuilt:
     // a fork that drops it loses how long every task sat in each status.

@@ -1025,7 +1025,8 @@ pub const NEVER_A_PARENT: &[&str] = &[
 /// The node types a task may sit under. Not consulted by the guard —
 /// `NEVER_A_PARENT` is — but held against it: the two must partition the
 /// closed type set, so adding a type forces a decision here rather than a
-/// silent admission.
+/// silent admission. V036's `a listed project must remain a container` trigger
+/// spells the same list out: a new type needs a migration that recreates it.
 pub const CONTAINER_TYPES: &[&str] = &["org", "project", "goal", "area", "topic"];
 
 /// Whether `node_id` has a row on the board — a `task_detail` row — which
@@ -6787,7 +6788,7 @@ mod someday_tests {
         set_task_project_by(&c, &t, "b", &HUMAN).unwrap();
         set_task_project_by(&c, &t, "", &HUMAN).unwrap();
         projects::rename(&c, "b", "Spare disk").unwrap();
-        graph::merge_nodes(&c, "c", "a").unwrap();
+        graph::merge_nodes_by(&c, "c", "a", &HUMAN).unwrap();
         let survivor = create_task(&c, "Count teeth", None, None, None).unwrap();
         graph::merge_nodes(&c, &survivor, &t).unwrap();
         let log = task_events(&c, None).unwrap();

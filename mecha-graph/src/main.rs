@@ -4627,7 +4627,7 @@ reject: it was never true (retracted; the class learns)"
 
         Command::RepairIdPayloads { dry_run } => {
             let r = mecha_graph_core::linkers::repair_node_id_payloads(&conn, dry_run)?;
-            if cli_json {
+            if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&r)?);
                 return Ok(());
             }

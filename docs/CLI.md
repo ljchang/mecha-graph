@@ -153,7 +153,8 @@ between `active` and `parked`, separate from any `status` line.
 `task-create`, `task-update`, `task-project`, `task-park` and `task-bring-back`
 accept `--actor` (alias `--who`) and `--surface`. The surface defaults to
 `graph-cli`. Filing, parking, returning and changing a parked task's status
-directly default to `owner`. Automated callers should pass their actor. A
+directly default to `owner`; a project given to `task-create` is logged as
+`unknown` unless `--actor` says who. Automated callers should pass their actor. A
 `project` log line records `applied`, `changed` or `cleared` in `to`,
 with `from_project_id` and `to_project_id` when present. Its actor is
 `owner`, `run`, `harness`, `model` or `unknown` for an absent or

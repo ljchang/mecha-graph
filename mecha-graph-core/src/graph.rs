@@ -1690,10 +1690,10 @@ pub fn merge_nodes_by(conn: &Connection, keep_id: &str, dup_id: &str, who: &Who)
             )));
         }
 
-        if matches!(who.actor, Some("harness" | "model")) && crate::projects::listed(conn, dup_id)?
-        {
+        // Refused for everyone but the owner: an unnamed caller is not them.
+        if who.actor != Some("owner") && crate::projects::listed(conn, dup_id)? {
             return Err(crate::Error::Other(
-                "automatic merge cannot remove a listed project".into(),
+                "only the owner can merge away a listed project".into(),
             ));
         }
         crate::projects::merge(conn, &keep, dup_id)?;
