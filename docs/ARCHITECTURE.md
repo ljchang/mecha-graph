@@ -721,8 +721,9 @@ show unfamiliar words from newer builds as `unknown`.
   as given and NULL when the caller said nothing, except that project
   and Someday events map absent and unfamiliar actors to `unknown`. The CLI task
   writers default to `graph-cli`. Direct filing, parking, returning and
-  status edits on parked tasks default to `owner`. Direct merges and retypes
-  record `owner`, and automated repairs record `harness`. The MCP tools take the words
+  status edits on parked tasks default to `owner`. A filing that moved
+  because a node was merged, retyped or repaired records `harness`, whoever
+  asked: an `owner` line means the owner took that label off that task. The MCP tools take the words
   as optional arguments that their schemas do not list (a schema is what
   a model reads, and these are for the calling program) and fall back to
   `mcp` for the surface; the TUI

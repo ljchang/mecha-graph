@@ -1112,7 +1112,13 @@ pub fn retype_node_by(
             wrote = Some(converted);
             if let Some(pid) = parent_id {
                 crate::gtd::record_detachment(conn, node_id, &pid, "retype_node")?;
-                crate::gtd::record_project_change(conn, node_id, Some(&pid), None, who)?;
+                crate::gtd::record_project_change(
+                    conn,
+                    node_id,
+                    Some(&pid),
+                    None,
+                    &who.by_product(),
+                )?;
             }
             conn.execute(
                 "DELETE FROM task_detail WHERE node_id = ?1",
@@ -1707,6 +1713,7 @@ pub fn merge_nodes_by(conn: &Connection, keep_id: &str, dup_id: &str, who: &Who)
             .optional()?
             .flatten();
         if let Some(pid) = parent.as_deref() {
+            let who = &who.by_product();
             crate::gtd::record_project_change(conn, dup_id, Some(pid), None, who)?;
             if !crate::gtd::is_task(conn, keep_id)? {
                 crate::gtd::record_project_change(conn, keep_id, None, Some(pid), who)?;

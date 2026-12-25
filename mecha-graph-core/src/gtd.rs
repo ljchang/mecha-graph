@@ -898,7 +898,12 @@ pub fn update_task_fields(
         } else {
             require_task(conn, node_id)?;
         }
-        write_task_details(conn, node_id, fields, who)
+        let raised = fields.now == Some(true);
+        write_task_details(conn, node_id, fields, who)?;
+        if raised {
+            bring_back_if_parked(conn, node_id, who)?;
+        }
+        Ok(())
     })
 }
 
@@ -1126,6 +1131,7 @@ pub(crate) fn move_children(
     new: Option<&str>,
     who: &Who,
 ) -> Result<usize> {
+    let who = &who.by_product();
     let mut stmt =
         conn.prepare("UPDATE task_detail SET parent_id=?2 WHERE parent_id=?1 RETURNING node_id")?;
     let mut rows = stmt.query(params![old, new])?;
@@ -1974,6 +1980,9 @@ pub fn update_task_schedule(
     if n == 0 {
         return Err(Error::Other(format!("{node_id} is not a task")));
     }
+    if matches!(due, Some(Some(_))) || matches!(defer, Some(Some(_))) {
+        bring_back_if_parked(conn, node_id, &Who::default())?;
+    }
     // Setting a real due date retires the note explaining why there was not
     // one. Nothing cleared it, so a task could render a deadline beside a
     // complaint that it has none — a stale explanation is worse than no
@@ -2323,6 +2332,8 @@ pub fn set_task_waiting_on(
     // `previously_waiting_on`. Moving to a valid-time close is what made
     // churn visible, and this is its other half.
     if let Some(t) = &target {
+        // Parked, a wait would be on no default board or review.
+        bring_back_if_parked(conn, node_id, &Who::default())?;
         let already: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM fact_current
               WHERE subject_id = ?1 AND predicate = 'waiting_on' AND object_id = ?2",
@@ -3028,6 +3039,8 @@ pub fn bring_back_task(conn: &Connection, task: &str, who: &Who) -> Result<()> {
     })
 }
 
+/// Whatever keeps a task out of Someday also brings it back: an owner's
+/// status change, a wait, a date, or the now flag.
 fn bring_back_if_parked(conn: &Connection, task: &str, who: &Who) -> Result<()> {
     let changed = conn.execute(
         "UPDATE task_detail SET parked_at=NULL, parked_by=NULL
@@ -3084,6 +3097,16 @@ pub struct Who<'a> {
 }
 
 impl<'a> Who<'a> {
+    /// For a filing that moved because a node was merged or retyped. The
+    /// owner chose the merge, not to take a label off a task, and
+    /// [`check_automatic_project`] reads an owner's line as exactly that.
+    pub(crate) fn by_product(&self) -> Self {
+        Who {
+            actor: Some("harness"),
+            surface: self.surface,
+        }
+    }
+
     /// A change made through `surface`, by nobody the caller named.
     pub fn through(surface: &'a str) -> Self {
         Who {
@@ -6593,6 +6616,15 @@ mod position_tests {
             vec![("mecha-graph-core/src/gtd.rs", 3)],
             "filing, repair and merge each log the parent change"
         );
+        // V036 and V037 spell these lists out, and an applied migration is
+        // frozen: a new word needs a migration that recreates its triggers.
+        let mut types = CONTAINER_TYPES.to_vec();
+        types.sort();
+        assert_eq!(types, ["area", "goal", "org", "project", "topic"]);
+        assert_eq!(
+            TASK_ENTITY_PREDICATES,
+            ["about", "waiting_on", "assigned_to"]
+        );
         assert_eq!(
             count("UPDATE task_detail SET parked_at"),
             vec![("mecha-graph-core/src/gtd.rs", 2)],
@@ -6762,6 +6794,80 @@ mod someday_tests {
         assert!(park_candidates(&c, 60, "no-day").is_err());
         set_task_waiting_on(&c, &waiting, "", "manual").unwrap();
         assert_eq!(park_candidates(&c, 60, "2100-01-01").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_wait_a_date_or_now_brings_a_parked_task_back() {
+        let c = open_memory().unwrap();
+        graph::upsert_node(&c, &Node::new("p-cog", "person", "Tindle Hook")).unwrap();
+        type Edit = fn(&Connection, &str) -> Result<()>;
+        let now = |c: &Connection, t: &str, on| {
+            let fields = TaskFields {
+                now: Some(on),
+                ..Default::default()
+            };
+            update_task_fields(c, t, fields, &SWEEP)
+        };
+        let edits: [(Edit, bool); 5] = [
+            (
+                |c, t| set_task_waiting_on(c, t, "Tindle Hook", "manual").map(drop),
+                true,
+            ),
+            (
+                |c, t| update_task_schedule(c, t, Some(Some("2099-01-02")), None, None),
+                true,
+            ),
+            (
+                |c, t| update_task_schedule(c, t, None, Some(Some("2099-01-02")), None),
+                true,
+            ),
+            (
+                |c, t| set_task_waiting_on(c, t, "", "manual").map(drop),
+                false,
+            ),
+            (
+                |c, t| update_task_schedule(c, t, Some(None), None, Some(Some("desk"))),
+                false,
+            ),
+        ];
+        let parked = || {
+            let t = create_task(&c, "Glaze tile", None, None, None).unwrap();
+            let at = get_task(&c, &t).unwrap().unwrap().last_activity_at;
+            park_task(&c, &t, &at, &SWEEP).unwrap();
+            t
+        };
+        let returned = |t: &str| get_task(&c, t).unwrap().unwrap().parked_at.is_none();
+        for (i, (edit, returns)) in edits.iter().enumerate() {
+            let t = parked();
+            edit(&c, &t).unwrap();
+            assert_eq!(returned(&t), *returns, "edit {i}");
+        }
+        let t = parked();
+        now(&c, &t, false).unwrap();
+        assert!(!returned(&t));
+        now(&c, &t, true).unwrap();
+        assert!(returned(&t));
+    }
+
+    #[test]
+    fn merging_is_not_the_owner_removing_a_label() {
+        let c = open_memory().unwrap();
+        for id in ["p", "q", "r"] {
+            graph::upsert_node(&c, &Node::new(id, "topic", &format!("Pine disk {id}"))).unwrap();
+        }
+        // The task that goes away was under p; the one kept was under q.
+        let gone = create_task(&c, "Count spokes", None, Some("p"), None).unwrap();
+        let kept = create_task(&c, "Count teeth", None, Some("q"), None).unwrap();
+        graph::merge_nodes_by(&c, &kept, &gone, &HUMAN).unwrap();
+        check_automatic_project(&c, &kept, "p").unwrap();
+        // A merged project carries its tasks; that removed no label either.
+        graph::merge_nodes_by(&c, "r", "q", &HUMAN).unwrap();
+        set_task_parent_id_by(&c, &kept, None, &SWEEP).unwrap();
+        check_automatic_project(&c, &kept, "r").unwrap();
+        // The owner's own removal still holds.
+        set_task_project_by(&c, &kept, "p", &HUMAN).unwrap();
+        set_task_project_by(&c, &kept, "", &HUMAN).unwrap();
+        assert!(check_automatic_project(&c, &kept, "p").is_err());
     }
 
     #[test]

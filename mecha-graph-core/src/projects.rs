@@ -647,8 +647,14 @@ mod tests {
                 ("changed", Some("p"), Some("q"), "owner", Some("graph-cli")),
                 ("cleared", Some("q"), None, "owner", Some("graph-cli")),
                 ("applied", None, Some("q"), "owner", Some("graph-cli")),
-                ("changed", Some("q"), Some("p"), "owner", Some("graph-cli")),
-                ("cleared", Some("p"), None, "owner", Some("graph-cli")),
+                (
+                    "changed",
+                    Some("q"),
+                    Some("p"),
+                    "harness",
+                    Some("graph-cli")
+                ),
+                ("cleared", Some("p"), None, "harness", Some("graph-cli")),
                 (
                     "cleared",
                     Some("z"),
@@ -657,7 +663,7 @@ mod tests {
                     Some("repair-parents")
                 ),
                 ("applied", None, Some("r"), "unknown", None),
-                ("cleared", Some("r"), None, "owner", Some("graph-cli")),
+                ("cleared", Some("r"), None, "harness", Some("graph-cli")),
             ]
         );
         c.execute("INSERT INTO task_event(task_id,kind,to_status,actor) VALUES (?1,'project','future','future')",[&t]).unwrap();
@@ -689,7 +695,8 @@ mod tests {
         assert_eq!(event.task_id, dup);
         assert_eq!(event.from_project_id.as_deref(), Some("wheel"));
         assert_eq!(event.to, "cleared");
-        assert_eq!(event.actor.as_deref(), Some("owner"));
+        // Merging moved it; the owner took no label off.
+        assert_eq!(event.actor.as_deref(), Some("harness"));
         assert_eq!(get(&c, "wheel").unwrap().open_tasks, 1);
     }
 
