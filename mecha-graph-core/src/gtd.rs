@@ -2980,6 +2980,8 @@ pub fn park_candidates(conn: &Connection, days: u32, now: &str) -> Result<Vec<Pa
 }
 
 /// Compare and mark in one write. A stale sweep cannot hide a newer edit.
+/// A waiting task is refused here as well as in the preview: the board hands
+/// out the same stamp, and parking would hide what someone owes the owner.
 pub fn park_task(conn: &Connection, task: &str, last_activity_at: &str, who: &Who) -> Result<()> {
     who.validate()?;
     crate::redact::in_savepoint(conn, "park_task", || {
@@ -2989,13 +2991,14 @@ pub fn park_task(conn: &Connection, task: &str, last_activity_at: &str, who: &Wh
         };
         let changed = conn.execute(
             "UPDATE task_detail SET parked_at=strftime('%Y-%m-%d %H:%M:%f','now'), parked_by=?3
-             WHERE node_id=?1 AND parked_at IS NULL AND status NOT IN ('done','dropped')
+             WHERE node_id=?1 AND parked_at IS NULL AND status NOT IN ('done','dropped','waiting')
+               AND NOT EXISTS (SELECT 1 FROM fact_current f WHERE f.subject_id=?1 AND f.predicate='waiting_on')
                AND (SELECT last_activity_at FROM task_activity WHERE node_id=?1)=?2",
             params![task, last_activity_at, who.actor],
         )?;
         if changed == 0 {
             return Err(Error::Other(format!(
-                "{task} changed, is parked or is no longer open"
+                "{task} changed, is parked, is waiting or is no longer open"
             )));
         }
         record_task_event(conn, task, EVENT_SOMEDAY, Some("active"), "parked", &who)
@@ -6733,6 +6736,30 @@ mod someday_tests {
         assert!(park_candidates(&c, 60, "no-day").is_err());
         set_task_waiting_on(&c, &waiting, "", "manual").unwrap();
         assert_eq!(park_candidates(&c, 60, "2100-01-01").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_waiting_task_is_never_parked_even_with_a_fresh_stamp() {
+        let c = open_memory().unwrap();
+        graph::upsert_node(&c, &Node::new("p-cog", "person", "Tindle Hook")).unwrap();
+        let capture = || create_task(&c, "Glaze tile", None, None, None).unwrap();
+        let (by_status, by_fact, free) = (capture(), capture(), capture());
+        set_task_status(&c, &by_status, "waiting").unwrap();
+        set_task_waiting_on(&c, &by_fact, "Tindle Hook", "manual").unwrap();
+        // The link alone must hold it, whatever the status says.
+        c.execute(
+            "UPDATE task_detail SET status='next' WHERE node_id=?1",
+            [&by_fact],
+        )
+        .unwrap();
+        let park = |t: &str| {
+            let at = get_task(&c, t).unwrap().unwrap().last_activity_at;
+            park_task(&c, t, &at, &SWEEP).is_ok()
+        };
+        assert_eq!(
+            [park(&by_status), park(&by_fact), park(&free)],
+            [false, false, true]
+        );
     }
 
     #[test]

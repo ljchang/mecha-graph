@@ -137,7 +137,7 @@ when the duplicate is listed. Only an owner merge can move its listing.
 | `gtd` | Weekly review of stalled projects, waiting-on claims, inbox tasks and goals without projects. |
 | `tasks` | List open tasks, including `working` and `next`. Narrow with `--entity`, `--status working,next`, `--now` or `--now=false`. Add `--all` to include closed tasks and `--include-parked` to include Someday. These flags are independent. |
 | `task-park-candidates --now <ISO-date-or-timestamp> [--days <n>]` | Preview eligible tasks as `node_id` and `last_activity_at`, oldest first. Defaults to 60 days. |
-| `task-park <task> --last-activity-at <timestamp>` | Pass the exact activity value from the preview or board. The write fails for a stale value, a closed task or an already parked task. |
+| `task-park <task> --last-activity-at <timestamp>` | Pass the exact activity value from the preview or board. The write fails for a stale value, or a task that is waiting, closed or already parked. |
 | `task-bring-back <task>` | Clear the Someday mark, restarting the idle period. Repeating this on an active task does nothing. |
 | `task-create <name> [--project <parent>]` | Capture a task. Defaults to `inbox`, no notes, no shape or lane and an unset flag. Accepts `--status`, `--notes`, `--now`, `--shape` and `--lane`. |
 | `task-update <task>` | Change the supplied fields by task id using the same field flags as `task-create` except `--project`. Use `--notes ""` to clear notes and `--now=false` to clear the flag. |

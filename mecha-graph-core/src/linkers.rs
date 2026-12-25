@@ -436,7 +436,8 @@ pub fn repair_node_id_payloads(conn: &Connection, dry_run: bool) -> Result<IdPay
         // Probed before the match rather than inside a guard, so the one
         // fallible read here is visibly a read and not a branch condition
         // (found on review).
-        if crate::projects::listed(conn, &dup_id)? {
+        let dup_listed = crate::projects::listed(conn, &dup_id)?;
+        if dup_listed {
             rep.listed_skipped.push((dup_id, names_id));
             continue;
         }
