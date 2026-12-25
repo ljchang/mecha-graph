@@ -1000,7 +1000,7 @@ fn write_task_details(
 /// `graph::merge_nodes` detaches rather than re-points when the kept node
 /// is one (found on review — a guard at resolve time alone left two
 /// mutators that re-create the state after the fact). Not bound:
-/// `graph::upsert_node`'s `ON CONFLICT … SET node_type`, so a node retyped
+/// `graph::upsert_node`'s type update for an unlisted node, so one retyped
 /// into a container and then re-ingested by a source that derives the same
 /// id (a calendar event) becomes an event again over its tasks with no call
 /// refused; `repair-parents` is what catches that, after the fact. `CONTAINER_TYPES` is the other half, and a test holds the
@@ -2885,6 +2885,9 @@ pub fn set_task_status(conn: &Connection, node_id: &str, status: &str) -> Result
 /// `task_detail.status`, so a line written here cannot be skipped by a
 /// surface, and a move whose line cannot be written does not happen. A call
 /// that leaves the status where it was writes no line.
+///
+/// A task in Someday moves only for the owner, and comes back as it does.
+/// Anyone else is refused: a moved task still parked is on no default board.
 pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &Who) -> Result<()> {
     validate_status(status)?;
     who.validate()?;
@@ -2900,6 +2903,18 @@ pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &
         let Some(was) = was else {
             return Err(Error::Other(format!("{node_id} is not a task")));
         };
+        if was != status && who.actor != Some("owner") {
+            let parked: bool = conn.query_row(
+                "SELECT parked_at IS NOT NULL FROM task_detail WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )?;
+            if parked {
+                return Err(Error::Other(
+                    "bring this task back from Someday before changing status".into(),
+                ));
+            }
+        }
         conn.execute(
             "UPDATE task_detail SET status = ?2,
                     completed_at = CASE WHEN ?2 IN ('done','dropped')
@@ -6578,6 +6593,11 @@ mod position_tests {
             vec![("mecha-graph-core/src/gtd.rs", 3)],
             "filing, repair and merge each log the parent change"
         );
+        assert_eq!(
+            count("UPDATE task_detail SET parked_at"),
+            vec![("mecha-graph-core/src/gtd.rs", 2)],
+            "parking and returning each log the Someday change"
+        );
         for field in ["notes", "now", "shape", "lane"] {
             assert_eq!(
                 count(&format!("UPDATE task_detail SET {field}")),
@@ -6662,8 +6682,14 @@ mod someday_tests {
             (HUMAN.actor, HUMAN.surface)
         );
         park_task(&c, &t, &active.last_activity_at, &SWEEP).unwrap();
-        set_task_status_by(&c, &t, "working", &SWEEP).unwrap();
-        assert!(row().parked_at.is_some());
+        let kept = row();
+        for who in [SWEEP, Who::default()] {
+            assert!(set_task_status_by(&c, &t, "working", &who).is_err());
+        }
+        assert_eq!(
+            (row().status, row().parked_at),
+            (kept.status, kept.parked_at)
+        );
         set_task_status_by(&c, &t, "done", &HUMAN).unwrap();
         assert!(row().parked_at.is_none());
         assert!(row().completed_at.is_some());

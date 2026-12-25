@@ -147,7 +147,8 @@ interval, with no future due or defer date, live waiting-on link, now flag
 or numeric task position. The harness checks runs and asks before parking.
 Parking preserves status. Board rows include `last_activity_at`, `parked_at`
 and `parked_by`. A return clears both parking fields. Any owner status
-change also returns the task. Each transition writes a `someday` line
+change also returns the task, and anyone else's is refused while it is
+parked. Each transition writes a `someday` line
 between `active` and `parked`, separate from any `status` line.
 
 `task-create`, `task-update`, `task-project`, `task-park` and `task-bring-back`
