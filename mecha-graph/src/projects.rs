@@ -2,7 +2,7 @@ use mecha_graph_core::{projects::*, rusqlite::Connection, Result};
 
 #[derive(clap::Subcommand)]
 pub enum Action {
-    /// Show all listed projects in rank order
+    /// Show projects in activity order around pinned positions
     List,
     /// Find existing containers by name
     Suggest { name: String },
@@ -17,11 +17,10 @@ pub enum Action {
     Adopt { id: String },
     /// Change the graph name, retaining the old name as an alias
     Rename { id: String, name: String },
-    /// Supply every listed id once, including archived projects
-    SetOrder {
-        #[arg(value_delimiter = ',')]
-        ids: Vec<String>,
-    },
+    /// Pin one project at a one-based position
+    Pin { id: String, position: usize },
+    /// Return a project to activity order
+    Unpin { id: String },
     /// Choose how this project's tasks appear
     SetLayout {
         id: String,
@@ -37,7 +36,8 @@ pub enum Action {
 pub fn run(conn: &Connection, action: Option<Action>, json: bool) -> Result<()> {
     let project = match action.unwrap_or(Action::List) {
         Action::List => return show_projects(&list(conn)?, json),
-        Action::SetOrder { ids } => return show_projects(&set_order(conn, &ids)?, json),
+        Action::Pin { id, position } => pin(conn, &id, position)?,
+        Action::Unpin { id } => unpin(conn, &id)?,
         Action::Suggest { name } => {
             let rows = suggest(conn, &name)?;
             if json {
@@ -87,8 +87,14 @@ fn show_matches(rows: &[Match]) {
 
 fn show_project(p: &Project) {
     println!(
-        "{}  {}  {}  {}  {} open  {}",
-        p.rank, p.name, p.status, p.layout, p.open_tasks, p.node_id
+        "{}{}  {}  {}  {}  {} open  {}",
+        p.position,
+        if p.rank.is_some() { " (pinned)" } else { "" },
+        p.name,
+        p.status,
+        p.layout,
+        p.open_tasks,
+        p.node_id
     );
 }
 

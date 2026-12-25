@@ -56,6 +56,10 @@ pub struct TaskItem {
     pub project_id: Option<String>,
     pub project_listed: bool,
     pub project_rank: Option<i64>,
+    pub project_position: Option<usize>,
+    pub last_activity_at: String,
+    pub parked_at: Option<String>,
+    pub parked_by: Option<String>,
     pub project_layout: Option<String>,
     /// Who this waits on (live `waiting_on` fact), if anyone.
     pub waiting_on: Option<String>,
@@ -209,7 +213,7 @@ pub fn list_tasks(conn: &Connection, include_closed: bool) -> Result<Vec<TaskIte
 /// everything is not.
 pub fn get_task(conn: &Connection, node_id: &str) -> Result<Option<TaskItem>> {
     Ok(
-        list_tasks_filtered(conn, true, None, Some(node_id), None, None)?
+        list_tasks_filtered(conn, true, None, Some(node_id), None, None, true)?
             .into_iter()
             .next(),
     )
@@ -237,10 +241,29 @@ pub fn task_board(
     statuses: Option<&[String]>,
     now: Option<bool>,
 ) -> Result<Vec<TaskItem>> {
+    task_board_with_parked(conn, include_closed, entity_id, statuses, now, false)
+}
+
+pub fn task_board_with_parked(
+    conn: &Connection,
+    include_closed: bool,
+    entity_id: Option<&str>,
+    statuses: Option<&[String]>,
+    now: Option<bool>,
+    include_parked: bool,
+) -> Result<Vec<TaskItem>> {
     for status in statuses.unwrap_or_default() {
         validate_status(status)?;
     }
-    list_tasks_filtered(conn, include_closed, entity_id, None, statuses, now)
+    list_tasks_filtered(
+        conn,
+        include_closed,
+        entity_id,
+        None,
+        statuses,
+        now,
+        include_parked,
+    )
 }
 
 /// The one task query, with the entity filter as a parameter rather than a
@@ -257,6 +280,7 @@ fn list_tasks_filtered(
     only_task: Option<&str>,
     statuses: Option<&[String]>,
     now: Option<bool>,
+    include_parked: bool,
 ) -> Result<Vec<TaskItem>> {
     // The predicate list is interpolated rather than bound because SQLite has
     // no array parameter. It is a private `const` of string literals, never
@@ -329,14 +353,17 @@ fn list_tasks_filtered(
                 CASE WHEN json_type(n.properties, '$.position') IN ('integer', 'real')
                      THEN json_extract(n.properties, '$.position') END,
                 td.notes, td.now, td.shape, td.lane,
-                pd.listed_at IS NOT NULL, pd.rank, pd.layout
+                pd.listed_at IS NOT NULL, pd.rank, pd.layout,
+                a.last_activity_at, td.parked_at, td.parked_by
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
+         JOIN task_activity a ON a.node_id=td.node_id
          LEFT JOIN nodes p ON p.id = td.parent_id
          LEFT JOIN project_detail pd ON pd.node_id = p.id AND pd.listed_at IS NOT NULL
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
            AND (?4 IS NULL OR td.status IN (SELECT value FROM json_each(?4)))
            AND (?5 IS NULL OR td.now = ?5)
+           AND (?6 OR td.parked_at IS NULL)
            AND (?2 IS NULL
                 OR td.parent_id = ?2
                 -- `fact`, not `fact_current`, and the difference is the whole
@@ -386,7 +413,14 @@ fn list_tasks_filtered(
     // Carry ids inside each packed field so same-named links cannot
     // exchange evidence. Resolve the board in a single batch.
     let mut links = Vec::new();
-    let filters = params![include_closed, entity_id, only_task, statuses, now];
+    let filters = params![
+        include_closed,
+        entity_id,
+        only_task,
+        statuses,
+        now,
+        include_parked
+    ];
     let mut tasks = stmt
         .query_map(filters, |r| {
             let mut unpack = |s: &str| {
@@ -443,6 +477,12 @@ fn list_tasks_filtered(
                 project_id: r.get(15)?,
                 project_listed: r.get(22)?,
                 project_rank: r.get(23)?,
+                project_position: None,
+                last_activity_at: r.get(25)?,
+                parked_at: r.get(26)?,
+                parked_by: r
+                    .get::<_, Option<String>>(27)?
+                    .map(|s| closed_actor(Some(&s)).to_owned()),
                 project_layout: r
                     .get::<_, Option<String>>(24)?
                     .map(|s| read_task_word(s, crate::projects::LAYOUTS)),
@@ -462,6 +502,18 @@ fn list_tasks_filtered(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if tasks.iter().any(|t| t.project_listed) {
+        let positions: std::collections::HashMap<_, _> = crate::projects::list(conn)?
+            .into_iter()
+            .map(|p| (p.node_id, p.position))
+            .collect();
+        for t in &mut tasks {
+            t.project_position = t
+                .project_id
+                .as_ref()
+                .and_then(|id| positions.get(id).copied());
+        }
+    }
     let ids: Vec<_> = links.iter().map(|(id, _)| *id).collect();
     let evidence = crate::trust::evidence_for(conn, &ids, crate::trust::Quotes::PublicAndPersonal);
     let mut ordered = links
@@ -822,6 +874,10 @@ pub fn create_task_with_fields(
         )?;
         record_task_created(conn, &task_id, status, who)?;
         record_project_change(conn, &task_id, None, parent_id.as_deref(), who)?;
+        // A new child can follow a listing within the same second.
+        if parent_id.is_some() {
+            conn.execute("INSERT INTO task_activity(node_id) VALUES(?1)", [&task_id])?;
+        }
         write_task_details(conn, &task_id, fields, who)?;
         Ok(task_id)
     })
@@ -1795,6 +1851,31 @@ pub fn resolve_project_arg(conn: &Connection, project: &str) -> Result<Option<St
     }
 }
 
+/// The log keeps owner corrections across renames. Resolve redirects on
+/// both sides so merging a project or task cannot erase a correction.
+pub fn check_automatic_project(conn: &Connection, task: &str, project: &str) -> Result<()> {
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM task_event e
+           LEFT JOIN node_redirect old ON old.old_id=e.from_project_id
+           LEFT JOIN node_redirect new ON new.old_id=e.to_project_id
+           WHERE (e.task_id=?1 OR e.task_id IN (SELECT old_id FROM node_redirect WHERE new_id=?1))
+             AND e.kind='project' AND e.actor='owner' AND e.to_status IN ('changed','cleared')
+             AND coalesce(old.new_id,e.from_project_id)=?2
+             AND coalesce(new.new_id,e.to_project_id) IS NOT ?2
+             AND NOT EXISTS (SELECT 1 FROM task_detail WHERE node_id=?1 AND parent_id=?2)
+         )",
+        params![task, project],
+        |r| r.get(0),
+    )?;
+    if blocked {
+        return Err(Error::Other(format!(
+            "the owner removed project {project} from task {task}"
+        )));
+    }
+    Ok(())
+}
+
 /// Write an already-resolved parent id, or clear it. The write half of
 /// [`set_task_project`]; takes an id `resolve_project_arg` produced, never
 /// a name — and re-checks it anyway: a writer weaker than its guard is the
@@ -1824,6 +1905,9 @@ pub fn set_task_parent_id_by(
             return Ok(());
         }
         if let Some(pid) = parent_id {
+            if matches!(who.actor, Some("harness" | "model")) {
+                check_automatic_project(conn, node_id, pid)?;
+            }
             let Some(parent) = crate::graph::get_node(conn, pid)? else {
                 return Err(Error::Other(format!(
                     "no node with id {pid} to file a task under"
@@ -2824,6 +2908,9 @@ pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &
         )?;
         if was != status {
             record_task_event(conn, node_id, EVENT_STATUS, Some(&was), status, who)?;
+            if who.actor == Some("owner") {
+                bring_back_if_parked(conn, node_id, who)?;
+            }
         }
         if matches!(status, "done" | "dropped") {
             retire_task_facts(
@@ -2851,6 +2938,92 @@ pub fn set_task_status_by(conn: &Connection, node_id: &str, status: &str, who: &
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct ParkCandidate {
+    pub node_id: String,
+    pub last_activity_at: String,
+}
+
+/// Read only. The harness checks its runs and asks before sending the
+/// observed activity back to park_task.
+pub fn park_candidates(conn: &Connection, days: u32, now: &str) -> Result<Vec<ParkCandidate>> {
+    if chrono::NaiveDate::parse_from_str(now, "%Y-%m-%d").is_err()
+        && chrono::NaiveDateTime::parse_from_str(now, "%Y-%m-%d %H:%M:%S%.f").is_err()
+        && chrono::NaiveDateTime::parse_from_str(now, "%Y-%m-%dT%H:%M:%S%.f").is_err()
+        && chrono::DateTime::parse_from_rfc3339(now).is_err()
+    {
+        return Err(Error::Other(
+            "supply an ISO date or timestamp for --now".into(),
+        ));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT t.node_id, a.last_activity_at
+         FROM task_detail t JOIN nodes n ON n.id=t.node_id
+         JOIN task_activity a ON a.node_id=t.node_id
+         WHERE t.parked_at IS NULL AND t.status NOT IN ('done','dropped')
+           AND julianday(a.last_activity_at) <= julianday(?1)-?2
+           AND (t.due_at IS NULL OR julianday(t.due_at)<=julianday(?1))
+           AND (t.defer_until IS NULL OR julianday(t.defer_until)<=julianday(?1))
+           AND t.now=0
+           AND coalesce(json_type(n.properties,'$.position'),'') NOT IN ('integer','real')
+           AND NOT EXISTS (SELECT 1 FROM fact_current f WHERE f.subject_id=t.node_id AND f.predicate='waiting_on')
+         ORDER BY a.last_activity_at, t.node_id")?;
+    let rows = stmt.query_map(params![now, days], |r| {
+        Ok(ParkCandidate {
+            node_id: r.get(0)?,
+            last_activity_at: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Compare and mark in one write. A stale sweep cannot hide a newer edit.
+pub fn park_task(conn: &Connection, task: &str, last_activity_at: &str, who: &Who) -> Result<()> {
+    who.validate()?;
+    crate::redact::in_savepoint(conn, "park_task", || {
+        let who = Who {
+            actor: Some(closed_actor(who.actor)),
+            surface: who.surface,
+        };
+        let changed = conn.execute(
+            "UPDATE task_detail SET parked_at=strftime('%Y-%m-%d %H:%M:%f','now'), parked_by=?3
+             WHERE node_id=?1 AND parked_at IS NULL AND status NOT IN ('done','dropped')
+               AND (SELECT last_activity_at FROM task_activity WHERE node_id=?1)=?2",
+            params![task, last_activity_at, who.actor],
+        )?;
+        if changed == 0 {
+            return Err(Error::Other(format!(
+                "{task} changed, is parked or is no longer open"
+            )));
+        }
+        record_task_event(conn, task, EVENT_SOMEDAY, Some("active"), "parked", &who)
+    })
+}
+
+pub fn bring_back_task(conn: &Connection, task: &str, who: &Who) -> Result<()> {
+    who.validate()?;
+    crate::redact::in_savepoint(conn, "bring_back_task", || {
+        require_task(conn, task)?;
+        bring_back_if_parked(conn, task, who)
+    })
+}
+
+fn bring_back_if_parked(conn: &Connection, task: &str, who: &Who) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE task_detail SET parked_at=NULL, parked_by=NULL
+        WHERE node_id=?1 AND parked_at IS NOT NULL",
+        [task],
+    )?;
+    if changed != 0 {
+        let who = Who {
+            actor: Some(closed_actor(who.actor)),
+            surface: who.surface,
+        };
+        record_task_event(conn, task, EVENT_SOMEDAY, Some("parked"), "active", &who)?;
+    }
+    Ok(())
+}
+
 /// A task was created: the first line of its log.
 pub const EVENT_CREATED: &str = "created";
 /// A task's status moved from one word to another.
@@ -2858,6 +3031,7 @@ pub const EVENT_STATUS: &str = "status";
 pub const EVENT_NOTES: &str = "notes";
 pub const EVENT_NOW: &str = "now";
 pub const EVENT_SHAPE: &str = "shape";
+pub const EVENT_SOMEDAY: &str = "someday";
 pub const EVENT_PROJECT: &str = "project";
 pub const EVENT_LANE: &str = "lane";
 pub const EVENT_UNKNOWN: &str = "unknown";
@@ -3099,7 +3273,7 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent, who: 
     Ok(())
 }
 
-fn project_actor(actor: Option<&str>) -> &str {
+fn closed_actor(actor: Option<&str>) -> &str {
     match actor {
         Some(word @ ("owner" | "run" | "harness" | "model")) => word,
         _ => EVENT_UNKNOWN,
@@ -3135,7 +3309,7 @@ pub(crate) fn record_project_change(
             action,
             from,
             to,
-            project_actor(who.actor),
+            closed_actor(who.actor),
             who.surface
         ],
     )?;
@@ -3194,12 +3368,13 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
             EVENT_SHAPE | "offer_made" => TASK_SHAPES,
             EVENT_LANE => TASK_LANES,
             EVENT_PROJECT => &["applied", "changed", "cleared"],
+            EVENT_SOMEDAY => &["active", "parked"],
             k if WORK_KINDS.contains(&k) => &["recorded"],
             _ => &[],
         };
         let mut actor: Option<String> = r.get("actor")?;
-        if kind == EVENT_PROJECT {
-            actor = Some(project_actor(actor.as_deref()).to_owned());
+        if matches!(kind.as_str(), EVENT_PROJECT | EVENT_SOMEDAY) {
+            actor = Some(closed_actor(actor.as_deref()).to_owned());
         }
         Ok(TaskEvent {
             id: r.get("id")?,
@@ -3273,7 +3448,7 @@ pub fn weekly_review(conn: &Connection) -> Result<GtdReview> {
          JOIN nodes pn ON pn.id = f.object_id
          LEFT JOIN task_detail td ON td.node_id = tn.id
          WHERE f.predicate = 'waiting_on'
-           AND COALESCE(td.status, 'waiting') NOT IN ('done','dropped')
+           AND td.parked_at IS NULL AND COALESCE(td.status, 'waiting') NOT IN ('done','dropped')
          ORDER BY td.due_at ASC NULLS LAST",
     )?;
     let waiting_on = stmt
@@ -3283,7 +3458,7 @@ pub fn weekly_review(conn: &Connection) -> Result<GtdReview> {
     let mut stmt = conn.prepare(
         "SELECT n.id, n.name FROM nodes n
          JOIN task_detail td ON td.node_id = n.id
-         WHERE td.status = 'inbox' ORDER BY n.created_at ASC",
+         WHERE td.status = 'inbox' AND td.parked_at IS NULL ORDER BY n.created_at ASC",
     )?;
     let inbox_tasks = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -6412,6 +6587,228 @@ mod position_tests {
                 ("mecha-graph-core/src/gtd.rs", 2)
             ],
             "each creator logs the creation once (gtd.rs also defines it)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod someday_tests {
+    use super::*;
+    use crate::{
+        db::open_memory,
+        graph::{self, Node},
+        projects,
+    };
+
+    const HUMAN: Who<'static> = Who {
+        actor: Some("owner"),
+        surface: Some("board"),
+    };
+    const SWEEP: Who<'static> = Who {
+        actor: Some("harness"),
+        surface: Some("sweep"),
+    };
+
+    #[test]
+    fn parking_and_return_are_visible_and_never_close_a_task() {
+        let c = open_memory().unwrap();
+        let t = create_task(&c, "Cut slats", None, None, None).unwrap();
+        let row = || get_task(&c, &t).unwrap().unwrap();
+        let before = row().last_activity_at;
+        park_task(&c, &t, &before, &SWEEP).unwrap();
+        assert!(list_tasks(&c, true).unwrap().is_empty());
+        assert!(weekly_review(&c).unwrap().inbox_tasks.is_empty());
+        let parked = task_board_with_parked(&c, false, None, None, None, true)
+            .unwrap()
+            .remove(0);
+        assert_eq!(parked.status, "inbox");
+        assert!(parked.parked_at.is_some());
+        assert_eq!(parked.parked_by.as_deref(), Some("harness"));
+        assert!(parked.completed_at.is_none());
+        assert!(park_task(&c, &t, &before, &SWEEP).is_err());
+        assert!(park_candidates(&c, 60, "2099-02-03").unwrap().is_empty());
+        set_task_status_by(&c, &t, "inbox", &HUMAN).unwrap();
+        assert!(row().parked_at.is_some());
+        bring_back_task(&c, &t, &HUMAN).unwrap();
+        bring_back_task(&c, &t, &HUMAN).unwrap();
+        let active = row();
+        assert!(active.parked_at.is_none() && active.parked_by.is_none());
+        assert!(active.last_activity_at > parked.last_activity_at);
+        assert_eq!(list_tasks(&c, false).unwrap().len(), 1);
+        assert!(park_task(&c, &t, &before, &SWEEP).is_err());
+        let log = task_events(&c, Some(&t)).unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[1].kind, "someday");
+        assert_eq!(log[2].kind, "someday");
+        assert_eq!(
+            (log[1].from.as_deref(), log[1].to.as_str()),
+            (Some("active"), "parked")
+        );
+        assert_eq!(
+            (log[2].from.as_deref(), log[2].to.as_str()),
+            (Some("parked"), "active")
+        );
+        assert_eq!(
+            (log[1].actor.as_deref(), log[1].surface.as_deref()),
+            (SWEEP.actor, SWEEP.surface)
+        );
+        assert_eq!(
+            (log[2].actor.as_deref(), log[2].surface.as_deref()),
+            (HUMAN.actor, HUMAN.surface)
+        );
+        park_task(&c, &t, &active.last_activity_at, &SWEEP).unwrap();
+        set_task_status_by(&c, &t, "working", &SWEEP).unwrap();
+        assert!(row().parked_at.is_some());
+        set_task_status_by(&c, &t, "done", &HUMAN).unwrap();
+        assert!(row().parked_at.is_none());
+        assert!(row().completed_at.is_some());
+        assert!(park_task(&c, &t, &row().last_activity_at, &SWEEP).is_err());
+        let log = task_events(&c, Some(&t)).unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|e| e.kind == "status" && e.to == "done")
+                .count(),
+            1
+        );
+        assert_eq!(log.last().unwrap().kind, "someday");
+    }
+
+    #[test]
+    fn eligibility_excludes_future_dates_live_waits_flags_pins_and_recent_activity() {
+        let c = open_memory().unwrap();
+        let capture = || create_task(&c, "Fold strip", None, None, None).unwrap();
+        let free = capture();
+        let due = capture();
+        let defer = capture();
+        let waiting = capture();
+        let now = capture();
+        let pinned = capture();
+        let done = capture();
+        let dropped = capture();
+        let past = capture();
+        set_task_position(&c, &pinned, Some(0.0)).unwrap();
+        update_task_schedule(&c, &due, Some(Some("2100-01-02")), None, None).unwrap();
+        update_task_schedule(&c, &defer, None, Some(Some("2100-01-02")), None).unwrap();
+        update_task_schedule(
+            &c,
+            &past,
+            Some(Some("2099-12-31")),
+            Some(Some("2100-01-01")),
+            None,
+        )
+        .unwrap();
+        graph::upsert_node(&c, &Node::new("p-cog", "person", "Tindle Hook")).unwrap();
+        set_task_waiting_on(&c, &waiting, "Tindle Hook", "manual").unwrap();
+        update_task_fields(
+            &c,
+            &now,
+            TaskFields {
+                now: Some(true),
+                ..Default::default()
+            },
+            &HUMAN,
+        )
+        .unwrap();
+        set_task_status(&c, &done, "done").unwrap();
+        set_task_status(&c, &dropped, "dropped").unwrap();
+        let log = task_events(&c, None).unwrap();
+        let candidates = park_candidates(&c, 60, "2100-01-01T00:00:00Z").unwrap();
+        assert_eq!(candidates.len(), 2);
+        for id in [&free, &past] {
+            let hit = candidates.iter().find(|r| r.node_id == *id).unwrap();
+            assert_eq!(
+                hit.last_activity_at,
+                get_task(&c, id).unwrap().unwrap().last_activity_at
+            );
+        }
+        assert_eq!(task_events(&c, None).unwrap(), log);
+        assert!(park_candidates(&c, 60, &crate::ids::now())
+            .unwrap()
+            .is_empty());
+        assert!(park_candidates(&c, 60, "no-day").is_err());
+        set_task_waiting_on(&c, &waiting, "", "manual").unwrap();
+        assert_eq!(park_candidates(&c, 60, "2100-01-01").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stale_guards_fail_after_fast_edits_and_log_failures_roll_back() {
+        let c = open_memory().unwrap();
+        let t = create_task(&c, "Polish spindle", None, None, None).unwrap();
+        let row = || get_task(&c, &t).unwrap().unwrap();
+        // A recorded event may be ahead of this machine's clock.
+        c.execute("INSERT INTO task_event(task_id,kind,to_status,at) VALUES(?1,'ask_raised','recorded',datetime('now','+1 minute'))",[&t]).unwrap();
+        let first = row().last_activity_at;
+        update_task_schedule(&c, &t, Some(Some("2099-02-03")), None, None).unwrap();
+        assert!(park_task(&c, &t, &first, &SWEEP).is_err());
+        for value in ["one", "two"] {
+            let old = row().last_activity_at;
+            update_task_fields(
+                &c,
+                &t,
+                TaskFields {
+                    notes: Some(value),
+                    ..Default::default()
+                },
+                &HUMAN,
+            )
+            .unwrap();
+            assert!(park_task(&c, &t, &old, &SWEEP).is_err());
+        }
+        let old = row().last_activity_at;
+        set_task_position(&c, &t, Some(1.0)).unwrap();
+        assert!(park_task(&c, &t, &old, &SWEEP).is_err());
+        let fail = "CREATE TRIGGER stop_park BEFORE INSERT ON task_event WHEN NEW.kind='someday'
+                      BEGIN SELECT RAISE(ABORT,'stop'); END;";
+        c.execute_batch(fail).unwrap();
+        let current = row().last_activity_at;
+        assert!(park_task(&c, &t, &current, &HUMAN).is_err());
+        assert!(row().parked_at.is_none());
+        c.execute_batch("DROP TRIGGER stop_park").unwrap();
+        park_task(&c, &t, &current, &HUMAN).unwrap();
+        c.execute_batch(fail).unwrap();
+        assert!(bring_back_task(&c, &t, &HUMAN).is_err());
+        assert!(set_task_status_by(&c, &t, "done", &HUMAN).is_err());
+        assert_eq!(row().status, "inbox");
+        assert!(row().parked_at.is_some());
+    }
+
+    #[test]
+    fn owner_removals_follow_project_and_task_ids_through_merges() {
+        let c = open_memory().unwrap();
+        for id in ["a", "b", "c"] {
+            graph::upsert_node(&c, &Node::new(id, "topic", &format!("Pine disk {id}"))).unwrap();
+            projects::adopt(&c, id).unwrap();
+        }
+        let t = create_task(&c, "Count spokes", None, Some("a"), None).unwrap();
+        set_task_project_by(&c, &t, "b", &HUMAN).unwrap();
+        set_task_project_by(&c, &t, "", &HUMAN).unwrap();
+        projects::rename(&c, "b", "Spare disk").unwrap();
+        graph::merge_nodes(&c, "c", "a").unwrap();
+        let survivor = create_task(&c, "Count teeth", None, None, None).unwrap();
+        graph::merge_nodes(&c, &survivor, &t).unwrap();
+        let log = task_events(&c, None).unwrap();
+        for who in [
+            SWEEP,
+            Who {
+                actor: Some("model"),
+                surface: Some("mcp"),
+            },
+        ] {
+            for name in ["c", "Spare disk", "Pine disk b"] {
+                assert!(set_task_project_by(&c, &survivor, name, &who).is_err());
+            }
+        }
+        assert_eq!(task_events(&c, None).unwrap(), log);
+        assert_eq!(get_task(&c, &survivor).unwrap().unwrap().project_id, None);
+        set_task_project_by(&c, &survivor, "c", &HUMAN).unwrap();
+        set_task_project_by(&c, &survivor, "c", &SWEEP).unwrap();
+        assert_eq!(
+            get_task(&c, &survivor)
+                .unwrap()
+                .unwrap()
+                .project_id
+                .as_deref(),
+            Some("c")
         );
     }
 }

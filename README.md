@@ -100,10 +100,14 @@ tools share the same board. `task-log` shows each change, including the
 old and new shape or lane. Note text stays out of the log.
 
 Use [`projects`](docs/CLI.md#owner-projects) to create a project or adopt
-an existing container, set its rank and choose a list or checklist.
-Only the owner lists projects. MCP tools can file tasks under existing
-containers and read the inherited rank and layout. The task log records
-filing changes by id.
+an existing container and choose a list or checklist. Recent activity
+orders projects around the slots the owner pins. MCP tools can read
+the inherited position, pin and layout. The task log records filing
+changes by id so automatic filing respects owner corrections.
+
+Park idle work in Someday without changing its status. Use
+`task-park-candidates` to preview, `tasks --include-parked` to see it
+on the board and `task-bring-back` to return it.
 
 **mecha** (`~/.mecha/config.toml`) — the tools carry their own `kg_`
 namespace, so skip the server prefix, and mark the graph untrusted so

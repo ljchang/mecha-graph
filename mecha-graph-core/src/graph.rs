@@ -288,8 +288,8 @@ pub fn get_nodes_by_canonical(conn: &Connection, canonical_name: &str) -> Result
     nodes.into_iter().map(|n| with_aliases(conn, n)).collect()
 }
 
-/// Upsert a node and replace its alias set. `node_type` must be in the closed
-/// set (§4.2) — extractors should return null rather than invent types.
+/// Upserts extend aliases. Only the owner renames or retypes a listing,
+/// so re-reading a source can add a name without changing its identity.
 pub fn upsert_node(conn: &Connection, node: &Node) -> Result<()> {
     if !NODE_TYPES.contains(&node.node_type.as_str()) {
         return Err(crate::error::Error::Other(format!(
@@ -300,42 +300,63 @@ pub fn upsert_node(conn: &Connection, node: &Node) -> Result<()> {
     let properties_json =
         serde_json::to_string(&node.properties).unwrap_or_else(|_| "{}".to_string());
 
-    conn.execute(
-        "INSERT INTO nodes (id, node_type, name, canonical_name, properties, confidence, source, source_ref, scope_id, access_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(id) DO UPDATE SET
-             node_type = excluded.node_type,
-             name = excluded.name,
-             canonical_name = excluded.canonical_name,
-             properties = excluded.properties,
-             confidence = excluded.confidence,
-             source_ref = excluded.source_ref,
-             scope_id = excluded.scope_id,
-             access_count = excluded.access_count,
-             updated_at = datetime('now')",
-        params![
-            node.id,
-            node.node_type,
-            node.name,
-            node.canonical_name,
-            properties_json,
-            node.confidence,
-            node.source,
-            node.source_ref,
-            node.scope_id,
-            node.access_count,
-        ],
-    )?;
-
-    for alias in &node.aliases {
-        add_alias(conn, &node.id, alias, "manual")?;
-    }
-    Ok(())
+    crate::redact::in_savepoint(conn, "upsert_node", || {
+        let inserted = conn.execute(
+            "INSERT INTO nodes (id, node_type, name, canonical_name, properties, confidence, source, source_ref, scope_id, access_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO NOTHING",
+            params![node.id,node.node_type,node.name,node.canonical_name,properties_json,
+                node.confidence,node.source,node.source_ref,node.scope_id,node.access_count],
+        )?;
+        if inserted == 0 {
+            // A listed identity belongs to the owner. Keep incoming names
+            // searchable without reversing a rename or a retype.
+            if crate::projects::listed(conn, &node.id)? {
+                let canonical: String = conn.query_row(
+                    "SELECT canonical_name FROM nodes WHERE id=?1",
+                    [&node.id],
+                    |r| r.get(0),
+                )?;
+                if canonical != canonicalize(&node.name) {
+                    add_alias(conn, &node.id, &node.name, &node.source)?;
+                }
+            } else {
+                conn.execute(
+                    "UPDATE nodes SET node_type=?2, name=?3, canonical_name=?4 WHERE id=?1",
+                    params![node.id, node.node_type, node.name, node.canonical_name],
+                )?;
+            }
+            conn.execute(
+                "UPDATE nodes SET properties=?2, confidence=?3, source_ref=?4, scope_id=?5,
+                    access_count=?6, updated_at=datetime('now') WHERE id=?1",
+                params![
+                    node.id,
+                    properties_json,
+                    node.confidence,
+                    node.source_ref,
+                    node.scope_id,
+                    node.access_count
+                ],
+            )?;
+        }
+        for alias in &node.aliases {
+            add_alias(conn, &node.id, alias, "manual")?;
+        }
+        Ok(())
+    })
 }
 
+/// Ordinary deletion may never cascade through an owner's listing.
 pub fn delete_node(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
-    Ok(())
+    crate::redact::in_savepoint(conn, "delete_node", || {
+        if crate::projects::listed(conn, id)? {
+            return Err(crate::Error::Other(format!(
+                "refusing to delete listed project {id}"
+            )));
+        }
+        conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+        Ok(())
+    })
 }
 
 /// A live-typeahead suggestion: the node plus what matched ("iris.calder.gr"
@@ -1669,6 +1690,12 @@ pub fn merge_nodes_by(conn: &Connection, keep_id: &str, dup_id: &str, who: &Who)
             )));
         }
 
+        if matches!(who.actor, Some("harness" | "model")) && crate::projects::listed(conn, dup_id)?
+        {
+            return Err(crate::Error::Other(
+                "automatic merge cannot remove a listed project".into(),
+            ));
+        }
         crate::projects::merge(conn, &keep, dup_id)?;
         // A duplicate task loses its filing when its board row disappears.
         let parent: Option<String> = conn

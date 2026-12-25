@@ -480,13 +480,28 @@ mod tests {
         assert_eq!(eps.len(), 1);
         assert!(crate::projects::list(&conn).unwrap().is_empty());
         crate::projects::adopt(&conn, &project.id).unwrap();
-        let expected = crate::projects::set_layout(&conn, &project.id, "checklist").unwrap();
+        crate::projects::set_layout(&conn, &project.id, "checklist").unwrap();
+        crate::projects::rename(&conn, &project.id, "Turnip dial").unwrap();
+        crate::graph::retype_node(&conn, &project.id, "goal").unwrap();
+        let expected = crate::projects::list(&conn).unwrap();
+        // Force a deterministic id conflict, as on a restored store
+        // whose path identifier is missing. A lookup would skip upsert.
+        conn.execute(
+            "DELETE FROM node_identifier WHERE kind='path' AND node_id=?1",
+            [&project.id],
+        )
+        .unwrap();
+        crate::graph::remove_alias(&conn, &project.id, "tin-gimbal").unwrap();
         std::fs::write(proj.join("sess-2.jsonl"), jsonl.replace("abc", "def")).unwrap();
         assert_eq!(
             crate::sources::ingest(&conn, &src, None).unwrap().inserted,
             1
         );
-        assert_eq!(crate::projects::list(&conn).unwrap(), [expected]);
+        assert_eq!(crate::projects::list(&conn).unwrap(), expected);
+        assert_eq!(
+            crate::gtd::resolve_parent(&conn, "tin-gimbal").unwrap().id,
+            project.id
+        );
     }
 
     /// A session still open when a later one starts must be re-fetched as it

@@ -371,6 +371,8 @@ pub struct IdPayloadRepair {
     /// (found on review); `mecha-graph task-project` or a rename is the
     /// remedy, by hand.
     pub placeholders_skipped: Vec<String>,
+    /// Listed placeholder and target ids. Only the owner can merge them.
+    pub listed_skipped: Vec<(String, String)>,
     /// `(placeholder id, the node it was standing in for, facts moved)`.
     ///
     /// The third number is the one to read before running this. A placeholder
@@ -434,6 +436,10 @@ pub fn repair_node_id_payloads(conn: &Connection, dry_run: bool) -> Result<IdPay
         // Probed before the match rather than inside a guard, so the one
         // fallible read here is visibly a read and not a branch condition
         // (found on review).
+        if crate::projects::listed(conn, &dup_id)? {
+            rep.listed_skipped.push((dup_id, names_id));
+            continue;
+        }
         let dup_is_task = crate::gtd::is_task(conn, &dup_id)?;
         match crate::graph::get_node(conn, &names_id)? {
             // The same predicate `merge_nodes` refuses on — the kept node's
