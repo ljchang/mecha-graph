@@ -58,6 +58,7 @@ pub mod migrations;
 pub mod orgid;
 pub mod precheck;
 pub mod probe;
+pub mod projects;
 pub mod redact;
 pub mod rollup;
 pub mod router;

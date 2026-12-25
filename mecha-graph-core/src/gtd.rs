@@ -54,6 +54,9 @@ pub struct TaskItem {
     /// refuses an id with whitespace in it, so the name alone could never be
     /// cited. Absent exactly when `project` is.
     pub project_id: Option<String>,
+    pub project_listed: bool,
+    pub project_rank: Option<i64>,
+    pub project_layout: Option<String>,
     /// Who this waits on (live `waiting_on` fact), if anyone.
     pub waiting_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,7 +282,7 @@ fn list_tasks_filtered(
                 json_extract(n.properties, '$.session'),
                 json_extract(n.properties, '$.captured_from'),
                 json_extract(n.properties, '$.unreadable_when'),
-                (SELECT p.name FROM nodes p WHERE p.id = td.parent_id),
+                p.name,
                 (SELECT f.id || char(30) || f.tier || char(30) || pn.name FROM fact_current f JOIN nodes pn ON pn.id = f.object_id
                  WHERE f.subject_id = n.id AND f.predicate = 'waiting_on' LIMIT 1),
                 -- Name and tier together, so the reviewed flag cannot be lost
@@ -318,15 +321,18 @@ fn list_tasks_filtered(
                 -- handed out by neither, where the raw column minted a
                 -- pointer to nothing for a consumer to cite (found on
                 -- review). The survey reads the raw column and reports it.
-                (SELECT p.id FROM nodes p WHERE p.id = td.parent_id),
+                p.id,
                 -- Appended after column 15, so no earlier index moves.
                 n.created_at,
                 -- A number only: json_extract hands a JSON boolean back as
                 -- 1 or 0, which would read as a real, early placement.
                 CASE WHEN json_type(n.properties, '$.position') IN ('integer', 'real')
                      THEN json_extract(n.properties, '$.position') END,
-                td.notes, td.now, td.shape, td.lane
+                td.notes, td.now, td.shape, td.lane,
+                pd.listed_at IS NOT NULL, pd.rank, pd.layout
          FROM nodes n JOIN task_detail td ON td.node_id = n.id
+         LEFT JOIN nodes p ON p.id = td.parent_id
+         LEFT JOIN project_detail pd ON pd.node_id = p.id AND pd.listed_at IS NOT NULL
          WHERE (?1 OR td.status NOT IN ('done','dropped'))
            AND (?3 IS NULL OR n.id = ?3)
            AND (?4 IS NULL OR td.status IN (SELECT value FROM json_each(?4)))
@@ -435,6 +441,11 @@ fn list_tasks_filtered(
                 previously_waiting_on,
                 previously_waiting_on_evidence: Vec::new(),
                 project_id: r.get(15)?,
+                project_listed: r.get(22)?,
+                project_rank: r.get(23)?,
+                project_layout: r
+                    .get::<_, Option<String>>(24)?
+                    .map(|s| read_task_word(s, crate::projects::LAYOUTS)),
                 created_at: r.get(16)?,
                 // A number or NULL by construction (the `CASE` in the query
                 // makes a hand-edited non-number NULL, i.e. unplaced), so a
@@ -810,6 +821,7 @@ pub fn create_task_with_fields(
             ],
         )?;
         record_task_created(conn, &task_id, status, who)?;
+        record_project_change(conn, &task_id, None, parent_id.as_deref(), who)?;
         write_task_details(conn, &task_id, fields, who)?;
         Ok(task_id)
     })
@@ -988,6 +1000,15 @@ pub fn tasks_under(conn: &Connection, node_id: &str) -> Result<usize> {
 /// only other record of it would be somebody's terminal (found on review).
 /// Returns how many were detached.
 pub fn detach_tasks_under(conn: &Connection, parent_id: &str, reason: &str) -> Result<usize> {
+    detach_tasks_under_by(conn, parent_id, reason, &Who::default())
+}
+
+pub(crate) fn detach_tasks_under_by(
+    conn: &Connection,
+    parent_id: &str,
+    reason: &str,
+    who: &Who,
+) -> Result<usize> {
     // A parent row that is gone (a store attached with foreign keys off
     // can carry a `parent_id` whose node is not there) must still lose
     // its children, or the pass meant to remove the unfit parent would
@@ -1023,10 +1044,7 @@ pub fn detach_tasks_under(conn: &Connection, parent_id: &str, reason: &str) -> R
                AND json_array_length(properties, '$.detached_parents') > ?2",
             params![parent_id, DETACHMENT_HISTORY as i64],
         )?;
-        Ok(conn.execute(
-            "UPDATE task_detail SET parent_id = NULL WHERE parent_id = ?1",
-            params![parent_id],
-        )?)
+        move_children(conn, parent_id, None, who)
     })();
     match result {
         Ok(n) => {
@@ -1041,6 +1059,25 @@ pub fn detach_tasks_under(conn: &Connection, parent_id: &str, reason: &str) -> R
             Err(e)
         }
     }
+}
+
+// Run inside the merge or detachment savepoint. RETURNING identifies
+// exactly the rows whose parent changed, including closed tasks.
+pub(crate) fn move_children(
+    conn: &Connection,
+    old: &str,
+    new: Option<&str>,
+    who: &Who,
+) -> Result<usize> {
+    let mut stmt =
+        conn.prepare("UPDATE task_detail SET parent_id=?2 WHERE parent_id=?1 RETURNING node_id")?;
+    let mut rows = stmt.query(params![old, new])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        record_project_change(conn, &row.get::<_, String>(0)?, Some(old), new, who)?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// How many detachment records a task node keeps. `kg_task_update` puts
@@ -1108,23 +1145,35 @@ fn detached_record(id: &str, name: &str, node_type: &str, reason: &str) -> Strin
 /// does, so the two cannot disagree about what a parent may be. Returns the
 /// parent's id, `None` when cleared.
 pub fn set_task_project(conn: &Connection, node_id: &str, project: &str) -> Result<Option<String>> {
-    require_task(conn, node_id)?;
-    let parent_id = resolve_project_for(conn, node_id, project)?;
-    if parent_id.is_none() {
-        mark_detachment_reviewed(conn, node_id)?;
-    }
-    let current: Option<String> = conn.query_row(
-        "SELECT parent_id FROM task_detail WHERE node_id = ?1",
-        params![node_id],
-        |r| r.get(0),
-    )?;
-    if parent_id.is_some() && parent_id == current {
-        // The direct interface's own gesture: re-filing under the parent
-        // the task already has is "this filing was meant".
-        vouch_for_parent(conn, node_id)?;
-    }
-    set_task_parent_id(conn, node_id, parent_id.as_deref())?;
-    Ok(parent_id)
+    set_task_project_by(conn, node_id, project, &Who::default())
+}
+
+pub fn set_task_project_by(
+    conn: &Connection,
+    node_id: &str,
+    project: &str,
+    who: &Who,
+) -> Result<Option<String>> {
+    who.validate()?;
+    crate::redact::in_savepoint(conn, "set_task_project", || {
+        require_task(conn, node_id)?;
+        let parent_id = resolve_project_for(conn, node_id, project)?;
+        if parent_id.is_none() {
+            mark_detachment_reviewed(conn, node_id)?;
+        }
+        let current: Option<String> = conn.query_row(
+            "SELECT parent_id FROM task_detail WHERE node_id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )?;
+        if parent_id.is_some() && parent_id == current {
+            // The direct interface's own gesture: re-filing under the parent
+            // the task already has is "this filing was meant".
+            vouch_for_parent(conn, node_id)?;
+        }
+        set_task_parent_id_by(conn, node_id, parent_id.as_deref(), who)?;
+        Ok(parent_id)
+    })
 }
 
 /// The operator's vouch for the parent a task already has: written only
@@ -1492,6 +1541,16 @@ pub fn repair_unfit_parents_with(
                 params![u.task_id, u.parent_id],
             )?;
             if detached == 1 {
+                record_project_change(
+                    &tx,
+                    &u.task_id,
+                    Some(&u.parent_id),
+                    None,
+                    &Who {
+                        actor: Some("harness"),
+                        surface: Some("repair-parents"),
+                    },
+                )?;
                 tx.execute(
                     "UPDATE nodes SET properties = json_remove(properties, '$.parent_reviewed') WHERE id = ?1",
                     params![u.task_id],
@@ -1743,70 +1802,50 @@ pub fn resolve_project_arg(conn: &Connection, project: &str) -> Result<Option<St
 /// is the one this is for (found on review). An id that is no node, or a
 /// node of a type that is never a parent, is refused before the write.
 pub fn set_task_parent_id(conn: &Connection, node_id: &str, parent_id: Option<&str>) -> Result<()> {
-    require_task(conn, node_id)?;
-    // The parent the task already has: nothing to write, and the guard
-    // below does not apply — this is the vouch (see `resolve_project_for`).
-    let current: Option<String> = conn.query_row(
-        "SELECT parent_id FROM task_detail WHERE node_id = ?1",
-        params![node_id],
-        |r| r.get(0),
-    )?;
-    if let (Some(cur), Some(new)) = (current.as_deref(), parent_id) {
-        if cur == new {
-            // The parent the task already has: nothing to write, and no
-            // mark either — an idempotent re-send over MCP echoes the row
-            // it read, and a mark inferred from that retired a survey row
-            // no human had looked at (found on review). The vouch is an
-            // explicit gesture, `vouch_for_parent`, made by `task-project`.
+    set_task_parent_id_by(conn, node_id, parent_id, &Who::default())
+}
+
+pub fn set_task_parent_id_by(
+    conn: &Connection,
+    node_id: &str,
+    parent_id: Option<&str>,
+    who: &Who,
+) -> Result<()> {
+    who.validate()?;
+    crate::redact::in_savepoint(conn, "set_task_parent_id", || {
+        require_task(conn, node_id)?;
+        // An echo leaves the filing alone. Only task-project can vouch for it.
+        let current: Option<String> = conn.query_row(
+            "SELECT parent_id FROM task_detail WHERE node_id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )?;
+        if current.as_deref() == parent_id {
             return Ok(());
         }
-    }
-    if let Some(pid) = parent_id {
-        let Some(parent) = crate::graph::get_node(conn, pid)? else {
-            return Err(Error::Other(format!(
-                "no node with id {pid} to file a task under"
-            )));
-        };
-        if NEVER_A_PARENT.contains(&parent.node_type.as_str()) || is_task(conn, pid)? {
-            return Err(Error::Other(format!(
+        if let Some(pid) = parent_id {
+            let Some(parent) = crate::graph::get_node(conn, pid)? else {
+                return Err(Error::Other(format!(
+                    "no node with id {pid} to file a task under"
+                )));
+            };
+            if NEVER_A_PARENT.contains(&parent.node_type.as_str()) || is_task(conn, pid)? {
+                return Err(Error::Other(format!(
                 "'{}' is of type {}, not a container, or is itself a task on the board — not a \
                  parent: {}",
                 parent.name,
                 parent.node_type,
                 NEVER_A_PARENT.join(", ")
             )));
+            }
         }
-    }
-    // A deliberate re-file or clear is the one path that moved a parent
-    // without a record, and the likeliest of the four (found on review):
-    // the parent being left is recorded like a detachment, and — since the
-    // operator or agent chose it — marked reviewed at once, so it is a
-    // record and not a pending finding.
-    // One savepoint for the move and its record, the discipline the other
-    // writers keep: moved first with the record failing after, the parent
-    // a consumer cited would be gone from the store while the call reported
-    // the re-file had not happened (found on review).
-    conn.execute_batch("SAVEPOINT set_task_parent_id")?;
-    let result = (|| -> Result<()> {
-        let was: Option<String> = conn.query_row(
-            "SELECT parent_id FROM task_detail WHERE node_id = ?1",
-            params![node_id],
-            |r| r.get(0),
-        )?;
-        let moving = matches!(&was, Some(old) if Some(old.as_str()) != parent_id);
-        // Re-filing a task under the parent it already has is the operator
-        // saying "this filing was meant" — the acknowledgement a plausible
-        // old filing had no other way to receive, so the survey printed it
-        // every night (found on review). The mark is dropped by any move,
-        // and the survey honours it only for a plausible type: a filing
-        // under a person is a slip whoever vouches for it.
-        if moving {
+        // Deliberate moves count as reviewed so repair won't flag them again.
+        if let Some(old) = current.as_deref() {
             conn.execute(
                 "UPDATE nodes SET properties = json_remove(properties, '$.parent_reviewed') WHERE id = ?1",
                 params![node_id],
             )?;
-            let old = was.expect("moving implies a former parent");
-            record_detachment(conn, node_id, &old, "re-filed")?;
+            record_detachment(conn, node_id, old, "re-filed")?;
             conn.execute(
                 "UPDATE nodes SET properties = json_set(properties, '$.detached_parents[#-1].reviewed', json('true'))
                  WHERE id = ?1",
@@ -1817,19 +1856,8 @@ pub fn set_task_parent_id(conn: &Connection, node_id: &str, parent_id: Option<&s
             "UPDATE task_detail SET parent_id = ?2 WHERE node_id = ?1",
             params![node_id, parent_id],
         )?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("RELEASE set_task_parent_id")?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ =
-                conn.execute_batch("ROLLBACK TO set_task_parent_id; RELEASE set_task_parent_id");
-            Err(e)
-        }
-    }
+        record_project_change(conn, node_id, current.as_deref(), parent_id, who)
+    })
 }
 
 /// Edit scheduling fields on an existing task (TUI `e`). `Some("")` clears a
@@ -2830,10 +2858,11 @@ pub const EVENT_STATUS: &str = "status";
 pub const EVENT_NOTES: &str = "notes";
 pub const EVENT_NOW: &str = "now";
 pub const EVENT_SHAPE: &str = "shape";
+pub const EVENT_PROJECT: &str = "project";
 pub const EVENT_LANE: &str = "lane";
 pub const EVENT_UNKNOWN: &str = "unknown";
 
-fn read_task_word(word: String, words: &[&str]) -> String {
+pub(crate) fn read_task_word(word: String, words: &[&str]) -> String {
     if words.contains(&word.as_str()) {
         word
     } else {
@@ -2903,13 +2932,17 @@ pub struct TaskEvent {
     pub kind: String,
     /// Previous value, when applicable.
     pub from: Option<String>,
-    /// New value or the word `changed` for notes.
+    /// New value, note change marker or project action.
     pub to: String,
     /// UTC, `YYYY-MM-DD HH:MM:SS`, as the board's other stamps are.
     pub at: String,
     /// The caller's claim, see [`Who`].
     pub actor: Option<String>,
     pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3066,6 +3099,49 @@ pub fn record_work_event(conn: &Connection, task: &str, event: &WorkEvent, who: 
     Ok(())
 }
 
+fn project_actor(actor: Option<&str>) -> &str {
+    match actor {
+        Some(word @ ("owner" | "run" | "harness" | "model")) => word,
+        _ => EVENT_UNKNOWN,
+    }
+}
+
+// Record ids separately from the action word. Renames and merges must
+// never rewrite what was applied or turn a name into log text.
+pub(crate) fn record_project_change(
+    conn: &Connection,
+    task: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    who: &Who,
+) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    who.validate()?;
+    let action = if from.is_none() {
+        "applied"
+    } else if to.is_none() {
+        "cleared"
+    } else {
+        "changed"
+    };
+    conn.execute(
+        "INSERT INTO task_event(task_id,kind,to_status,from_project_id,to_project_id,actor,surface)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            task,
+            EVENT_PROJECT,
+            action,
+            from,
+            to,
+            project_actor(who.actor),
+            who.surface
+        ],
+    )?;
+    Ok(())
+}
+
 fn record_task_event(
     conn: &Connection,
     task_id: &str,
@@ -3104,7 +3180,7 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
           ORDER BY id",
     )?;
     let rows = stmt.query_map(params![task_id], |r| {
-        // Also read pre-35 logs during migration. Only an absent column
+        // Also read older logs during migration. Only an absent column
         // means "old log", never a conversion or database error.
         let optional = |name: &str| match r.get::<_, Option<String>>(name) {
             Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
@@ -3117,9 +3193,14 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
             EVENT_NOW => &["false", "true"],
             EVENT_SHAPE | "offer_made" => TASK_SHAPES,
             EVENT_LANE => TASK_LANES,
+            EVENT_PROJECT => &["applied", "changed", "cleared"],
             k if WORK_KINDS.contains(&k) => &["recorded"],
             _ => &[],
         };
+        let mut actor: Option<String> = r.get("actor")?;
+        if kind == EVENT_PROJECT {
+            actor = Some(project_actor(actor.as_deref()).to_owned());
+        }
         Ok(TaskEvent {
             id: r.get("id")?,
             task_id: r.get("task_id")?,
@@ -3133,7 +3214,9 @@ pub fn task_events(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskE
                 .map(|s| read_task_word(s, words)),
             to: read_task_word(r.get("to_status")?, words),
             at: r.get("at")?,
-            actor: r.get("actor")?,
+            from_project_id: optional("from_project_id")?,
+            to_project_id: optional("to_project_id")?,
+            actor,
             surface: r.get("surface")?,
             event_id: optional("event_id")?,
             item_id: optional("item_id")?,
@@ -6309,6 +6392,11 @@ mod position_tests {
             count("UPDATE task_detail SET status"),
             vec![("mecha-graph-core/src/gtd.rs", 1)],
             "a new writer of a task's status must go through set_task_status_by"
+        );
+        assert_eq!(
+            count("UPDATE task_detail SET parent_id"),
+            vec![("mecha-graph-core/src/gtd.rs", 3)],
+            "filing, repair and merge each log the parent change"
         );
         for field in ["notes", "now", "shape", "lane"] {
             assert_eq!(

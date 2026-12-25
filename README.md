@@ -90,14 +90,20 @@ agent writes becomes a belief until you review it**: `mecha-graph review`,
 
 ## MCP wiring
 
-The server speaks stdio and exposes eleven tools: `kg_search`, `kg_entity`,
+The server speaks stdio and exposes thirteen tools: `kg_search`, `kg_entity`,
 `kg_timeline`, `kg_related`, `kg_upsert`, `kg_verify`, `kg_pending`,
-`kg_verdict`, and a small task family (`kg_task_list` / `create` / `update`).
+`kg_notes`, `kg_shadow_queue`, `kg_verdict`, and a small task family (`kg_task_list` / `create` / `update`).
 
 Tasks can carry notes, a `now` flag, a `shape` describing the work and a
 `lane` saying who will do it. The [task commands](docs/CLI.md) and MCP
 tools share the same board. `task-log` shows each change, including the
 old and new shape or lane. Note text stays out of the log.
+
+Use [`projects`](docs/CLI.md#owner-projects) to create a project or adopt
+an existing container, set its rank and choose a list or checklist.
+Only the owner lists projects. MCP tools can file tasks under existing
+containers and read the inherited rank and layout. The task log records
+filing changes by id.
 
 **mecha** (`~/.mecha/config.toml`) — the tools carry their own `kg_`
 namespace, so skip the server prefix, and mark the graph untrusted so

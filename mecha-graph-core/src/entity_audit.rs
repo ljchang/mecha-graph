@@ -220,12 +220,16 @@ pub fn summary(conn: &Connection) -> Result<Vec<DetectorSummary>> {
 /// determined by the proposal itself do anything; `review` kinds are a
 /// finding for a person and applying them is a no-op by design.
 pub fn apply(conn: &Connection, p: &Proposal) -> Result<String> {
+    let who = crate::gtd::Who {
+        actor: Some("owner"),
+        surface: Some("entity-audit"),
+    };
     match p.kind.as_str() {
         "retype" => {
             let to = p
                 .payload_str("to_type")
                 .ok_or_else(|| crate::error::Error::Other("no to_type in payload".into()))?;
-            let (was, now, _) = graph::retype_node(conn, &p.subject_id, &to)?;
+            let (was, now, _) = graph::retype_node_by(conn, &p.subject_id, &to, &who)?;
             Ok(format!("{}: {was} → {now}", p.subject_name))
         }
         "rename" => {
@@ -236,7 +240,7 @@ pub fn apply(conn: &Connection, p: &Proposal) -> Result<String> {
             Ok(format!("{} → {}", fix.from, fix.to))
         }
         "merge" => {
-            graph::merge_nodes(conn, &p.subject_id, &p.other_id)?;
+            graph::merge_nodes_by(conn, &p.subject_id, &p.other_id, &who)?;
             crate::rollup::rebuild_person_interactions(conn)?;
             Ok(format!("merged {} into {}", p.other_name, p.subject_name))
         }

@@ -450,7 +450,15 @@ pub fn repair_node_id_payloads(conn: &Connection, dry_run: bool) -> Result<IdPay
                     |r| r.get(0),
                 )?;
                 if !dry_run {
-                    crate::graph::merge_nodes(conn, &real.id, &dup_id)?;
+                    crate::graph::merge_nodes_by(
+                        conn,
+                        &real.id,
+                        &dup_id,
+                        &crate::gtd::Who {
+                            actor: Some("harness"),
+                            surface: Some("repair-node-ids"),
+                        },
+                    )?;
                 }
                 rep.placeholders_merged.push((dup_id, real.id, facts));
             }

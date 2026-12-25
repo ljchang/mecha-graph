@@ -4,6 +4,7 @@
 //! `node_identifier`, and `edges` read through the fact-backed view.
 
 use crate::error::Result;
+use crate::gtd::Who;
 use crate::ids::canonicalize;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -960,6 +961,15 @@ pub fn retype_node(
     node_id: &str,
     node_type: &str,
 ) -> Result<(String, String, Option<serde_json::Value>)> {
+    retype_node_by(conn, node_id, node_type, &Who::default())
+}
+
+pub fn retype_node_by(
+    conn: &Connection,
+    node_id: &str,
+    node_type: &str,
+    who: &Who,
+) -> Result<(String, String, Option<serde_json::Value>)> {
     if !NODE_TYPES.contains(&node_type) {
         return Err(crate::error::Error::Other(format!(
             "node_type '{node_type}' not in closed set {NODE_TYPES:?}"
@@ -1081,6 +1091,7 @@ pub fn retype_node(
             wrote = Some(converted);
             if let Some(pid) = parent_id {
                 crate::gtd::record_detachment(conn, node_id, &pid, "retype_node")?;
+                crate::gtd::record_project_change(conn, node_id, Some(&pid), None, who)?;
             }
             conn.execute(
                 "DELETE FROM task_detail WHERE node_id = ?1",
@@ -1632,6 +1643,10 @@ pub fn get_neighborhood(
 /// A wrong merge silently fuses two people's facts and has no clean undo
 /// (§7), so callers require exact identity or human review.
 pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()> {
+    merge_nodes_by(conn, keep_id, dup_id, &Who::default())
+}
+
+pub fn merge_nodes_by(conn: &Connection, keep_id: &str, dup_id: &str, who: &Who) -> Result<()> {
     if keep_id == dup_id {
         return Err(crate::error::Error::Other(
             "cannot merge a node into itself".into(),
@@ -1654,6 +1669,22 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
             )));
         }
 
+        crate::projects::merge(conn, &keep, dup_id)?;
+        // A duplicate task loses its filing when its board row disappears.
+        let parent: Option<String> = conn
+            .query_row(
+                "SELECT parent_id FROM task_detail WHERE node_id=?1",
+                [dup_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(pid) = parent.as_deref() {
+            crate::gtd::record_project_change(conn, dup_id, Some(pid), None, who)?;
+            if !crate::gtd::is_task(conn, keep_id)? {
+                crate::gtd::record_project_change(conn, keep_id, None, Some(pid), who)?;
+            }
+        }
         // Identifiers & aliases: move, ignoring collisions with keep's own.
         conn.execute(
             "UPDATE OR IGNORE node_identifier SET node_id = ?1 WHERE node_id = ?2",
@@ -1679,12 +1710,7 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
             params![keep_id, dup_id],
         )?;
         // Detail/context rows move only when keep has none.
-        for table in [
-            "task_detail",
-            "project_detail",
-            "goal_detail",
-            "node_context",
-        ] {
+        for table in ["task_detail", "goal_detail", "node_context"] {
             conn.execute(
                 &format!("UPDATE OR IGNORE {table} SET node_id = ?1 WHERE node_id = ?2"),
                 params![keep_id, dup_id],
@@ -1757,12 +1783,9 @@ pub fn merge_nodes(conn: &Connection, keep_id: &str, dup_id: &str) -> Result<()>
         if crate::gtd::NEVER_A_PARENT.contains(&keep.node_type.as_str())
             || crate::gtd::is_task(conn, keep_id)?
         {
-            crate::gtd::detach_tasks_under(conn, dup_id, "merge_nodes")?;
+            crate::gtd::detach_tasks_under_by(conn, dup_id, "merge_nodes", who)?;
         } else {
-            conn.execute(
-                "UPDATE task_detail SET parent_id = ?1 WHERE parent_id = ?2",
-                params![keep_id, dup_id],
-            )?;
+            crate::gtd::move_children(conn, dup_id, Some(keep_id), who)?;
         }
         // Facts between keep and dup became self-loops when the endpoints
         // merged ("X and X frequently co-occur") — meaningless, drop them.

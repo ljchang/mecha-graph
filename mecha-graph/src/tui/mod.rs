@@ -2141,7 +2141,15 @@ fn handle_merge(app: &mut App, key: KeyCode) -> mecha_graph_core::Result<()> {
             if let Some(i) = app.merge.list.selected() {
                 if let Some((a, b, name, proposal)) = app.merge.items.get(i).cloned() {
                     let (keep, dup) = if app.merge.swap { (b, a) } else { (a, b) };
-                    match graph::merge_nodes(&app.conn, &keep, &dup) {
+                    match graph::merge_nodes_by(
+                        &app.conn,
+                        &keep,
+                        &dup,
+                        &gtd::Who {
+                            actor: Some("owner"),
+                            surface: Some("graph-tui"),
+                        },
+                    ) {
                         Ok(()) => {
                             rollup::rebuild_person_interactions(&app.conn)?;
                             // Decide AFTER the merge succeeded: a proposal

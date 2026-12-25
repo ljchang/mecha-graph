@@ -187,6 +187,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_work_events",
         sql: V035_TASK_WORK_EVENTS,
     },
+    Migration {
+        version: 36,
+        name: "owner_projects",
+        sql: V036_OWNER_PROJECTS,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1390,9 +1395,60 @@ ALTER TABLE task_event ADD COLUMN changed_fields TEXT;
 CREATE UNIQUE INDEX idx_task_event_retry ON task_event(event_id);
 "#;
 
+// A listing is an owner decision. Existing graph nodes start unlisted.
+const V036_OWNER_PROJECTS: &str = r#"
+ALTER TABLE project_detail ADD COLUMN listed_at TEXT;
+ALTER TABLE project_detail ADD COLUMN rank INTEGER;
+ALTER TABLE project_detail ADD COLUMN layout TEXT NOT NULL DEFAULT 'list';
+CREATE INDEX idx_project_rank ON project_detail(rank) WHERE listed_at IS NOT NULL;
+CREATE INDEX idx_task_parent ON task_detail(parent_id, status);
+ALTER TABLE task_event ADD COLUMN from_project_id TEXT;
+ALTER TABLE task_event ADD COLUMN to_project_id TEXT;
+
+-- Cover re-ingest as well as retype. Either can change a node's type.
+CREATE TRIGGER listed_container BEFORE UPDATE OF node_type ON nodes
+WHEN NEW.node_type NOT IN ('project','goal','area','topic','org')
+ AND EXISTS (SELECT 1 FROM project_detail WHERE node_id=OLD.id AND listed_at IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a listed project must remain a container');
+END;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v035_projects_and_tasks_are_preserved_without_adopting_or_backfilling() {
+        use crate::{graph, gtd, projects};
+        crate::db::register_vec_extension();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        apply_migrations(&conn, &MIGRATIONS[..35]).unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("petal", "project", "Brass petal")).unwrap();
+        conn.execute("INSERT INTO project_detail(node_id,status,outcome,target_date,completed_at,last_activity_at,review_interval_days)
+            VALUES ('petal','paused','split','','','yesterday',18)",[]).unwrap();
+        let task = gtd::create_task(&conn, "Wind coil", None, None, None).unwrap();
+        conn.execute(
+            "UPDATE task_detail SET parent_id='petal' WHERE node_id=?1",
+            [&task],
+        )
+        .unwrap();
+        let log = gtd::task_events(&conn, None).unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        assert!(projects::list(&conn).unwrap().is_empty());
+        let unchanged: bool = conn.query_row("SELECT status='paused' AND outcome='split' AND target_date='' AND completed_at=''
+            AND last_activity_at='yesterday' AND review_interval_days=18 AND listed_at IS NULL AND rank IS NULL AND layout='list'
+            FROM project_detail WHERE node_id='petal'",[],|r| r.get(0)).unwrap();
+        assert!(unchanged);
+        let row = gtd::get_task(&conn, &task).unwrap().unwrap();
+        assert_eq!(row.project_id.as_deref(), Some("petal"));
+        assert!(!row.project_listed);
+        assert_eq!((row.project_layout, row.project_rank), (None, None));
+        assert_eq!(projects::adopt(&conn, "petal").unwrap().open_tasks, 1);
+        assert_eq!(gtd::task_events(&conn, None).unwrap(), log);
+    }
 
     #[test]
     fn work_events_migrate_without_rewriting_the_v034_log() {

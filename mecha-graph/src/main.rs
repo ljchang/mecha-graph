@@ -2,6 +2,7 @@
 
 mod closure;
 mod holds;
+mod projects;
 mod render;
 mod tui;
 
@@ -34,6 +35,30 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+const CLI_OWNER: gtd::Who<'static> = gtd::Who {
+    actor: Some("owner"),
+    surface: Some("graph-cli"),
+};
+
+#[derive(clap::Args)]
+struct TaskCaller {
+    /// Who made the change.
+    #[arg(long, visible_alias = "who")]
+    actor: Option<String>,
+    /// Where the change was made.
+    #[arg(long, default_value = "graph-cli")]
+    surface: String,
+}
+
+impl TaskCaller {
+    fn who(&self) -> gtd::Who<'_> {
+        gtd::Who {
+            actor: self.actor.as_deref(),
+            surface: Some(&self.surface),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -977,15 +1002,27 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
+    /// List or manage the owner's projects, including archived ones
+    Projects {
+        #[command(subcommand)]
+        action: Option<projects::Action>,
+    },
     /// Capture a task (defaults to inbox)
     TaskCreate {
         name: String,
+        /// Parent container name or id
+        #[arg(long)]
+        project: Option<String>,
+        #[command(flatten)]
+        caller: TaskCaller,
         #[command(flatten)]
         fields: TaskFields,
     },
     /// Edit a task by node id
     TaskUpdate {
         task: String,
+        #[command(flatten)]
+        caller: TaskCaller,
         #[command(flatten)]
         fields: TaskFields,
     },
@@ -1029,8 +1066,10 @@ enum Command {
         /// id; "" clears. Omit to print the current parent and where the
         /// task was filed before any detachment
         project: Option<String>,
+        #[command(flatten)]
+        caller: TaskCaller,
     },
-    /// Print creation and changes to status, notes, now, shape and lane, oldest first. Omit the task for all tasks
+    /// Print creation and changes to project, status, notes, now, shape and lane, oldest first. Omit the task for all tasks
     TaskLog {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: Option<String>,
@@ -2947,7 +2986,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             } else {
                 for e in &events {
                     let mut about = String::new();
-                    for (label, id) in [("item", &e.item_id), ("ask", &e.ask_id)] {
+                    for (label, id) in [("item", &e.item_id), ("ask", &e.ask_id), ("from", &e.from_project_id), ("to", &e.to_project_id)] {
                         if let Some(id) = id {
                             about.push_str(&format!("  {label} {id}"));
                         }
@@ -3002,7 +3041,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             }
         }
-        Command::TaskProject { task, project } => {
+        Command::TaskProject { task, project, caller } => {
             let Some(project) = project else {
                 // The reader for the record the detach writes: the store
                 // remembers, and this is where it says so (found on
@@ -3129,7 +3168,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 return Ok(());
             };
-            let parent = gtd::set_task_project(&conn, &task, &project)?;
+            let parent = gtd::set_task_project_by(&conn, &task, &project, &caller.who())?;
             let t = gtd::get_task(&conn, &task)?
                 .ok_or_else(|| mecha_graph_core::Error::Other(format!("no task {task}")))?;
             // A vouch the writer refused (a slip is a slip whoever vouches)
@@ -3244,14 +3283,15 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             }
         }
-        Command::TaskCreate { name, fields } => {
+        Command::Projects { action } => projects::run(&conn, action, want_json(cli_json, cli_text))?,
+        Command::TaskCreate { name, project, caller, fields } => {
             if let Some(to) = fields.status.as_deref() {
                 require_direct_status(&db_path, None, to)?;
             }
-            let id = gtd::create_task_with_fields(&conn, &name, None, None, None, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            let id = gtd::create_task_with_fields(&conn, &name, None, project.as_deref(), None, fields.fields(), &caller.who())?;
             print_task(&conn, &id, want_json(cli_json, cli_text))?;
         }
-        Command::TaskUpdate { task, fields } => {
+        Command::TaskUpdate { task, fields, caller } => {
             // Keep the read and write together so a concurrent close cannot
             // turn a direct move into an unrecorded reopen.
             let tx = conn.unchecked_transaction()?;
@@ -3260,7 +3300,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                     .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
                 require_direct_status(&db_path, Some(&from.status), to)?;
             }
-            gtd::update_task_fields(&tx, &task, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            gtd::update_task_fields(&tx, &task, fields.fields(), &caller.who())?;
             tx.commit()?;
             print_task(&conn, &task, want_json(cli_json, cli_text))?;
         }
@@ -3407,7 +3447,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         }
 
         Command::Merge { keep, dup } => {
-            graph::merge_nodes(&conn, &keep, &dup)?;
+            graph::merge_nodes_by(&conn, &keep, &dup, &CLI_OWNER)?;
             rollup::rebuild_person_interactions(&conn)?;
             println!("merged {dup} into {keep} (aliases/identifiers/mentions/facts moved, rollup rebuilt)");
         }
@@ -3774,7 +3814,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
 
         Command::Retype { target, node_type } => {
             let id = resolve_one(&conn, &target)?;
-            let (was, now, converted) = graph::retype_node(&conn, &id, &node_type)?;
+            let (was, now, converted) = graph::retype_node_by(&conn, &id, &node_type, &CLI_OWNER)?;
             println!("{id}: {was} → {now}");
             // The one retype that shrinks the board says so: a done task
             // converted to a container had its row removed and, if it was

@@ -640,6 +640,21 @@ as NULL until someone reads the task. A shape of `unknown` means someone
 read it and could not tell what kind of work it needs. Moving a task
 leaves these fields alone.
 
+**Owner projects** (schema 36). Only `project_detail.listed_at IS NOT NULL`
+means the owner listed the node. Graph discovery and the weekly review
+still work with unlisted nodes. A listing uses the same detail row for any
+container type so a goal can keep its goal data and its tasks. The CLI
+owns listing writes. Task readers join the listed parent for rank and
+layout, including on closed tasks. Changing layout never writes task shape.
+Archive extends `status` with `archived` because pausing or finishing work
+has a different meaning. Restore sets `active`.
+
+A listed node must stay a container, even when empty. Retyping between
+containers preserves the listing. A merge transfers the listing to an
+unlisted survivor. When both are listed the survivor keeps its own
+layout, status and listing time and takes the lower rank. Reordering
+checks membership and writes all ranks in the same transaction.
+
 **Every task keeps a log** (`task_event`, schema 31). Creation records
 the initial status. Each move adds a line so time in each status can be
 read from the log. Since schema 33, setting or clearing `now` records
@@ -657,6 +672,12 @@ show unfamiliar words from newer builds as `unknown`.
   A test reads every source file of
   the three crates and counts the SQL that writes a board row, so a new
   writer fails it.
+- **A parent change adds one `project` line** in the same transaction.
+  The `to` word is `applied`, `changed` or `cleared`. Separate
+  `from_project_id` and `to_project_id` fields preserve the original ids
+  across redirects. Creation, direct filing, repair, merge and task
+  conversion use the same writer. A vouch changes no parent. Adoption
+  and rank edits change no task.
 - **Work events are the exception to that first rule** (schema 35).
   `gtd::record_work_event` appends an observation and changes nothing on
   the board: an offer made, shown, taken, declined or expired, a brief
@@ -673,8 +694,10 @@ show unfamiliar words from newer builds as `unknown`.
   the creation or edit savepoint. A task created with notes, a true
   flag, a shape or a lane gets those lines immediately after its creation.
 - **`actor` and `surface` are what the caller said** (`gtd::Who`), stored
-  as given and NULL when the caller said nothing. The CLI task writers
-  use `graph-cli` with no actor. The MCP tools take the words
+  as given and NULL when the caller said nothing, except that project
+  events map absent and unfamiliar actors to `unknown`. The CLI task
+  writers default to `graph-cli` with no actor. Direct merges and retypes
+  record `owner`, and automated repairs record `harness`. The MCP tools take the words
   as optional arguments that their schemas do not list (a schema is what
   a model reads, and these are for the calling program) and fall back to
   `mcp` for the surface; the TUI
@@ -688,8 +711,8 @@ show unfamiliar words from newer builds as `unknown`.
   the task: a task that is retyped or deleted keeps its lines and gets no
   closing one, and a task merged into another keeps its lines under its
   old id, which `node_redirect` maps to the kept node.
-- **Core still knows nothing about any agent.** The words are free labels
-  to it.
+- **Core still knows nothing about any agent.** Project actors use the
+  closed words `owner`, `run`, `harness`, `model` and `unknown`.
 
 **Extraction's holds** (2026-09-28, the owner's choice after a nightly
 extraction undid a model switch). With `[llm] holds_dir =

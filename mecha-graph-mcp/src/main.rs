@@ -243,7 +243,7 @@ fn tool_definitions() -> Value {
         {
             "name": "kg_task_list",
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
-            "description": "The GTD board: every open task, actionable statuses first (working, next, inbox, scheduled, waiting), then by due date. Each task carries its status, notes, now flag, shape, lane, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Use it to answer 'what should I do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
+            "description": "The GTD board: every open task, actionable statuses first (working, next, inbox, scheduled, waiting), then by due date. Each task carries its status, notes, now flag, shape, lane, due/defer dates, parent project (`project` is its name, `project_id` its node id — cite the id), who it is waiting on, the entities it is `about` (each with `name`, `unreviewed` and `evidence_tier`. Flag title-scan guesses with `unreviewed: true`. Direct MCP links start unverified even with `unreviewed: false`), and — when it was captured from something — a `captured_from` pointer at the original (the email that asked, the request, the conversation); plus when it was added (`created_at`) and the owner's manual place in their list (`position`, lower first; null until they place it — it is theirs to set, not a field you can change). Read `project_listed` to see whether the owner listed the parent. Only listed parents supply `project_rank` (lower first) and `project_layout`. Use it to answer 'what should I do next', to check whether something is already tracked before creating it, and to find overdue items (due_at earlier than today). include_closed adds done/dropped history. `entity` narrows to one person, project or topic — pair it with include_closed to answer 'everything, open and finished, involving X'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1317,6 +1317,9 @@ fn task_json(t: &gtd::TaskItem, today: &str) -> Value {
         // The parent's node id beside its name — the pointer a consumer
         // cites (`project:<id>`), where the name is prose.
         "project_id": t.project_id,
+        "project_listed": t.project_listed,
+        "project_rank": t.project_rank,
+        "project_layout": t.project_layout,
         "waiting_on": t.waiting_on, "about": t.about,
         "waiting_on_evidence": t.waiting_on_evidence,
         "previously_waiting_on_evidence": t.previously_waiting_on_evidence,
@@ -1752,11 +1755,11 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
     // task — an open `waiting` task that nobody owes. Two ordering fixes for
     // the same field cancelled each other; the invariant on the writer is
     // what actually holds, and this order is what lets it see the truth.
+    let who = gtd::Who {
+        actor: actor.as_deref(),
+        surface: Some(surface.as_str()),
+    };
     if fields != gtd::TaskFields::default() {
-        let who = gtd::Who {
-            actor: actor.as_deref(),
-            surface: Some(surface.as_str()),
-        };
         // The first writer, and the one place a field can still refuse
         // (`lane: "unknown"` over a lane this build can name).
         gtd::update_task_fields(conn, task, fields, &who).map_err(changed_nothing)?;
@@ -1818,7 +1821,7 @@ fn kg_task_update(conn: &Connection, args: &Value) -> mecha_graph_core::Result<V
             // project is right" acknowledgement, over this surface too.
             gtd::mark_detachment_reviewed(conn, task)?;
         }
-        gtd::set_task_parent_id(conn, task, parent.as_deref())?;
+        gtd::set_task_parent_id_by(conn, task, parent.as_deref(), &who)?;
     }
 
     // `task_json`, not a second literal. The reason this response echoes
@@ -2335,6 +2338,123 @@ mod tests {
 
     /// The words are for the calling program, so the schema a model reads
     /// does not offer them.
+    #[test]
+    fn all_tools_leave_owner_listings_untouched_even_with_extra_arguments() {
+        use mecha_graph_core::projects;
+        let conn = open_memory().unwrap();
+        for id in ["spool", "pin"] {
+            upsert_node(
+                &conn,
+                &Node::new(id, "project", &format!("Paper wheel {id}")),
+            )
+            .unwrap();
+        }
+        projects::adopt(&conn, "spool").unwrap();
+        projects::set_layout(&conn, "spool", "checklist").unwrap();
+        let task = gtd::create_task(&conn, "Trim thread", None, Some("spool"), None).unwrap();
+        let snapshot = || {
+            conn.query_row("SELECT json_group_array(json_array(node_id,listed_at,rank,layout,status)) FROM project_detail",[],|r|r.get::<_,String>(0)).unwrap()
+        };
+        let before = snapshot();
+        let candidate = kg_upsert(
+            &conn,
+            &json!({"subject":"Paper wheel pin","statement":"Pin turns."}),
+        )
+        .unwrap();
+        let embedder = embed::Embedder::default();
+        for tool in tool_definitions().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let mut args = match name {
+                "kg_search" => json!({"query":"Paper wheel","as_of":"2026-10-01"}),
+                "kg_entity" => json!({"name_or_id":"spool"}),
+                "kg_timeline" => json!({"entity":"spool"}),
+                "kg_notes" | "kg_pending" | "kg_shadow_queue" | "kg_task_list" => json!({}),
+                "kg_upsert" => {
+                    json!({"kind":"fact","subject":"Paper wheel spool","statement":"Spool turns."})
+                }
+                "kg_related" => json!({"id":"spool"}),
+                "kg_verify" => json!({"node":"spool"}),
+                "kg_verdict" => {
+                    json!({"candidate_id":candidate["candidate_id"],"mechanism":"test","verdict":"accept"})
+                }
+                "kg_task_create" => json!({"name":"Cut cord","project":"pin","actor":"model"}),
+                "kg_task_update" => {
+                    json!({"task":task,"project":"pin","actor":"run","surface":"web"})
+                }
+                _ => panic!("exercise new tool {name}"),
+            };
+            for key in [
+                "rank",
+                "layout",
+                "listed_at",
+                "project_rank",
+                "project_layout",
+                "project_listed",
+            ] {
+                assert!(tool["inputSchema"]["properties"].get(key).is_none());
+            }
+            for (key, value) in [
+                ("rank", json!(99)),
+                ("layout", json!("list")),
+                ("listed_at", json!("now")),
+                ("project_rank", json!(99)),
+                ("project_layout", json!("list")),
+                ("project_listed", json!(true)),
+                ("node_id", json!("spool")),
+                ("archive", json!(true)),
+            ] {
+                args[key] = value;
+            }
+            let out =
+                handle_tool_call(&conn, &embedder, &json!({"name":name,"arguments":args})).unwrap();
+            assert_eq!(out["isError"], false, "{name} {out}");
+            assert_eq!(snapshot(), before, "{name}");
+        }
+        let log = gtd::task_events(&conn, None).unwrap();
+        let projects: Vec<_> = log
+            .iter()
+            .filter(|e| e.kind == "project")
+            .map(|e| (e.to.as_str(), e.actor.as_deref(), e.surface.as_deref()))
+            .collect();
+        assert_eq!(
+            &projects[1..],
+            &[
+                ("applied", Some("model"), Some("mcp")),
+                ("changed", Some("run"), Some("web"))
+            ]
+        );
+    }
+
+    #[test]
+    fn board_and_echo_read_rank_only_for_listed_parents() {
+        use mecha_graph_core::projects;
+        let conn = open_memory().unwrap();
+        upsert_node(&conn, &Node::new("coil", "area", "Green spindle")).unwrap();
+        let made = kg_task_create(&conn, &json!({"name":"Test coil","project":"coil"})).unwrap();
+        assert_eq!(made["task"]["project_listed"], false);
+        assert_eq!(made["task"]["project_id"], "coil");
+        assert_eq!(made["task"]["project_rank"], Value::Null);
+        projects::adopt(&conn, "coil").unwrap();
+        projects::set_layout(&conn, "coil", "checklist").unwrap();
+        let list = kg_task_list(&conn, &json!({})).unwrap();
+        let row = &list["items"][0];
+        assert_eq!(row["project_listed"], true);
+        assert_eq!(row["project_rank"], 1);
+        assert_eq!(row["project_layout"], "checklist");
+        let edit = kg_task_update(
+            &conn,
+            &json!({"task":made["id"],"project":"","actor":"owner","surface":"web"}),
+        )
+        .unwrap();
+        assert_eq!(edit["task"]["project_listed"], false);
+        assert_eq!(edit["task"]["project_layout"], Value::Null);
+        let e = gtd::task_events(&conn, None).unwrap().pop().unwrap();
+        assert_eq!(
+            (e.to.as_str(), e.actor.as_deref(), e.surface.as_deref()),
+            ("cleared", Some("owner"), Some("web"))
+        );
+    }
+
     #[test]
     fn the_task_tools_do_not_offer_a_model_the_log_words() {
         let listed = tool_definitions().to_string();
