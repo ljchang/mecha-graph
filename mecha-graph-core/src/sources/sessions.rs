@@ -443,13 +443,13 @@ mod tests {
         let jsonl = concat!(
             r#"{"type":"mode","mode":"normal","sessionId":"abc"}"#,
             "\n",
-            r#"{"type":"user","cwd":"__HOME__","timestamp":"2026-08-01T10:00:00.000Z","message":{"role":"user","content":"help me fix the flowmail search bug"}}"#,
+            r#"{"type":"user","cwd":"__HOME__","timestamp":"2026-08-01T10:00:00.000Z","message":{"role":"user","content":"help me fix the tin-gimbal search bug"}}"#,
             "\n",
-            r#"{"type":"assistant","timestamp":"2026-08-01T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"__HOME__/Github/flowmail/src-tauri/src/db/search.rs"}}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-08-01T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"__HOME__/Github/tin-gimbal/src-tauri/src/db/search.rs"}}]}}"#,
             "\n",
         )
         .replace("__HOME__", home);
-        std::fs::write(proj.join("sess-1.jsonl"), jsonl).unwrap();
+        std::fs::write(proj.join("sess-1.jsonl"), &jsonl).unwrap();
 
         std::env::set_var("HOME", home);
         let src = ClaudeSource::new(dir.path());
@@ -458,23 +458,50 @@ mod tests {
         let ep = &eps[0];
         assert_eq!(ep.source_id, "sess-1");
         assert_eq!(ep.occurred_at, "2026-08-01 10:00:00");
-        assert!(ep.body.contains("flowmail search bug"));
+        assert!(ep.body.contains("tin-gimbal search bug"));
 
         let links = src.deterministic_links(ep);
-        assert_eq!(links.len(), 1, "Edit path → flowmail project link");
+        assert_eq!(links.len(), 1, "Edit path → tin-gimbal project link");
 
         // Through the driver: project node + identifier + mention.
         let conn = open_memory().unwrap();
         let report = crate::sources::ingest(&conn, &src, None).unwrap();
         assert_eq!(report.inserted, 1);
-        let project =
-            crate::graph::get_node_by_identifier(&conn, "path", &format!("{home}/Github/flowmail"))
-                .unwrap()
-                .expect("project node created");
+        let project = crate::graph::get_node_by_identifier(
+            &conn,
+            "path",
+            &format!("{home}/Github/tin-gimbal"),
+        )
+        .unwrap()
+        .expect("project node created");
         assert_eq!(project.node_type, "project");
-        assert_eq!(project.name, "flowmail");
+        assert_eq!(project.name, "tin-gimbal");
         let eps = crate::episode::episodes_for_node(&conn, &project.id, 10).unwrap();
         assert_eq!(eps.len(), 1);
+        assert!(crate::projects::list(&conn).unwrap().is_empty());
+        crate::projects::adopt(&conn, &project.id).unwrap();
+        crate::projects::set_layout(&conn, &project.id, "checklist").unwrap();
+        crate::projects::rename(&conn, &project.id, "Turnip dial").unwrap();
+        crate::graph::retype_node(&conn, &project.id, "goal").unwrap();
+        let expected = crate::projects::list(&conn).unwrap();
+        // Force a deterministic id conflict, as on a restored store
+        // whose path identifier is missing. A lookup would skip upsert.
+        conn.execute(
+            "DELETE FROM node_identifier WHERE kind='path' AND node_id=?1",
+            [&project.id],
+        )
+        .unwrap();
+        crate::graph::remove_alias(&conn, &project.id, "tin-gimbal").unwrap();
+        std::fs::write(proj.join("sess-2.jsonl"), jsonl.replace("abc", "def")).unwrap();
+        assert_eq!(
+            crate::sources::ingest(&conn, &src, None).unwrap().inserted,
+            1
+        );
+        assert_eq!(crate::projects::list(&conn).unwrap(), expected);
+        assert_eq!(
+            crate::gtd::resolve_parent(&conn, "tin-gimbal").unwrap().id,
+            project.id
+        );
     }
 
     /// A session still open when a later one starts must be re-fetched as it

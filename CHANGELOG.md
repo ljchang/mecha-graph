@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Activity orders owner projects around explicit pins (schema 37).
+  `projects pin` moves one row and `projects unpin` releases it. Boards
+  include the resulting project position. Re-ingest preserves an owner's
+  name and type, automatic repair skips listed duplicates and automatic
+  labels respect the owner's previous removals.
+- Someday (schema 37). Preview idle tasks with `task-park-candidates`,
+  guard `task-park` with the last activity and return work with
+  `task-bring-back` or an owner status change. Parking has its own log
+  lines and board filter. MCP can include parked tasks in reads.
+
+- Owner projects (schema 36). `projects` creates or adopts containers,
+  ranks them, chooses list or checklist layout and archives or restores
+  them. Existing graph nodes start unlisted. The CLI and MCP boards
+  expose inherited rank and layout. Task filing changes log the parent
+  ids, actor and surface. `task-create` accepts `--project`, and
+  `task-create`, `task-update` and `task-project` accept caller labels.
+
 - The task log can record offers, proposed and approved briefs, and
   questions raised and answered (schema 35). Approval records which
   fields changed. The log holds no message or brief text.

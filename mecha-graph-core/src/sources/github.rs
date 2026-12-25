@@ -597,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn repo_ingest_neither_lists_nor_reorders_projects() {
+        use crate::projects;
+        let conn = open_memory().unwrap();
+        let first = resolve_repo_project(&conn, "cog-den/tin-spoke").unwrap();
+        assert!(projects::list(&conn).unwrap().is_empty());
+        projects::adopt(&conn, &first).unwrap();
+        let expected = projects::set_layout(&conn, &first, "checklist").unwrap();
+        assert_eq!(
+            resolve_repo_project(&conn, "cog-den/tin-spoke").unwrap(),
+            first
+        );
+        resolve_repo_project(&conn, "cog-den/cloth-spring").unwrap();
+        assert_eq!(projects::list(&conn).unwrap(), [expected]);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM project_detail", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn test_repo_bridges_to_sessions_project_only_when_unique() {
         let conn = open_memory().unwrap();
         // Sessions source already created a project for the local clone.

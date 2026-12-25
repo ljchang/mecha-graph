@@ -97,14 +97,72 @@ contradictions and near-duplicates, and unresolvable subjects.
 | `owner <name\|email>` | Declare who "I" is, so self-references resolve. |
 | `reflect-process` | Promote structured notes (`Type: #person/#company/#book…`) to entities with identifiers and facts. Nightly runs this after source sync. |
 
+## Owner projects
+
+Every command accepts `--json`. A graph node becomes an owner's project
+only through `projects create` or `projects adopt`. A task can still have
+an unlisted parent.
+
+| Command | Result |
+|---|---|
+| `projects [list]` | All listings in display order, including archived ones. Each row gives `node_id`, `name`, `node_type`, `listed_at`, `last_activity_at`, `rank`, `position`, `layout`, `status` and `open_tasks`. The count excludes done, dropped and parked tasks. |
+| `projects suggest <name>` | Up to ten matching containers, exact matches first. Each match gives `node_id`, `name`, `node_type` and `listed`. |
+| `projects create <name> [--insist]` | Create an unpinned project and return its row. An exact name, alias or identifier hit returns `{"matches":[...]}` without writing, even for a non-container. Use `adopt` for a container or `--insist` to make a separate node. |
+| `projects adopt <id>` | List a project, goal, area, topic or org by node id. Keeps the type and all tasks. Repeating it returns the same listing. |
+| `projects rename <id> <name>` | Rename the graph node and retain its previous name as an alias. |
+| `projects pin <id> <position>` | Drag one listing to a one-based position in the full list. Only the dragged row gains a pin. Dropping onto a pin exchanges their positions. |
+| `projects unpin <id>` | Release the pin and return the listing to activity order. |
+| `projects set-layout <id> <layout>` | Choose `list` (default) or `checklist`. Each checklist entry is an ordinary task. |
+| `projects archive <id>` / `projects restore <id>` | Archive or reactivate the project. Rank, layout, tasks and history stay in place. |
+
+Single-project edits return the resulting project row. A non-null `rank`
+reserves a slot. Projects with `rank: null` fill the gaps, newest activity
+first. `position` is the resulting one-based place. For example, a pin
+at 2 leaves the first slot for the most recently active unpinned project.
+After a merge, pins beyond the end fit at the tail in rank order.
+
+Use `project_id`
+on a task to select its main parent. `tasks --json` and `kg_task_list`
+keep `project` and `project_id` for any parent and add `project_listed`,
+`project_rank`, `project_position` and `project_layout`. An unlisted or
+absent parent gives `false` and three nulls. Archived projects still
+count as listed. `repair-node-ids [--dry-run]` (also `repair-id-payloads`)
+reports skipped pairs in `listed_skipped` as [duplicate id, survivor id]
+when the duplicate is listed. Only an owner merge can move its listing.
+
 ## Tasks
 
 | Command | What it does |
 |---|---|
 | `gtd` | Weekly review of stalled projects, waiting-on claims, inbox tasks and goals without projects. |
-| `tasks` | List open tasks, including `working` and `next`. Narrow with `--entity`, `--status working,next`, `--now` or `--now=false`. Add `--all` to include closed tasks. |
-| `task-create <name>` | Capture a task. Defaults to `inbox`, no notes, no shape or lane and an unset flag. Accepts `--status`, `--notes`, `--now`, `--shape` and `--lane`. |
-| `task-update <task>` | Change the supplied fields by task id using the same flags as `task-create`. Use `--notes ""` to clear notes and `--now=false` to clear the flag. |
+| `tasks` | List open tasks, including `working` and `next`. Narrow with `--entity`, `--status working,next`, `--now` or `--now=false`. Add `--all` to include closed tasks and `--include-parked` to include Someday. These flags are independent. |
+| `task-park-candidates --now <ISO-date-or-timestamp> [--days <n>]` | Preview eligible tasks as `node_id` and `last_activity_at`, oldest first. Defaults to 60 days. |
+| `task-park <task> --last-activity-at <timestamp>` | Pass the exact activity value from the preview or board. The write fails for a stale value, or a task that is waiting, closed or already parked. |
+| `task-bring-back <task>` | Clear the Someday mark, restarting the idle period. Repeating this on an active task does nothing. |
+| `task-create <name> [--project <parent>]` | Capture a task. Defaults to `inbox`, no notes, no shape or lane and an unset flag. Accepts `--status`, `--notes`, `--now`, `--shape` and `--lane`. |
+| `task-update <task>` | Change the supplied fields by task id using the same field flags as `task-create` except `--project`. Use `--notes ""` to clear notes and `--now=false` to clear the flag. |
+
+The preview selects open, unparked tasks idle for at least the requested
+interval, with no future due or defer date, live waiting-on link, now flag
+or numeric task position. The harness checks runs and asks before parking.
+Parking preserves status. Board rows include `last_activity_at`, `parked_at`
+and `parked_by`. A return clears both parking fields. Any owner status
+change also returns the task, and anyone else's is refused while it is
+parked. A wait, a due or defer date, or the now flag returns it whoever sets
+it. Each transition writes a `someday` line
+between `active` and `parked`, separate from any `status` line.
+
+`task-create`, `task-update`, `task-project`, `task-park` and `task-bring-back`
+accept `--actor` (alias `--who`) and `--surface`. The surface defaults to
+`graph-cli`. Filing, parking, returning and changing a parked task's status
+directly default to `owner`; a project given to `task-create` is logged as
+`unknown` unless `--actor` says who. Automated callers should pass their actor. A
+`project` log line records `applied`, `changed` or `cleared` in `to`,
+with `from_project_id` and `to_project_id` when present. Its actor is
+`owner`, `run`, `harness`, `model` or `unknown` for an absent or
+unrecognized claim. Repeating the current filing adds no line.
+A project cleared or replaced by the owner cannot be reapplied by the
+harness, a model or an MCP call. The owner can reapply it by id or name.
 
 `--shape` describes the work. Choose `list-item`, `reach-someone`,
 `assemble-and-draft`, `look-up`, `decide`, `wait-for`, `owner-only` or
@@ -115,7 +173,9 @@ with `null` for each unset field.
 
 The board order is `working`, `next`, `inbox`, `scheduled`, `waiting`,
 `done`, `dropped`. The MCP equivalents are `kg_task_list` (optional
-`statuses` array and `now` boolean), `kg_task_create` and `kg_task_update`.
+`statuses` array, `now` and `include_parked` booleans), `kg_task_create`
+and `kg_task_update`. MCP cannot pin, unpin, park, return or change the
+status of a parked task.
 An empty `statuses` array leaves the board unfiltered by status. Both
 writers return the row under `task`. A JSON `null` for `notes`, `now`, `shape` or `lane`
 acts like an omitted field. Use `notes: ""` to clear the text and
@@ -143,8 +203,8 @@ See docs/ARCHITECTURE.md, "Boundaries".
 | `recompute-confidence` | Re-derive stored confidence from the observation history. The command does not backfill historical `observation_count` values on existing rows. |
 | `invalidate-phantoms` | One-shot repair: retract co-occurrence beliefs with zero remaining support. |
 | `repair-parents` | Survey tasks filed under a node that is never a parent (a person, the agent, a place, another task, a parent whose row is gone), marking a filing under a place or an event *plausible*, and list tasks detached earlier and not re-filed. `--apply` detaches the slips, recording where each was on the task node, and keeps the plausible ones unless `--include-plausible`; `task-project <task> <its parent's id>` marks a plausible filing as meant and takes it off the survey. Nightly as a survey; `stats` alerts on the slips. |
-| `task-project <task> [<parent>]` | Re-file a task under a container by name or node id, clear its parent with `""`, or with no parent print where it is filed and every detachment recorded on it. |
-| `task-log [task]` | Print creation and changes to status, notes, the now flag, shape and lane, in the order recorded, with the caller's actor and surface labels. The time on an offer, brief or ask is when it happened, which a late retry can put before the line above it. Shape and lane changes show the old and new words. Offers, briefs and asks show their item, their ask and the fields the owner changed. Note, message and brief text stay out of the log. Omit the id for all tasks. `--json` gives the same rows and adds each event's own id. Tasks predating the log have no lines until a tracked field changes. An unknown id with no lines is an error. |
+| `task-project <task> [<parent>] [--actor <word>] [--surface <word>]` | Re-file a task under a container by name or node id, clear its parent with `""`, or with no parent print where it is filed and every detachment recorded on it. |
+| `task-log [task]` | Print creation and changes to project, status, notes, the now flag, shape and lane, in the order recorded, with the caller's actor and surface labels. The time on an offer, brief or ask is when it happened, which a late retry can put before the line above it. Shape and lane changes show the old and new words. Offers, briefs and asks show their item, their ask and the fields the owner changed. Note, message and brief text stay out of the log. Omit the id for all tasks. `--json` gives the same rows and adds each event's own id. Tasks predating the log have no lines until a tracked field changes. An unknown id with no lines is an error. |
 | `task-position <task> [position]` / `--clear` | Place a task in the owner's manual order (any finite number, lower first); with no position, print where it is; `--clear` takes it back out. Owner-only: a board drag calls it, and `kg_task_create` / `kg_task_update` refuse a `position` (a `null` reads as absent), so no model rearranges the list. `kg_task_list` reports `position` (null when unplaced) and `created_at` on every task. |
 | `backfill-derivation` | Retrofit provenance onto derived facts written before derived-fact provenance existed. |
 | `tombstone` | Deletion tombstones — what re-ingest is blocked from resurrecting; `tombstone rm` lifts one. |

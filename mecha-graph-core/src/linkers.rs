@@ -371,6 +371,8 @@ pub struct IdPayloadRepair {
     /// (found on review); `mecha-graph task-project` or a rename is the
     /// remedy, by hand.
     pub placeholders_skipped: Vec<String>,
+    /// Listed placeholder and target ids. Only the owner can merge them.
+    pub listed_skipped: Vec<(String, String)>,
     /// `(placeholder id, the node it was standing in for, facts moved)`.
     ///
     /// The third number is the one to read before running this. A placeholder
@@ -434,6 +436,11 @@ pub fn repair_node_id_payloads(conn: &Connection, dry_run: bool) -> Result<IdPay
         // Probed before the match rather than inside a guard, so the one
         // fallible read here is visibly a read and not a branch condition
         // (found on review).
+        let dup_listed = crate::projects::listed(conn, &dup_id)?;
+        if dup_listed {
+            rep.listed_skipped.push((dup_id, names_id));
+            continue;
+        }
         let dup_is_task = crate::gtd::is_task(conn, &dup_id)?;
         match crate::graph::get_node(conn, &names_id)? {
             // The same predicate `merge_nodes` refuses on — the kept node's
@@ -450,7 +457,15 @@ pub fn repair_node_id_payloads(conn: &Connection, dry_run: bool) -> Result<IdPay
                     |r| r.get(0),
                 )?;
                 if !dry_run {
-                    crate::graph::merge_nodes(conn, &real.id, &dup_id)?;
+                    crate::graph::merge_nodes_by(
+                        conn,
+                        &real.id,
+                        &dup_id,
+                        &crate::gtd::Who {
+                            actor: Some("harness"),
+                            surface: Some("repair-node-ids"),
+                        },
+                    )?;
                 }
                 rep.placeholders_merged.push((dup_id, real.id, facts));
             }

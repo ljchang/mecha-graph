@@ -6,7 +6,7 @@ fn cli(home: &Path, args: &[&str]) -> Result<Value, String> {
     let out = Command::new(env!("CARGO_BIN_EXE_mecha-graph"))
         .env("HOME", home)
         .env_remove("MECHA_GRAPH_CONFIG")
-        .env_remove("MECHA_GRAPH_DB")
+        .env("MECHA_GRAPH_DB", home.join(".mecha-graph/graph.db"))
         .arg("--json")
         .args(args)
         .output()
@@ -139,4 +139,125 @@ fn unreadable_config_blocks_cli_verdicts_but_allows_open_moves() {
     let err = run(&["task-update", id, "--status", "done"]).unwrap_err();
     assert!(err.contains("config unreadable"), "{err}");
     assert_eq!(run(&["tasks"]).unwrap(), json!([moved]));
+}
+
+#[test]
+fn projects_and_task_filing_on_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(dir.path(), args).unwrap();
+    let p = run(&["projects", "create", "Violet bobbin"]);
+    let id = p["node_id"].as_str().unwrap();
+    assert!(p["rank"].is_null());
+    assert_eq!(
+        run(&["projects", "create", "violet bobbin"])["matches"][0]["node_id"],
+        id
+    );
+    assert_eq!(run(&["projects", "suggest", "bob"])[0]["node_id"], id);
+    assert_eq!(run(&["projects", "adopt", id]), p);
+    run(&["projects", "rename", id, "Violet shuttle"]);
+    run(&["projects", "set-layout", id, "checklist"]);
+    let task = run(&[
+        "task-create",
+        "Stamp blanks",
+        "--project",
+        id,
+        "--actor",
+        "run",
+        "--surface",
+        "board",
+    ]);
+    let t = task["node_id"].as_str().unwrap();
+    assert_eq!(task["project"], "Violet shuttle");
+    assert_eq!(task["project_listed"], true);
+    assert_eq!(task["project_layout"], "checklist");
+    assert_eq!(run(&["projects"])[0]["open_tasks"], 1);
+    assert_eq!(run(&["projects", "archive", id])["status"], "archived");
+    assert_eq!(run(&["tasks"])[0], task);
+    assert_eq!(run(&["projects", "restore", id])["status"], "active");
+    let other = run(&["projects", "create", "Violet shuttle", "--insist"]);
+    let second = other["node_id"].as_str().unwrap();
+    assert!(cli(dir.path(), &["projects", "pin", second, "3"]).is_err());
+    assert_eq!(run(&["projects", "pin", second, "1"])["rank"], 1);
+    assert_eq!(run(&["tasks"])[0]["project_position"], 2);
+    assert!(run(&["tasks"])[0]["project_rank"].is_null());
+    assert!(run(&["projects", "unpin", second])["rank"].is_null());
+    run(&[
+        "task-project",
+        t,
+        second,
+        "--who",
+        "owner",
+        "--surface",
+        "web",
+    ]);
+    run(&[
+        "task-project",
+        t,
+        "",
+        "--actor",
+        "harness",
+        "--surface",
+        "board",
+    ]);
+    assert!(cli(dir.path(), &["task-project", t, id, "--actor", "harness"]).is_err());
+    let log = run(&["task-log", t]);
+    assert_eq!(log.as_array().unwrap().len(), 4);
+    assert_eq!(log[1]["actor"], "run");
+    assert_eq!(log[2]["actor"], "owner");
+    assert_eq!(log[2]["surface"], "web");
+    assert_eq!(log[2]["from_project_id"], id);
+    assert_eq!(log[2]["to_project_id"], second);
+    assert_eq!(log[3]["actor"], "harness");
+    assert_eq!(log[3]["to"], "cleared");
+}
+
+#[test]
+fn someday_preview_guard_and_return_on_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cli(dir.path(), args).unwrap();
+    let row = run(&["task-create", "Check reed"]);
+    let t = row["node_id"].as_str().unwrap();
+    let candidates = run(&[
+        "task-park-candidates",
+        "--days",
+        "60",
+        "--now",
+        "2100-01-01T00:00:00Z",
+    ]);
+    assert_eq!(candidates[0]["node_id"], t);
+    let activity = candidates[0]["last_activity_at"].as_str().unwrap();
+    let park = |stamp: &str| {
+        run(&[
+            "task-park",
+            t,
+            "--last-activity-at",
+            stamp,
+            "--actor",
+            "harness",
+            "--surface",
+            "sweep",
+        ])
+    };
+    let parked = park(activity);
+    assert_eq!(parked["parked_by"], "harness");
+    assert_eq!(parked["status"], "inbox");
+    assert_eq!(run(&["tasks", "--all"]), json!([]));
+    assert_eq!(run(&["tasks", "--include-parked"])[0], parked);
+    let back = run(&["task-bring-back", t, "--who", "owner", "--surface", "web"]);
+    assert!(back["parked_at"].is_null());
+    assert!(cli(
+        dir.path(),
+        &["task-park", t, "--last-activity-at", activity]
+    )
+    .is_err());
+    park(back["last_activity_at"].as_str().unwrap());
+    let next = run(&["task-update", t, "--status", "working"]);
+    assert!(next["parked_at"].is_null());
+    assert_eq!(run(&["tasks"])[0], next);
+    let log = run(&["task-log", t]);
+    assert_eq!(log[1]["kind"], "someday");
+    assert_eq!(log[1]["surface"], "sweep");
+    assert_eq!(log[2]["actor"], "owner");
+    assert_eq!(log[4]["kind"], "status");
+    assert_eq!(log[5]["to"], "active");
 }

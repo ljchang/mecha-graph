@@ -2,6 +2,7 @@
 
 mod closure;
 mod holds;
+mod projects;
 mod render;
 mod tui;
 
@@ -34,6 +35,86 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+const CLI_OWNER: gtd::Who<'static> = gtd::Who {
+    actor: Some("owner"),
+    surface: Some("graph-cli"),
+};
+
+#[derive(clap::Args)]
+struct TaskCaller {
+    /// Who made the change.
+    #[arg(long, visible_alias = "who")]
+    actor: Option<String>,
+    /// Where the change was made.
+    #[arg(long, default_value = "graph-cli")]
+    surface: String,
+}
+
+impl TaskCaller {
+    fn direct(&self) -> gtd::Who<'_> {
+        gtd::Who {
+            actor: Some(self.actor.as_deref().unwrap_or("owner")),
+            ..self.who()
+        }
+    }
+
+    fn who(&self) -> gtd::Who<'_> {
+        gtd::Who {
+            actor: self.actor.as_deref(),
+            surface: Some(&self.surface),
+        }
+    }
+}
+
+// Keep board arguments in separate parsers. One generated function for
+// every CLI flag overflows the debug test thread's stack.
+#[derive(clap::Args)]
+struct ParkCandidates {
+    #[arg(long, default_value_t = 60)]
+    days: u32,
+    /// UTC day or ISO timestamp used for the sweep
+    #[arg(long)]
+    now: String,
+}
+
+#[derive(clap::Args)]
+struct ParkTask {
+    task: String,
+    #[arg(long, visible_alias = "if-last-activity")]
+    last_activity_at: String,
+    #[command(flatten)]
+    caller: TaskCaller,
+}
+
+#[derive(clap::Args)]
+struct BringBackTask {
+    task: String,
+    #[command(flatten)]
+    caller: TaskCaller,
+}
+
+#[derive(clap::Args)]
+struct BoardFilters {
+    /// Include Someday, independently of --all
+    #[arg(long)]
+    include_parked: bool,
+    /// Narrow to these statuses (repeat or comma-separate). Closed tasks still need --all.
+    #[arg(long = "status", value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_STATUSES.iter().copied()))]
+    statuses: Vec<String>,
+    /// Only flagged tasks, or --now=false for unflagged tasks.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    now: Option<bool>,
+    /// Include done/dropped
+    #[arg(long)]
+    all: bool,
+    /// Only tasks associated with this person, project or topic. Unions
+    /// `about`, `waiting_on` and `assigned_to`, plus tasks whose parent
+    /// project is this node. Pair with --all for everything, open and
+    /// finished, involving them.
+    #[arg(long)]
+    entity: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -88,9 +169,13 @@ fn require_direct_status(
 }
 
 fn task_labels(t: &gtd::TaskItem) -> impl Iterator<Item = String> + '_ {
-    [("shape", &t.shape), ("lane", &t.lane)]
-        .into_iter()
-        .filter_map(|(field, value)| value.as_ref().map(|word| format!("{field}={word}")))
+    [
+        ("shape", &t.shape),
+        ("lane", &t.lane),
+        ("parked", &t.parked_at),
+    ]
+    .into_iter()
+    .filter_map(|(field, value)| value.as_ref().map(|word| format!("{field}={word}")))
 }
 
 fn print_task(
@@ -761,6 +846,7 @@ enum Command {
     /// accepted (`cannot resolve subject 'topic-…'`) and `--create-subjects`
     /// minted placeholder nodes whose display name is another node's id.
     /// Merges the placeholders away and rewrites pending payloads to names.
+    #[command(visible_alias = "repair-node-ids")]
     RepairIdPayloads {
         /// Report without writing
         #[arg(long)]
@@ -977,9 +1063,19 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
+    /// List or manage the owner's projects, including archived ones
+    Projects {
+        #[command(subcommand)]
+        action: Option<projects::Action>,
+    },
     /// Capture a task (defaults to inbox)
     TaskCreate {
         name: String,
+        /// Parent container name or id
+        #[arg(long)]
+        project: Option<String>,
+        #[command(flatten)]
+        caller: TaskCaller,
         #[command(flatten)]
         fields: TaskFields,
     },
@@ -987,26 +1083,18 @@ enum Command {
     TaskUpdate {
         task: String,
         #[command(flatten)]
+        caller: TaskCaller,
+        #[command(flatten)]
         fields: TaskFields,
     },
+    /// Preview open, idle tasks eligible for Someday, without changing them
+    TaskParkCandidates(ParkCandidates),
+    /// Park an open task if its last activity still matches the board
+    TaskPark(ParkTask),
+    /// Return a task from Someday without changing its status
+    TaskBringBack(BringBackTask),
     /// List tasks (GTD board); interactive status cycling lives in `mecha-graph tui`
-    Tasks {
-        /// Narrow to these statuses (repeat or comma-separate). Closed tasks still need --all.
-        #[arg(long = "status", value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(gtd::TASK_STATUSES.iter().copied()))]
-        statuses: Vec<String>,
-        /// Only flagged tasks, or --now=false for unflagged tasks.
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        now: Option<bool>,
-        /// Include done/dropped
-        #[arg(long)]
-        all: bool,
-        /// Only tasks associated with this person, project or topic. Unions
-        /// `about`, `waiting_on` and `assigned_to`, plus tasks whose parent
-        /// project is this node. Pair with --all for everything, open and
-        /// finished, involving them.
-        #[arg(long)]
-        entity: Option<String>,
-    },
+    Tasks(BoardFilters),
     /// File or unfile a task under a person, project or topic — the direct
     /// correction channel for what `scan-tasks` proposes
     TaskAbout {
@@ -1029,8 +1117,10 @@ enum Command {
         /// id; "" clears. Omit to print the current parent and where the
         /// task was filed before any detachment
         project: Option<String>,
+        #[command(flatten)]
+        caller: TaskCaller,
     },
-    /// Print creation and changes to status, notes, now, shape and lane, oldest first. Omit the task for all tasks
+    /// Print creation and changes to Someday, project, status, notes, now, shape and lane, oldest first. Omit the task for all tasks
     TaskLog {
         /// The task's node id, e.g. 'task-1a2b3c4d'
         task: Option<String>,
@@ -2947,7 +3037,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
             } else {
                 for e in &events {
                     let mut about = String::new();
-                    for (label, id) in [("item", &e.item_id), ("ask", &e.ask_id)] {
+                    for (label, id) in [("item", &e.item_id), ("ask", &e.ask_id), ("from", &e.from_project_id), ("to", &e.to_project_id)] {
                         if let Some(id) = id {
                             about.push_str(&format!("  {label} {id}"));
                         }
@@ -3002,7 +3092,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             }
         }
-        Command::TaskProject { task, project } => {
+        Command::TaskProject { task, project, caller } => {
             let Some(project) = project else {
                 // The reader for the record the detach writes: the store
                 // remembers, and this is where it says so (found on
@@ -3129,7 +3219,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
                 return Ok(());
             };
-            let parent = gtd::set_task_project(&conn, &task, &project)?;
+            let parent = gtd::set_task_project_by(&conn, &task, &project, &caller.direct())?;
             let t = gtd::get_task(&conn, &task)?
                 .ok_or_else(|| mecha_graph_core::Error::Other(format!("no task {task}")))?;
             // A vouch the writer refused (a slip is a slip whoever vouches)
@@ -3244,27 +3334,50 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 }
             }
         }
-        Command::TaskCreate { name, fields } => {
+        Command::Projects { action } => projects::run(&conn, action, want_json(cli_json, cli_text))?,
+        Command::TaskCreate { name, project, caller, fields } => {
             if let Some(to) = fields.status.as_deref() {
                 require_direct_status(&db_path, None, to)?;
             }
-            let id = gtd::create_task_with_fields(&conn, &name, None, None, None, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            let id = gtd::create_task_with_fields(&conn, &name, None, project.as_deref(), None, fields.fields(), &caller.who())?;
             print_task(&conn, &id, want_json(cli_json, cli_text))?;
         }
-        Command::TaskUpdate { task, fields } => {
+        Command::TaskUpdate { task, fields, caller } => {
             // Keep the read and write together so a concurrent close cannot
             // turn a direct move into an unrecorded reopen.
             let tx = conn.unchecked_transaction()?;
+            let mut who = caller.who();
             if let Some(to) = fields.status.as_deref() {
                 let from = gtd::get_task(&tx, &task)?
                     .ok_or_else(|| mecha_graph_core::Error::Other(format!("{task} is not a task")))?;
                 require_direct_status(&db_path, Some(&from.status), to)?;
+                if from.parked_at.is_some() {
+                    who = caller.direct();
+                }
             }
-            gtd::update_task_fields(&tx, &task, fields.fields(), &gtd::Who::through("graph-cli"))?;
+            gtd::update_task_fields(&tx, &task, fields.fields(), &who)?;
             tx.commit()?;
             print_task(&conn, &task, want_json(cli_json, cli_text))?;
         }
-        Command::Tasks { all, entity, statuses, now } => {
+        Command::TaskParkCandidates(ParkCandidates { days, now }) => {
+            let rows = gtd::park_candidates(&conn, days, &now)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for row in rows {
+                    println!("{}  {}", row.node_id, row.last_activity_at);
+                }
+            }
+        }
+        Command::TaskPark(ParkTask { task, last_activity_at, caller }) => {
+            gtd::park_task(&conn, &task, &last_activity_at, &caller.direct())?;
+            print_task(&conn, &task, want_json(cli_json, cli_text))?;
+        }
+        Command::TaskBringBack(BringBackTask { task, caller }) => {
+            gtd::bring_back_task(&conn, &task, &caller.direct())?;
+            print_task(&conn, &task, want_json(cli_json, cli_text))?;
+        }
+        Command::Tasks(BoardFilters { all, entity, statuses, now, include_parked }) => {
             // Resolve first: an unknown name must not print an empty board,
             // which reads as "this person has no tasks".
             let entity_id = match entity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3285,7 +3398,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
                 None => None,
             };
             let statuses = (!statuses.is_empty()).then_some(statuses.as_slice());
-            let tasks = gtd::task_board(&conn, all, entity_id.as_deref(), statuses, now)?;
+            let tasks = gtd::task_board_with_parked(&conn, all, entity_id.as_deref(), statuses, now, include_parked)?;
             if want_json(cli_json, cli_text) {
                 println!("{}", serde_json::to_string_pretty(&tasks)?);
             } else if tasks.is_empty() {
@@ -3407,7 +3520,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
         }
 
         Command::Merge { keep, dup } => {
-            graph::merge_nodes(&conn, &keep, &dup)?;
+            graph::merge_nodes_by(&conn, &keep, &dup, &CLI_OWNER)?;
             rollup::rebuild_person_interactions(&conn)?;
             println!("merged {dup} into {keep} (aliases/identifiers/mentions/facts moved, rollup rebuilt)");
         }
@@ -3774,7 +3887,7 @@ fn run(cli: Cli) -> mecha_graph_core::Result<()> {
 
         Command::Retype { target, node_type } => {
             let id = resolve_one(&conn, &target)?;
-            let (was, now, converted) = graph::retype_node(&conn, &id, &node_type)?;
+            let (was, now, converted) = graph::retype_node_by(&conn, &id, &node_type, &CLI_OWNER)?;
             println!("{id}: {was} → {now}");
             // The one retype that shrinks the board says so: a done task
             // converted to a container had its row removed and, if it was
@@ -4514,6 +4627,13 @@ reject: it was never true (retracted; the class learns)"
 
         Command::RepairIdPayloads { dry_run } => {
             let r = mecha_graph_core::linkers::repair_node_id_payloads(&conn, dry_run)?;
+            if want_json(cli_json, cli_text) {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+                return Ok(());
+            }
+            for (dup, keep) in &r.listed_skipped {
+                println!("  listed project {dup} → {keep} SKIPPED (owner merge only)");
+            }
             if dry_run {
                 println!("(dry run — nothing changed)\n");
             }

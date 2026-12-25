@@ -241,9 +241,17 @@ pub fn set_status_within(
 ) -> Result<String, String> {
     let exe = match route {
         Route::Direct => {
-            return gtd::set_task_status_by(conn, task, to, &gtd::Who::through(SURFACE))
-                .map(|()| String::new())
-                .map_err(|e| e.to_string())
+            return gtd::set_task_status_by(
+                conn,
+                task,
+                to,
+                &gtd::Who {
+                    actor: Some("owner"),
+                    surface: Some(SURFACE),
+                },
+            )
+            .map(|()| String::new())
+            .map_err(|e| e.to_string())
         }
         // Every message below leads with its verdict: the status bar is one
         // row clipped at the terminal's width (review of #21).
@@ -501,6 +509,23 @@ mod tests {
         assert_eq!(set_status(&conn, r, &id, "done"), Ok(String::new()));
         assert_eq!(status(&conn, &id), "done");
         assert!(logged(&s.0).is_none(), "no program ran");
+    }
+
+    #[test]
+    fn a_direct_owner_move_returns_a_task_parked_since_the_last_read() {
+        let conn = db::open_memory().unwrap();
+        let id = gtd::create_task(&conn, "Fold sails", None, None, None).unwrap();
+        let before = gtd::get_task(&conn, &id).unwrap().unwrap();
+        gtd::park_task(&conn, &id, &before.last_activity_at, &gtd::Who::default()).unwrap();
+        set_status(&conn, Route::Direct, &id, "next").unwrap();
+        let after = gtd::get_task(&conn, &id).unwrap().unwrap();
+        assert!(after.parked_at.is_none());
+        assert_eq!(after.status, "next");
+        let log = gtd::task_events(&conn, Some(&id)).unwrap();
+        let back = log.last().unwrap();
+        assert_eq!(back.kind, "someday");
+        assert_eq!(back.actor.as_deref(), Some("owner"));
+        assert_eq!(back.surface.as_deref(), Some(SURFACE));
     }
 
     /// Opted in, a close runs mecha with the graph-tui surface and the

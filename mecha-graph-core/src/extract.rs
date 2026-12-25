@@ -1177,6 +1177,46 @@ mod tests {
     use crate::graph::{get_or_create_person, upsert_node, Node};
 
     #[test]
+    fn extracted_project_mentions_never_list_or_edit_projects() {
+        use crate::projects;
+        let conn = open_memory().unwrap();
+        for name in ["Brass moth", "Cloud axle"] {
+            upsert_node(&conn, &Node::new(name, "project", name)).unwrap();
+        }
+        projects::adopt(&conn, "Brass moth").unwrap();
+        let expected = projects::set_layout(&conn, "Brass moth", "checklist").unwrap();
+        episodes(&conn, 1);
+        let episode = pending_episodes(&conn, 1, None, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let answer = serde_json::from_value(serde_json::json!({"entities":[
+            {"name":"Brass moth","type":"project","rank":42,"layout":"list"},
+            {"name":"Cloud axle","type":"project","listed_at":"now"},
+            {"name":"Tinsel cork","type":"project"}
+        ]}))
+        .unwrap();
+        let mut report = ExtractReport::default();
+        extract_episode(
+            &conn,
+            &episode,
+            "stub",
+            vec![answer],
+            &mut Default::default(),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.mentions, 2);
+        assert_eq!(projects::list(&conn).unwrap(), [expected]);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM project_detail", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn the_prompt_names_the_owner_from_the_graph_not_the_source() {
         let conn = open_memory().unwrap();
         // No owner set: neutral narrator, and no personal name baked in.

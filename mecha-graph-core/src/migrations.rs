@@ -187,6 +187,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_work_events",
         sql: V035_TASK_WORK_EVENTS,
     },
+    Migration {
+        version: 36,
+        name: "owner_projects",
+        sql: V036_OWNER_PROJECTS,
+    },
+    Migration {
+        version: 37,
+        name: "pins_and_someday",
+        sql: V037_PINS_AND_SOMEDAY,
+    },
 ];
 
 /// Semantic rejection memory (review-on-use §5): the embedded index of
@@ -1390,9 +1400,171 @@ ALTER TABLE task_event ADD COLUMN changed_fields TEXT;
 CREATE UNIQUE INDEX idx_task_event_retry ON task_event(event_id);
 "#;
 
+// A listing is an owner decision. Existing graph nodes start unlisted.
+const V036_OWNER_PROJECTS: &str = r#"
+ALTER TABLE project_detail ADD COLUMN listed_at TEXT;
+ALTER TABLE project_detail ADD COLUMN rank INTEGER;
+ALTER TABLE project_detail ADD COLUMN layout TEXT NOT NULL DEFAULT 'list';
+CREATE INDEX idx_project_rank ON project_detail(rank) WHERE listed_at IS NOT NULL;
+CREATE INDEX idx_task_parent ON task_detail(parent_id, status);
+ALTER TABLE task_event ADD COLUMN from_project_id TEXT;
+ALTER TABLE task_event ADD COLUMN to_project_id TEXT;
+
+-- Cover re-ingest as well as retype. Either can change a node's type.
+CREATE TRIGGER listed_container BEFORE UPDATE OF node_type ON nodes
+WHEN NEW.node_type NOT IN ('project','goal','area','topic','org')
+ AND EXISTS (SELECT 1 FROM project_detail WHERE node_id=OLD.id AND listed_at IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a listed project must remain a container');
+END;
+"#;
+
+const V037_PINS_AND_SOMEDAY: &str = r#"
+ALTER TABLE task_detail ADD COLUMN parked_at TEXT;
+ALTER TABLE task_detail ADD COLUMN parked_by TEXT;
+ALTER TABLE task_detail ADD COLUMN edited_at TEXT;
+
+-- Reads also update nodes.updated_at. Use creation, recorded events and
+-- real edits instead, including edits the task log has no event for.
+CREATE VIEW task_activity AS
+SELECT t.node_id, max(n.created_at, coalesce(t.edited_at,''), coalesce(t.completed_at,''),
+       coalesce((SELECT max(e.at) FROM task_event e WHERE e.task_id=t.node_id),''),
+       coalesce((SELECT max(f.ingested_at) FROM fact f WHERE f.subject_id=t.node_id
+                 AND f.predicate IN ('about','waiting_on','assigned_to')),'')) AS last_activity_at
+FROM task_detail t JOIN nodes n ON n.id=t.node_id;
+
+-- A guard must change even for two edits in the same clock tick.
+CREATE TRIGGER task_edit INSTEAD OF INSERT ON task_activity BEGIN
+    UPDATE task_detail SET edited_at=max(strftime('%Y-%m-%d %H:%M:%f','now'),
+        coalesce(strftime('%Y-%m-%d %H:%M:%f',
+            (SELECT last_activity_at FROM task_activity WHERE node_id=NEW.node_id),
+            '+0.001 seconds'),''))
+    WHERE node_id=NEW.node_id;
+END;
+
+CREATE TRIGGER task_fields_changed AFTER UPDATE OF status,notes,now,shape,lane,due_at,
+    defer_until,context_tag,parent_id,parked_at ON task_detail
+WHEN OLD.status IS NOT NEW.status OR OLD.notes IS NOT NEW.notes OR OLD.now IS NOT NEW.now
+  OR OLD.shape IS NOT NEW.shape OR OLD.lane IS NOT NEW.lane OR OLD.due_at IS NOT NEW.due_at
+  OR OLD.defer_until IS NOT NEW.defer_until OR OLD.context_tag IS NOT NEW.context_tag
+  OR OLD.parent_id IS NOT NEW.parent_id OR OLD.parked_at IS NOT NEW.parked_at
+BEGIN
+    INSERT INTO task_activity(node_id) VALUES(NEW.node_id);
+END;
+
+CREATE TRIGGER task_node_changed AFTER UPDATE OF name,properties ON nodes
+WHEN OLD.name IS NOT NEW.name OR OLD.properties IS NOT NEW.properties
+BEGIN
+    INSERT INTO task_activity(node_id) VALUES(NEW.id);
+END;
+
+CREATE TRIGGER task_link_added AFTER INSERT ON fact
+WHEN NEW.predicate IN ('about','waiting_on','assigned_to')
+BEGIN
+    INSERT INTO task_activity(node_id) VALUES(NEW.subject_id);
+END;
+CREATE TRIGGER task_link_changed AFTER UPDATE OF object_id,valid_to,invalidated_at,polarity ON fact
+WHEN NEW.predicate IN ('about','waiting_on','assigned_to')
+ AND (OLD.object_id IS NOT NEW.object_id OR OLD.valid_to IS NOT NEW.valid_to
+   OR OLD.invalidated_at IS NOT NEW.invalidated_at OR OLD.polarity IS NOT NEW.polarity)
+BEGIN
+    INSERT INTO task_activity(node_id) VALUES(NEW.subject_id);
+END;
+CREATE TRIGGER task_link_deleted AFTER DELETE ON fact
+WHEN OLD.predicate IN ('about','waiting_on','assigned_to')
+BEGIN
+    INSERT INTO task_activity(node_id) VALUES(OLD.subject_id);
+END;
+
+-- Preserve a departure as activity on the former project, too.
+CREATE INDEX idx_task_event_departure ON task_event(from_project_id,at)
+    WHERE from_project_id IS NOT NULL;
+CREATE TRIGGER project_edited AFTER UPDATE OF layout,status ON project_detail
+WHEN NEW.listed_at IS NOT NULL AND (OLD.layout IS NOT NEW.layout OR OLD.status IS NOT NEW.status)
+BEGIN
+    UPDATE project_detail SET last_activity_at=strftime('%Y-%m-%d %H:%M:%f','now')
+    WHERE node_id=NEW.node_id;
+END;
+CREATE TRIGGER project_renamed AFTER UPDATE OF name,node_type ON nodes
+WHEN OLD.name IS NOT NEW.name OR OLD.node_type IS NOT NEW.node_type
+BEGIN
+    UPDATE project_detail SET last_activity_at=strftime('%Y-%m-%d %H:%M:%f','now')
+    WHERE node_id=NEW.id AND listed_at IS NOT NULL;
+END;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v036_keeps_explicit_order_and_reads_old_activity_without_a_synthetic_edit() {
+        use crate::{graph, gtd, projects};
+        crate::db::register_vec_extension();
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        apply_migrations(&c, &MIGRATIONS[..36]).unwrap();
+        graph::upsert_node(&c, &graph::Node::new("lap", "project", "Coil frame")).unwrap();
+        graph::upsert_node(&c, &graph::Node::new("slot", "task", "Polish rim")).unwrap();
+        c.execute_batch("INSERT INTO project_detail(node_id,rank,listed_at) VALUES('lap',1,'2010-01-01 00:00:00');
+            UPDATE nodes SET created_at='2010-01-02 00:00:00' WHERE id='slot';
+            INSERT INTO task_detail(node_id,parent_id) VALUES('slot','lap');
+            INSERT INTO task_event(task_id,kind,to_status,at) VALUES('slot','notes','changed','2010-01-03 00:00:00');").unwrap();
+        run_migrations(&c).unwrap();
+        run_migrations(&c).unwrap();
+        let row = gtd::get_task(&c, "slot").unwrap().unwrap();
+        assert_eq!(row.last_activity_at, "2010-01-03 00:00:00");
+        assert!(row.parked_at.is_none() && row.parked_by.is_none());
+        let project = projects::list(&c).unwrap().remove(0);
+        assert_eq!(project.rank, Some(1));
+        assert_eq!(project.last_activity_at, row.last_activity_at);
+        assert!(gtd::park_candidates(&c, 60, "2010-03-03 23:59:59")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            gtd::park_candidates(&c, 60, "2010-03-04 00:00:00")
+                .unwrap()
+                .len(),
+            1
+        );
+        gtd::park_task(&c, "slot", &row.last_activity_at, &gtd::Who::default()).unwrap();
+        gtd::bring_back_task(&c, "slot", &gtd::Who::default()).unwrap();
+        assert!(gtd::park_candidates(&c, 60, &crate::ids::now())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn v035_projects_and_tasks_are_preserved_without_adopting_or_backfilling() {
+        use crate::{graph, gtd, projects};
+        crate::db::register_vec_extension();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        apply_migrations(&conn, &MIGRATIONS[..35]).unwrap();
+        graph::upsert_node(&conn, &graph::Node::new("petal", "project", "Brass petal")).unwrap();
+        conn.execute("INSERT INTO project_detail(node_id,status,outcome,target_date,completed_at,last_activity_at,review_interval_days)
+            VALUES ('petal','paused','split','','','yesterday',18)",[]).unwrap();
+        let task = gtd::create_task(&conn, "Wind coil", None, None, None).unwrap();
+        conn.execute(
+            "UPDATE task_detail SET parent_id='petal' WHERE node_id=?1",
+            [&task],
+        )
+        .unwrap();
+        let log = gtd::task_events(&conn, None).unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        assert!(projects::list(&conn).unwrap().is_empty());
+        let unchanged: bool = conn.query_row("SELECT status='paused' AND outcome='split' AND target_date='' AND completed_at=''
+            AND last_activity_at='yesterday' AND review_interval_days=18 AND listed_at IS NULL AND rank IS NULL AND layout='list'
+            FROM project_detail WHERE node_id='petal'",[],|r| r.get(0)).unwrap();
+        assert!(unchanged);
+        let row = gtd::get_task(&conn, &task).unwrap().unwrap();
+        assert_eq!(row.project_id.as_deref(), Some("petal"));
+        assert!(!row.project_listed);
+        assert_eq!((row.project_layout, row.project_rank), (None, None));
+        assert_eq!(projects::adopt(&conn, "petal").unwrap().open_tasks, 1);
+        assert_eq!(gtd::task_events(&conn, None).unwrap(), log);
+    }
 
     #[test]
     fn work_events_migrate_without_rewriting_the_v034_log() {
